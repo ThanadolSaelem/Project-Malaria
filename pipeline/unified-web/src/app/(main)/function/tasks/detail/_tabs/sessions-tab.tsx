@@ -1571,13 +1571,13 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
         reusing 13rem would waste 3rem of transcript height. */}
       <div
         className={cn(
-          "grid h-[calc(100svh-10rem)] min-h-0 grid-cols-1 gap-4",
+          "grid h-full min-h-0 flex-1 grid-cols-1 gap-4 overflow-hidden",
           listOpen ? "grid-rows-[minmax(0,40svh)_minmax(0,1fr)]" : "grid-rows-[auto_minmax(0,1fr)]",
-          "lg:h-[calc(100svh-13rem)] lg:grid-cols-[18rem_1fr] lg:grid-rows-[minmax(0,1fr)]",
+          "lg:grid-cols-[18rem_1fr] lg:grid-rows-[minmax(0,1fr)]",
         )}
       >
         {/* Left: session list */}
-        <div className="flex min-h-0 flex-col overflow-hidden rounded-lg border bg-card">
+        <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-lg border bg-card">
           <div className="border-b px-3 py-2">
             <div className="flex items-center justify-between gap-2">
               <button
@@ -1738,8 +1738,8 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
           side={side}
           label={active.role === "worker" ? `Worker #${active.intent_id} · ${activeDisplayTitle}` : activeDisplayTitle}
         >
-          <div className="flex min-h-0 flex-1 min-w-0 flex-col overflow-hidden rounded-lg border bg-card">
-            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 border-b px-3 py-2 sm:px-4 sm:py-2.5">
+          <div className="flex h-full min-h-0 flex-1 min-w-0 flex-col overflow-hidden rounded-lg border bg-card">
+            <div className="flex min-w-0 shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b px-3 py-2 sm:px-4 sm:py-2.5">
               {(() => {
                 const isWorker = active.role === "worker";
                 const meta = isWorker ? sessionMeta.get(active.id) : undefined;
@@ -1912,7 +1912,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
               </div>
             </ScrollArea>
             {isMain ? (
-              <div className="border-t p-3">
+              <div className="shrink-0 border-t p-3">
                 {attachments.length > 0 && (
                   <div className="mb-2 flex flex-wrap gap-1.5">
                     {attachments.map((a) => (
@@ -2008,7 +2008,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
             ) : active.role === "worker" &&
               !active.inherited &&
               (active.status === "running" || active.status === "paused") ? (
-              <div className="border-t p-3">
+              <div className="shrink-0 border-t p-3">
                 <InputGroup className="min-h-9 has-disabled:opacity-100">
                   <MentionTextarea
                     inputGroup
@@ -2096,7 +2096,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
                 </InputGroup>
               </div>
             ) : (
-              <div className="flex items-center border-t px-4 py-2">
+              <div className="flex shrink-0 items-center border-t px-4 py-2">
                 <TodoPopover
                   seq={latestTodoSeq}
                   fetchDetail={(seq) => api.activityDetail(seq, taskId).then((r) => r.detail ?? "")}

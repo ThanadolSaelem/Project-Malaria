@@ -118,12 +118,22 @@ interface CveIntelEntry {
   vex_status?: string;
   risk_priority?: string;
   confirmation_status?: "confirmed" | "candidate";
+  backport_suspected?: boolean;
   verification_note?: string;
   matched_software?: string[];
   affected_assets?: LinkedAssetRef[];
   affected_paths?: string[];
   source_refs?: SourceEvidenceRef[];
   reproduce_steps?: string;
+}
+
+interface FilteredCveEntry {
+  cve: string;
+  software?: string;
+  reason: string;
+  vex_dismissed?: boolean;
+  cvss?: number | null;
+  summary?: string;
 }
 
 interface FindingStandardEntry {
@@ -167,6 +177,8 @@ interface TaskStandardsMapping {
   cve_count: number;
   confirmed_cve_count?: number;
   candidate_cve_count?: number;
+  filtered_cve_count?: number;
+  filtered_cves?: FilteredCveEntry[];
   kev_count: number;
   cwe_count: number;
   owasp_count: number;
@@ -252,6 +264,8 @@ export function ReportTab({ taskId }: { taskId: string }) {
   const [mappingData, setMappingData] = React.useState<TaskStandardsMapping | null>(null);
   const [refreshingMapping, setRefreshingMapping] = React.useState(false);
   const [expandedCves, setExpandedCves] = React.useState<Record<string, boolean>>({});
+  const [cveFilter, setCveFilter] = React.useState<"all" | "confirmed" | "candidate" | "filtered">("all");
+  const [dismissingCve, setDismissingCve] = React.useState<string | null>(null);
   const [expandedFindings, setExpandedFindings] = React.useState<Record<string, boolean>>({});
   const [expandedFacts, setExpandedFacts] = React.useState<Record<string, boolean>>({});
   const [aiSummaries, setAiSummaries] = React.useState<Record<string, string>>({});
@@ -295,6 +309,27 @@ export function ReportTab({ taskId }: { taskId: string }) {
       if (showSpinner) setRefreshingMapping(false);
     }
   }, [taskId]);
+
+  async function handleDismissCve(cve: string, action: "dismiss" | "restore") {
+    setDismissingCve(cve);
+    try {
+      await reportStudioApi<{ ok: boolean }>("/cve/dismiss", {
+        method: "POST",
+        body: {
+          task_id: taskId,
+          cve,
+          action,
+          reason: "Operator marked as False Positive / Not Affected",
+        },
+      });
+      toast.success(action === "dismiss" ? `คัดกรอง ${cve} เป็น False Positive แล้ว` : `กู้คืน ${cve} กลับมาในรายการแล้ว`);
+      await loadMapping(true);
+    } catch (e) {
+      toast.error("อัปเดตสถานะ CVE ไม่สำเร็จ: " + (e as Error).message);
+    } finally {
+      setDismissingCve(null);
+    }
+  }
 
   const loadAll = React.useCallback(async () => {
     setLoading(true);
@@ -777,18 +812,81 @@ export function ReportTab({ taskId }: { taskId: string }) {
               </div>
 
               {/* Section A: Expandable CVE & Software Vulnerability Intelligence */}
-              {mappingData.cve_intel.length > 0 && (
+              {(mappingData.cve_intel.length > 0 || (mappingData.filtered_cves?.length ?? 0) > 0) && (
                 <div className="flex flex-col gap-2">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-semibold text-foreground">
                       1. รายการ CVE & ข้อมูลความเสี่ยงเชิงลึก (คลิกแถวเพื่อดู Asset, Path, หลักฐาน และวิธี Reproduce)
                     </span>
-                    <span className="text-[11px] text-muted-foreground">
-                      คลิกแถวใดก็ได้เพื่อกางรายละเอียด
-                    </span>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {(
+                        [
+                          { id: "all", label: `Active (${mappingData.cve_intel.length})` },
+                          { id: "confirmed", label: `Confirmed (${mappingData.confirmed_cve_count ?? 0})` },
+                          { id: "candidate", label: `Candidate (${mappingData.candidate_cve_count ?? 0})` },
+                          { id: "filtered", label: `Filtered / FP (${mappingData.filtered_cve_count ?? mappingData.filtered_cves?.length ?? 0})` },
+                        ] as const
+                      ).map((pill) => (
+                        <button
+                          key={pill.id}
+                          type="button"
+                          onClick={() => setCveFilter(pill.id)}
+                          className={cn(
+                            "rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors",
+                            cveFilter === pill.id
+                              ? "border-foreground bg-foreground text-background"
+                              : "border-border bg-card/60 text-muted-foreground hover:text-foreground",
+                          )}
+                        >
+                          {pill.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
+
+                  {cveFilter === "filtered" ? (
+                    <div className="divide-y rounded-md border bg-muted/10">
+                      {(mappingData.filtered_cves ?? []).length === 0 ? (
+                        <div className="p-4 text-center text-muted-foreground text-xs">
+                          ไม่มีรายการ CVE ที่ถูกกรองเป็น False Positive ในภารกิจนี้
+                        </div>
+                      ) : (
+                        (mappingData.filtered_cves ?? []).map((fc, idx) => (
+                          <div key={`${fc.cve}-${idx}`} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono font-semibold text-xs line-through opacity-75">{fc.cve}</span>
+                                {fc.software && (
+                                  <Badge variant="outline" className="font-mono text-[10px]">
+                                    {fc.software}
+                                  </Badge>
+                                )}
+                                <Badge variant="secondary" className="font-mono text-[10px]">
+                                  {fc.vex_dismissed ? "Operator Dismissed (VEX)" : "Auto-Filtered FP"}
+                                </Badge>
+                              </div>
+                              <p className="mt-0.5 text-muted-foreground text-[11px]">{fc.reason}</p>
+                            </div>
+                            {fc.vex_dismissed && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="h-6 px-2 text-[11px]"
+                                disabled={dismissingCve === fc.cve}
+                                onClick={() => void handleDismissCve(fc.cve, "restore")}
+                              >
+                                {dismissingCve === fc.cve ? <Loader2Icon className="size-3 animate-spin" /> : "กู้คืน"}
+                              </Button>
+                            )}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  ) : (
                   <div className="divide-y rounded-md border">
-                    {mappingData.cve_intel.map((c) => {
+                    {mappingData.cve_intel
+                      .filter((c) => cveFilter === "all" || c.confirmation_status === cveFilter)
+                      .map((c) => {
                       const isOpen = Boolean(expandedCves[c.cve]);
                       const aiText = aiSummaries[`cve:${c.cve}`];
                       const primaryAsset = c.affected_assets?.[0]?.label ?? c.matched_software?.[0] ?? "—";
@@ -817,6 +915,15 @@ export function ReportTab({ taskId }: { taskId: string }) {
                                 >
                                   {c.confirmation_status === "confirmed" ? "Confirmed" : "Candidate (เทียบเวอร์ชัน)"}
                                 </Badge>
+                                {c.backport_suspected && (
+                                  <Badge
+                                    variant="outline"
+                                    className="border-amber-500/60 text-amber-600 dark:text-amber-400 font-mono text-[10px]"
+                                    title="ตรวจพบ Banner ของ Linux Distro (Ubuntu/Debian/RHEL) ซึ่งมัก Backport แพตช์ความปลอดภัยแล้วโดยไม่เปลี่ยนเลขเวอร์ชันหลัก"
+                                  >
+                                    Distro Backport Risk
+                                  </Badge>
+                                )}
                                 {c.cvss != null && (
                                   <Badge variant="secondary" className="font-mono text-[10px]">
                                     CVSS {c.cvss} {c.cvss_severity || ""}
@@ -900,9 +1007,28 @@ export function ReportTab({ taskId }: { taskId: string }) {
 
                               {/* Box 2: Asset, Path & Status Note */}
                               <div className="flex flex-col gap-2 rounded-md border bg-background p-3">
-                                <span className="font-semibold text-foreground">
-                                  Information
-                                </span>
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-semibold text-foreground">
+                                    Information
+                                  </span>
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-6 border-destructive/40 px-2 text-destructive text-[11px] hover:bg-destructive/10 hover:text-destructive"
+                                    disabled={dismissingCve === c.cve}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleDismissCve(c.cve, "dismiss");
+                                    }}
+                                  >
+                                    {dismissingCve === c.cve ? (
+                                      <Loader2Icon className="size-3 animate-spin" />
+                                    ) : (
+                                      <Trash2Icon className="size-3" />
+                                    )}
+                                    Mark False Positive
+                                  </Button>
+                                </div>
                                 {c.verification_note && (
                                   <div className="rounded border bg-muted/40 px-2.5 py-2 text-[11px] text-foreground leading-relaxed">
                                     <span className="font-semibold">สถานะการจับคู่: </span>
@@ -997,7 +1123,13 @@ export function ReportTab({ taskId }: { taskId: string }) {
                         </div>
                       );
                     })}
+                    {mappingData.cve_intel.filter((c) => cveFilter === "all" || c.confirmation_status === cveFilter).length === 0 && (
+                      <div className="p-4 text-center text-muted-foreground text-xs">
+                        ไม่มีรายการ CVE ในหมวดที่เลือก (ดูรายการที่ระบบคัดกรองออกได้ในปุ่ม Filtered / FP ด้านบน)
+                      </div>
+                    )}
                   </div>
+                  )}
                 </div>
               )}
 

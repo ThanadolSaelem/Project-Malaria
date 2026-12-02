@@ -394,6 +394,9 @@ func (s *Server) enterpriseTriageFinding(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, err.Error())
 		return
 	}
+	if req.TriageStatus != "" {
+		s.notifyFPFeedback(fid, req.TriageStatus, req.TriageNote)
+	}
 	writeJSON(w, 200, map[string]any{"ok": true, "finding_id": fid})
 }
 
@@ -755,8 +758,14 @@ func (s *Server) buildEnterprisePolicyDirectiveForChat(convID int64) string {
 	if bundleID > 0 {
 		bundle, _ = s.m.pg.GetScanBundle(bundleID)
 	}
-	_, pbBrief := s.buildPlaybookBriefingForTask(activeTaskID, cur.Target)
-	if (mode == "" || mode == "full") && bundle == nil && pbBrief == "" {
+	pbBrief := ""
+	_, pbBrief = s.buildPlaybookBriefingForTask(activeTaskID, cur.Target)
+	complianceBrief := s.buildComplianceBriefingForTask(activeTaskID)
+	cveBrief := s.buildCVEIntelBriefingForTask(activeTaskID)
+	authBrief := s.buildTaskAuthYamlBriefing(activeTaskID)
+	docsBrief := s.buildProjectDocsBriefingForTask(activeTaskID)
+	egressBrief := s.buildEgressProxyBriefingForTask(activeTaskID)
+	if (mode == "" || mode == "full") && bundle == nil && pbBrief == "" && complianceBrief == "" && cveBrief == "" && authBrief == "" && docsBrief == "" && egressBrief == "" {
 		return ""
 	}
 	var sb strings.Builder
@@ -783,11 +792,41 @@ func (s *Server) buildEnterprisePolicyDirectiveForChat(convID int64) string {
 			}
 		}
 	}
+	if complianceBrief != "" {
+		if sb.Len() > 0 {
+			sb.WriteByte('\n')
+		}
+		sb.WriteString(complianceBrief)
+	}
 	if pbBrief != "" {
 		if sb.Len() > 0 {
 			sb.WriteByte('\n')
 		}
 		sb.WriteString(pbBrief)
+	}
+	if cveBrief != "" {
+		if sb.Len() > 0 {
+			sb.WriteByte('\n')
+		}
+		sb.WriteString(cveBrief)
+	}
+	if authBrief != "" {
+		if sb.Len() > 0 {
+			sb.WriteByte('\n')
+		}
+		sb.WriteString(authBrief)
+	}
+	if docsBrief != "" {
+		if sb.Len() > 0 {
+			sb.WriteByte('\n')
+		}
+		sb.WriteString(docsBrief)
+	}
+	if egressBrief != "" {
+		if sb.Len() > 0 {
+			sb.WriteByte('\n')
+		}
+		sb.WriteString(egressBrief)
 	}
 	return strings.TrimSpace(sb.String())
 }
@@ -807,10 +846,37 @@ func (s *Server) hookEnterpriseOnTaskComplete(taskIDStr string) {
 		if synced, perr := s.m.pg.SyncPlaybooksFromHistory(tid); perr == nil && synced > 0 {
 			log.Printf("[playbooks] auto-indexed %d semantic playbook(s) from task #%d into pgvector", synced, tid)
 		}
+		go s.triggerAutoSkillCrystallization(tid)
+		go s.triggerAutoTaskScreenshots(tid)
+		s.notifyAutoSkepticalJudge(tid, 0)
 		if gate, gerr := s.EvaluateTaskQualityGate(tid, "control_plane"); gerr != nil {
 			log.Printf("[enterprise] gate task #%d: %v", tid, gerr)
 		} else if gate != nil {
 			log.Printf("[enterprise] task #%d Control-Plane Gate -> %s (%s): %s", tid, gate.GateStatus, gate.ExitCode, gate.ExitReason)
 		}
 	}()
+}
+
+// triggerAutoSkillCrystallization asynchronously notifies control_plane.py's
+// Auto-Learning Technique & Skill Crystallizer after a task completes so verified
+// wins are distilled into generalized pgvector techniques and `learned-*` SKILL.md files.
+func (s *Server) triggerAutoSkillCrystallization(taskID int64) {
+	if taskID <= 0 {
+		return
+	}
+	body, _ := json.Marshal(map[string]any{
+		"task_id": taskID,
+		"use_llm": true,
+	})
+	url := controlPlaneBaseURL() + "/api/model-studio/learning/crystallize"
+	cl := &http.Client{Timeout: 120 * time.Second}
+	resp, err := cl.Post(url, "application/json", strings.NewReader(string(body)))
+	if err != nil {
+		log.Printf("[learning] auto-crystallize task #%d skipped: %v", taskID, err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		log.Printf("[learning] auto-crystallized reusable techniques & learned-* skills for task #%d", taskID)
+	}
 }

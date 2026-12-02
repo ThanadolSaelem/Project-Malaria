@@ -9,10 +9,12 @@ import {
   Bot,
   ChevronDownIcon,
   ChevronRightIcon,
+  DownloadIcon,
   FileTextIcon,
   FolderOpenIcon,
   FolderUpIcon,
   GlobeIcon,
+  HelpCircleIcon,
   ListChecksIcon,
   Loader2Icon,
   MoreHorizontalIcon,
@@ -25,10 +27,12 @@ import {
   RadarIcon,
   RefreshCwIcon,
   ShieldAlertIcon,
+  ShieldCheckIcon,
   SlidersHorizontalIcon,
   Square,
   TerminalIcon,
   Trash2Icon,
+  UploadIcon,
   XIcon,
   ZapIcon,
 } from "lucide-react";
@@ -203,22 +207,122 @@ function Composer({
   const [scanMode, setScanMode] = React.useState("full");
   const [bundleId, setBundleId] = React.useState<number>(0);
   const [bundles, setBundles] = React.useState<{ id: number; name: string; test_policy: string; auth_type: string }[]>([]);
+  const [activeTaskId, setActiveTaskId] = React.useState<number>(0);
+  const [complianceTemplate, setComplianceTemplate] = React.useState("adaptive_hunter");
+  const [complianceCategories, setComplianceCategories] = React.useState<string[]>([]);
+  const [complianceTemplates, setComplianceTemplates] = React.useState<
+    {
+      id: string;
+      name: string;
+      subtitle: string;
+      badge: string;
+      mode: "adaptive" | "standard";
+      builtin: boolean;
+      description: string;
+      item_count: number;
+      categories: { name: string; count: number }[];
+    }[]
+  >([]);
+  const [uploadingChecklist, setUploadingChecklist] = React.useState(false);
+  const [showUploadFormat, setShowUploadFormat] = React.useState(false);
+  const checklistUploadRef = React.useRef<HTMLInputElement>(null);
   const atts = attachments ?? [];
   // The send key binding comes from system settings (localStorage); Enter sends by default.
   const sendMode = useChatSendMode();
 
-  async function refreshPolicyState() {
+  const refreshPolicyState = React.useCallback(async () => {
     try {
-      const [ctx, bRes] = await Promise.all([
+      const [ctx, bRes, tRes] = await Promise.all([
         api.sharedContext().catch(() => null),
         api.enterpriseListBundles().catch(() => ({ ok: false, bundles: [] })),
+        fetch("/model-studio-api/compliance/templates", { cache: "no-store" })
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
       ]);
-      const rawCtx = ctx as unknown as { scan_mode?: string; bundle_id?: number } | null;
-      if (rawCtx?.scan_mode) setScanMode(rawCtx.scan_mode);
-      if (rawCtx?.bundle_id != null) setBundleId(Number(rawCtx.bundle_id) || 0);
+      if (ctx?.scan_mode) setScanMode(ctx.scan_mode);
+      if (ctx?.bundle_id != null) setBundleId(Number(ctx.bundle_id) || 0);
+      if (ctx?.task_id != null) setActiveTaskId(Number(ctx.task_id) || 0);
+      if (ctx?.compliance_template) setComplianceTemplate(ctx.compliance_template);
+      if (Array.isArray(ctx?.compliance_categories)) setComplianceCategories(ctx.compliance_categories);
       setBundles(bRes.bundles ?? []);
+      if (tRes?.ok && Array.isArray(tRes.templates)) {
+        setComplianceTemplates(tRes.templates);
+      }
     } catch {
       /* ignore */
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void refreshPolicyState();
+  }, [refreshPolicyState]);
+
+  async function applyCompliancePolicy(nextTemplate: string, nextCategories: string[]) {
+    setComplianceTemplate(nextTemplate);
+    setComplianceCategories(nextCategories);
+    try {
+      const saved = await api.setSharedContext({
+        compliance_template: nextTemplate,
+        compliance_categories: nextCategories,
+        source: "compliance_policy",
+      });
+      const tid = Number(saved?.task_id || activeTaskId || 0);
+      if (tid > 0) {
+        await fetch("/model-studio-api/compliance/task/apply", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            task_id: tid,
+            template_id: nextTemplate,
+            categories: nextCategories,
+            preserve_existing: true,
+          }),
+        }).catch(() => null);
+      }
+      const tplLabel = complianceTemplates.find((t) => t.id === nextTemplate)?.name || nextTemplate;
+      toast.success(
+        nextTemplate === "adaptive_hunter"
+          ? "สลับเป็นโหมด Adaptive Hunter (Autonomous Discovery)"
+          : `เลือกมาตรฐาน ${tplLabel}${nextCategories.length > 0 ? ` (${nextCategories.length} หมวด)` : ""}`,
+      );
+    } catch {
+      toast.error("บันทึก Assessment Policy ไม่สำเร็จ");
+    }
+  }
+
+  async function handleUploadChecklistFile(file: File) {
+    setUploadingChecklist(true);
+    try {
+      const b64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const s = String(reader.result || "");
+          const idx = s.indexOf(",");
+          resolve(idx >= 0 ? s.slice(idx + 1) : s);
+        };
+        reader.onerror = () => reject(new Error("อ่านไฟล์ไม่สำเร็จ"));
+        reader.readAsDataURL(file);
+      });
+      const res = await fetch("/model-studio-api/compliance/templates/upload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: file.name.replace(/\.(csv|xlsx)$/i, ""),
+          filename: file.name,
+          content_b64: b64,
+        }),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string; template?: { id: string; name: string; item_count: number } };
+      if (!res.ok || !data.ok || !data.template) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      await refreshPolicyState();
+      await applyCompliancePolicy(data.template.id, []);
+      toast.success(`นำเข้า ${data.template.name} (${data.template.item_count} ข้อ) สำเร็จ`);
+    } catch (err) {
+      toast.error("อัปโหลด Checklist ไม่สำเร็จ: " + (err as Error).message);
+    } finally {
+      setUploadingChecklist(false);
     }
   }
 
@@ -240,7 +344,7 @@ function Composer({
     onSend();
   }
   return (
-    <div className="border-t p-3">
+    <div className="shrink-0 border-t p-3">
       {atts.length > 0 && (
         <div className="mb-2 flex flex-wrap gap-1.5">
           {atts.map((a) => (
@@ -399,26 +503,194 @@ function Composer({
         >
           <PopoverTrigger asChild>
             <Button
-              size="icon"
-              variant={scanMode !== "full" || bundleId > 0 ? "secondary" : "ghost"}
+              size="sm"
+              variant={complianceTemplate !== "adaptive_hunter" || scanMode !== "full" || bundleId > 0 ? "secondary" : "outline"}
               disabled={disabled}
-              title={`Scan Mode: ${scanMode}${bundleId > 0 ? ` · Bundle #${bundleId}` : ""} (AppScan Scan Operations & Auth/OpenAPI Bundle)`}
+              className="h-9 shrink-0 gap-1.5 px-2.5 text-xs"
+              title="Assessment Policy, Standard Checklist & Context Bundle"
             >
-              <SlidersHorizontalIcon className="size-4" />
+              {complianceTemplate === "adaptive_hunter" ? (
+                <ZapIcon className="size-3.5 text-amber-500" />
+              ) : (
+                <ShieldCheckIcon className="size-3.5 text-emerald-500" />
+              )}
+              <span className="hidden max-w-[140px] truncate sm:inline">
+                {complianceTemplates.find((t) => t.id === complianceTemplate)?.name ||
+                  (complianceTemplate === "adaptive_hunter" ? "Adaptive Hunter" : complianceTemplate)}
+              </span>
+              <SlidersHorizontalIcon className="size-3 opacity-60" />
             </Button>
           </PopoverTrigger>
-          <PopoverContent align="start" className="w-72 space-y-3 p-3 text-xs">
-            <div className="font-medium text-foreground">Enterprise Scan Mode & Context Bundle</div>
+          <PopoverContent align="start" className="w-80 space-y-3 p-3 text-xs">
+            <div className="flex items-center justify-between">
+              <div className="font-medium text-foreground">Assessment Policy & Standard</div>
+              <Badge variant={complianceTemplate === "adaptive_hunter" ? "outline" : "secondary"} className="h-4 px-1.5 text-[10px]">
+                {complianceTemplates.find((t) => t.id === complianceTemplate)?.badge || "Autonomous"}
+              </Badge>
+            </div>
+
+            {/* 1. Assessment Standard / Policy Selector (Adaptive Hunter vs OWASP WSTG / Top 10 / Custom) */}
             <div className="grid gap-1.5">
+              <span className="text-[11px] text-muted-foreground">Assessment Template</span>
+              <Select
+                value={complianceTemplate}
+                onValueChange={(v) => {
+                  void applyCompliancePolicy(v, []);
+                }}
+              >
+                <SelectTrigger className="h-8 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {complianceTemplates.length > 0 ? (
+                    complianceTemplates.map((tpl) => (
+                      <SelectItem key={tpl.id} value={tpl.id}>
+                        {tpl.name} {tpl.item_count > 0 ? `(${tpl.item_count} ข้อ)` : "· Autonomous"}
+                      </SelectItem>
+                    ))
+                  ) : (
+                    <>
+                      <SelectItem value="adaptive_hunter">Adaptive Hunter · Autonomous</SelectItem>
+                      <SelectItem value="owasp_wstg_v42">OWASP WSTG v4.2 (97 ข้อ)</SelectItem>
+                      <SelectItem value="owasp_top10_2021">OWASP Top 10:2021 (10 ข้อ)</SelectItem>
+                      <SelectItem value="owasp_api_2023">OWASP API Top 10:2023 (10 ข้อ)</SelectItem>
+                    </>
+                  )}
+                </SelectContent>
+              </Select>
+              {(() => {
+                const curTpl = complianceTemplates.find((t) => t.id === complianceTemplate);
+                if (!curTpl) return null;
+                return (
+                  <div className="space-y-1.5">
+                    <p className="text-[10px] leading-relaxed text-muted-foreground">{curTpl.description}</p>
+                    {curTpl.mode === "standard" && curTpl.categories && curTpl.categories.length > 1 && (
+                      <div className="space-y-1 rounded-lg border bg-muted/30 p-2">
+                        <div className="flex items-center justify-between text-[10px]">
+                          <span className="font-medium text-foreground">
+                            ขอบเขตหมวดตรวจ ({complianceCategories.length === 0 ? `All ${curTpl.categories.length}` : `${complianceCategories.length} selected`})
+                          </span>
+                          {complianceCategories.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => void applyCompliancePolicy(complianceTemplate, [])}
+                              className="text-primary hover:underline"
+                            >
+                              เลือกทั้งหมด
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex max-h-28 flex-wrap gap-1 overflow-y-auto">
+                          {curTpl.categories.map((cat) => {
+                            const selected = complianceCategories.includes(cat.name);
+                            return (
+                              <button
+                                key={cat.name}
+                                type="button"
+                                onClick={() => {
+                                  const next = selected
+                                    ? complianceCategories.filter((c) => c !== cat.name)
+                                    : [...complianceCategories, cat.name];
+                                  void applyCompliancePolicy(complianceTemplate, next);
+                                }}
+                                className={cn(
+                                  "rounded border px-1.5 py-0.5 text-[10px] transition-colors",
+                                  selected
+                                    ? "border-primary bg-primary text-primary-foreground"
+                                    : "border-border bg-background text-muted-foreground hover:text-foreground",
+                                )}
+                              >
+                                {cat.name.replace(" Testing", "")} ({cat.count})
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+              <input
+                ref={checklistUploadRef}
+                type="file"
+                accept=".csv,.xlsx"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  e.target.value = "";
+                  if (f) void handleUploadChecklistFile(f);
+                }}
+              />
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={uploadingChecklist}
+                onClick={() => checklistUploadRef.current?.click()}
+                className="h-7 justify-start gap-1.5 text-[11px]"
+              >
+                {uploadingChecklist ? <Loader2Icon className="size-3 animate-spin" /> : <UploadIcon className="size-3" />}
+                <span>Upload Custom Checklist (.csv / .xlsx)</span>
+              </Button>
+              <div className="flex flex-wrap items-center justify-between gap-1 text-[10px]">
+                <button
+                  type="button"
+                  onClick={() => setShowUploadFormat((v) => !v)}
+                  className="inline-flex items-center gap-1 text-primary hover:underline"
+                >
+                  <HelpCircleIcon className="size-3" />
+                  <span>{showUploadFormat ? "ซ่อนรูปแบบไฟล์" : "ดูรูปแบบไฟล์ (.csv / .xlsx)"}</span>
+                </button>
+                <div className="flex items-center gap-2 text-muted-foreground">
+                  <a
+                    href="/model-studio-api/compliance/templates/sample?style=flat"
+                    className="inline-flex items-center gap-0.5 hover:text-foreground hover:underline"
+                  >
+                    <DownloadIcon className="size-2.5" />
+                    <span>ตัวอย่าง Flat</span>
+                  </a>
+                  <a
+                    href="/model-studio-api/compliance/templates/sample?style=wstg"
+                    className="inline-flex items-center gap-0.5 hover:text-foreground hover:underline"
+                  >
+                    <DownloadIcon className="size-2.5" />
+                    <span>ตัวอย่าง WSTG</span>
+                  </a>
+                </div>
+              </div>
+              {showUploadFormat && (
+                <div className="rounded-md border bg-muted/40 p-2 text-[10px] space-y-1 text-muted-foreground">
+                  <div className="font-medium text-foreground">
+                    รองรับ .csv (UTF-8) และ .xlsx (อ่าน Sheet แรก)
+                  </div>
+                  <div>
+                    <span className="font-medium text-foreground">1) Flat Table (แนะนำ — ASVS/NIST/ISO):</span>{" "}
+                    <code className="rounded bg-background px-1">Test ID, Category, Test Name, Objectives</code> หรือ 3 คอลัมน์{" "}
+                    <code className="rounded bg-background px-1">Category, Test Name, Objectives</code>
+                  </div>
+                  <div>
+                    <span className="font-medium text-foreground">2) WSTG Grouped:</span>{" "}
+                    แถวหัวหมวด <code className="rounded bg-background px-1">&lt;Category&gt;, Test Name, Objectives</code>{" "}
+                    ตามด้วยแถวรายการ <code className="rounded bg-background px-1">&lt;Test ID&gt;, &lt;Name&gt;, &lt;Objectives&gt;</code>
+                  </div>
+                  <div>
+                    <span className="font-medium text-foreground">Test ID:</span>{" "}
+                    ขึ้นต้นด้วยตัวอักษร ยาว 3-25 ตัว เช่น <code>WSTG-INFO-01</code>, <code>ASVS-2.1.1</code>, <code>NIST-AC-2</code>, <code>ISO-A.8.28</code>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="border-t pt-2 grid gap-1.5">
               <span className="text-[11px] text-muted-foreground">Scan Operation Mode</span>
               <Select
                 value={scanMode}
                 onValueChange={(v) => {
                   setScanMode(v);
                   void api
-                    .setSharedContext({ scan_mode: v, source: "chat_policy" } as unknown as Parameters<typeof api.setSharedContext>[0])
+                    .setSharedContext({ scan_mode: v, source: "chat_policy" })
                     .then(() => toast.success(`ตั้งค่า Scan Mode เป็น ${v}`))
-                    .catch(() => {});
+                    .catch(() => { });
                 }}
               >
                 <SelectTrigger className="h-8 text-xs">
@@ -443,7 +715,7 @@ function Composer({
                   void api
                     .enterpriseAttachBundle({ bundle_id: idNum })
                     .then(() => toast.success(idNum > 0 ? "ผูก Scan Bundle สำเร็จ" : "ยกเลิกการผูก Bundle แล้ว"))
-                    .catch(() => {});
+                    .catch(() => { });
                 }}
               >
                 <SelectTrigger className="h-8 text-xs">
@@ -880,7 +1152,7 @@ function PipelineMissionStrip({
                         target: l.target ?? "",
                         source: "chat",
                       })
-                      .catch(() => {})
+                      .catch(() => { })
                       .finally(() => router.push("/ai"));
                   }}
                   className="bg-background hover:bg-accent inline-flex items-center gap-1 rounded-md border px-2 py-0.5 transition-colors"
@@ -1226,7 +1498,7 @@ function ChatView({
   return (
     <SideQuestionWorkspace side={side} label={agent?.name ?? conv.agent_key} composerLayout="inline">
       {/* header: which agent + live + token meta */}
-      <div className="flex min-w-0 flex-wrap items-center gap-2 border-b px-4 py-2.5">
+      <div className="flex min-w-0 shrink-0 flex-wrap items-center gap-2 border-b px-4 py-2.5">
         <Bot className="text-muted-foreground size-4 shrink-0" />
         <span className="min-w-0 max-w-48 truncate text-sm font-medium">{agent?.name ?? conv.agent_key}</span>
         <span className="text-muted-foreground hidden shrink-0 font-mono text-xs sm:inline">{conv.agent_key}</span>
@@ -1816,11 +2088,11 @@ export default function ChatPage() {
   return (
     <div
       data-content-padding="false"
-      className="flex h-[calc(100svh-5.75rem)] min-w-0 flex-col overflow-hidden p-3 sm:p-4 md:p-5"
+      className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden p-3 sm:p-4 md:p-5"
     >
-      <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 grid-rows-[minmax(10rem,15rem)_minmax(0,1fr)] gap-3 md:grid-cols-[18rem_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)] md:gap-4">
+      <div className="grid h-full min-h-0 min-w-0 flex-1 grid-cols-1 grid-rows-[minmax(10rem,15rem)_minmax(0,1fr)] gap-3 md:grid-cols-[18rem_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)] md:gap-4">
         {/* left: conversation list */}
-        <div className="bg-card flex flex-col overflow-hidden rounded-lg border">
+        <div className="bg-card flex h-full min-h-0 flex-col overflow-hidden rounded-lg border">
           <div className="flex flex-col gap-2 border-b p-2">
             <Button size="sm" className="w-full" onClick={() => selectConversation(null)}>
               <PlusIcon /> New conversation
@@ -1972,7 +2244,7 @@ export default function ChatPage() {
         </div>
 
         {/* right: chat view */}
-        <div className="bg-card flex min-w-0 flex-col overflow-hidden rounded-lg border">
+        <div className="bg-card flex h-full min-h-0 min-w-0 flex-col overflow-hidden rounded-lg border">
           {selected ? (
             <ChatView
               key={selected.id}

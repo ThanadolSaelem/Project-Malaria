@@ -54,6 +54,18 @@ import {
 const QWEN_API_PATH = '/qwen-api';
 const HOST_BRAND: WebShellBrand = { name: 'Malaria' };
 const STANDALONE_COMPOSER_TOOLBAR_ADDITIONS = ['addMenu', 'plan'] as const;
+// Models, providers, and failover routing are managed centrally in Malaria's
+// unified "AI Models & Routing" (/models) studio; hide duplicate model cards here.
+const EXCLUDED_MODEL_SETTING_ITEMS = [
+  'builtin:model-management',
+  'setting:model-fallbacks',
+  'setting:fast-model',
+  'setting:advisor-model',
+  'setting:advisor-session-call-limit',
+  'setting:vision-model',
+  'setting:voice-model',
+  'setting:image-model',
+] as const;
 
 export interface StandaloneHostProps {
   /** Visual activity only; the complete native tree and background work stay mounted. */
@@ -479,6 +491,9 @@ export function StandaloneHost({
                               },
                               compactThinking: true,
                               markdownTableMode: 'advanced',
+                              settings: {
+                                excludeItems: EXCLUDED_MODEL_SETTING_ITEMS,
+                              },
                               composerToolbarAdditionalActions:
                                 STANDALONE_COMPOSER_TOOLBAR_ADDITIONS,
                             }}

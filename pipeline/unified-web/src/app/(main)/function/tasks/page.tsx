@@ -3091,6 +3091,7 @@ function CreateTaskSheet({
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // asset coverage feature; on by default. Off = no coverage computed/displayed, no scope accumulation, scope-related tools hidden (company links unaffected)
   const [interceptRules, setInterceptRules] = React.useState<AssetInterceptRuleInput[]>([]); // task-level asset intercept rules (this task only, never entering the global table)
   const [credentials, setCredentials] = React.useState<TaskCredentialInput[]>([]); // test accounts declared at creation (#3); an empty password = the agent registers that account and records it
+  const [targetAuthYaml, setTargetAuthYaml] = React.useState(""); // Target Auth YAML (Bearer / Login + TOTP 2FA) saved alongside the task
   // Method 1, file upload: files are staged under drafts/<draftId>/uploads/ before the task is created, and their absolute paths are appended to the description.
   const [uploading, setUploading] = React.useState(false);
   const [uploadCount, setUploadCount] = React.useState(0);
@@ -3145,7 +3146,7 @@ function CreateTaskSheet({
     try {
       const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
       const heartbeatSec = Math.max(10, Math.floor(Number(heartbeatMin) || 10)) * 60; // minimum 10min, matching the backend's normalization
-      await api.createTask({
+      const created = await api.createTask({
         name: name.trim(),
         categoryId: categoryID,
         description: description.trim(),
@@ -3164,6 +3165,13 @@ function CreateTaskSheet({
           .map((c) => ({ domain: c.domain.trim(), username: c.username.trim(), password: c.password, note: c.note?.trim() ?? "" }))
           .filter((c) => c.domain !== "" && c.username !== ""),
       });
+      if (targetAuthYaml.trim() && created?.id) {
+        try {
+          await api.saveTaskAuthYaml(created.id, targetAuthYaml);
+        } catch (authErr) {
+          toast.warning("Task created, but Target Auth YAML save failed: " + (authErr as Error).message);
+        }
+      }
       toast.success("Task created");
       setName("");
       setCategoryID(undefined);
@@ -3178,6 +3186,8 @@ function CreateTaskSheet({
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
       setInterceptRules([]);
+      setCredentials([]);
+      setTargetAuthYaml("");
       setUploadCount(0);
       draftIdRef.current = "";
       setOpen(false);
@@ -3388,6 +3398,59 @@ function CreateTaskSheet({
                 the configured LLM provider during the task.
               </FieldDescription>
             </Field>
+
+            <Collapsible>
+              <CollapsibleTrigger className="group flex w-full items-center gap-2 border-t pt-4 text-sm font-medium">
+                <ChevronRightIcon className="text-muted-foreground size-4 transition-transform group-data-[state=open]:rotate-90" />
+                Target Auth YAML (Bearer / Login + TOTP 2FA)
+                <span className="text-muted-foreground ml-auto text-xs font-normal">
+                  {targetAuthYaml.trim() ? "Configured" : "Optional"}
+                </span>
+              </CollapsibleTrigger>
+              <CollapsibleContent className="grid gap-3 pt-4">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() =>
+                      setTargetAuthYaml(
+                        `mode: bearer\ndomain: target.example.com\nheader_name: Authorization\nbearer_token: "REPLACE_WITH_TEST_TOKEN"\nheaders:\n  X-Tenant-ID: "staging"\nnotes: "Authorized test account bearer token"\n`,
+                      )
+                    }
+                  >
+                    + Bearer Token Template
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() =>
+                      setTargetAuthYaml(
+                        `mode: login\ndomain: target.example.com\nlogin_url: https://target.example.com/login\nusername: "auditor@example.com"\npassword: "REPLACE_TEST_PASSWORD"\nusername_field: "email"\npassword_field: "password"\ntotp_secret: "JBSWY3DPEHPK3PXP"\ntotp_field: "otp_code"\nsuccess_indicator: "/dashboard"\nnotes: "Authorized QA account with RFC 6238 TOTP 2FA"\n`,
+                      )
+                    }
+                  >
+                    + Login + TOTP 2FA Template
+                  </Button>
+                  {targetAuthYaml.trim() ? (
+                    <Button type="button" size="sm" variant="ghost" onClick={() => setTargetAuthYaml("")}>
+                      Clear
+                    </Button>
+                  ) : null}
+                </div>
+                <Textarea
+                  rows={8}
+                  className="font-mono text-xs"
+                  placeholder="Paste Target Auth YAML (mode: bearer | login, bearer_token, headers, login_url, totp_secret)..."
+                  value={targetAuthYaml}
+                  onChange={(e) => setTargetAuthYaml(e.target.value)}
+                />
+                <p className="text-muted-foreground text-xs">
+                  เก็บไว้แบบ Local-First สำหรับ Task นี้โดยเฉพาะ — Agent สามารถเรียก <code>get_task_auth_context</code> เพื่อดึง Header/Login และสร้างรหัส TOTP 6 หลักอัตโนมัติขณะทดสอบระบบที่ต้องล็อกอิน
+                </p>
+              </CollapsibleContent>
+            </Collapsible>
 
             {/* Advanced parameters are collapsed by default: timeout/heartbeat/first intent; they take space only when expanded, keeping the common path clean. */}
             <Collapsible>

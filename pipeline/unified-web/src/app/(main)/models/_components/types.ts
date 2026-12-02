@@ -62,6 +62,7 @@ export interface SlotLiveInfo {
 export interface SlotConfig {
   id: string;
   node_config_key?: string;
+  custom?: boolean;
   label: string;
   role: string;
   port: number;

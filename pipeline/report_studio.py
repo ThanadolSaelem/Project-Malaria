@@ -32,6 +32,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
@@ -962,11 +963,19 @@ def _save_json_cache(path: Path, data: dict[str, Any]) -> None:
         pass
 
 
+_KEV_CACHE_VER = 2
+
+
 def _load_cisa_kev_map() -> dict[str, dict[str, Any]]:
     """Load CISA KEV catalog (cached 24h locally; passive public lookup, zero target leakage)."""
     cache = _load_json_cache(KEV_CACHE_FILE)
     now = time.time()
-    if cache.get("fetched_at") and (now - float(cache["fetched_at"])) < 86400 and isinstance(cache.get("vulns"), dict):
+    if (
+        int(cache.get("cache_ver") or 0) == _KEV_CACHE_VER
+        and cache.get("fetched_at")
+        and (now - float(cache["fetched_at"])) < 86400
+        and isinstance(cache.get("vulns"), dict)
+    ):
         return cache["vulns"]
     try:
         req = urllib.request.Request(
@@ -983,11 +992,14 @@ def _load_cisa_kev_map() -> dict[str, dict[str, Any]]:
                     "vendor": v.get("vendorProject", ""),
                     "product": v.get("product", ""),
                     "name": v.get("vulnerabilityName", ""),
+                    "short_description": v.get("shortDescription", ""),
+                    "required_action": v.get("requiredAction", ""),
+                    "cwes": [str(x).upper() for x in (v.get("cwes") or []) if x],
                     "date_added": v.get("dateAdded", ""),
                     "due_date": v.get("dueDate", ""),
                     "ransomware_use": v.get("knownRansomwareCampaignUse", ""),
                 }
-        _save_json_cache(KEV_CACHE_FILE, {"fetched_at": now, "vulns": vulns})
+        _save_json_cache(KEV_CACHE_FILE, {"cache_ver": _KEV_CACHE_VER, "fetched_at": now, "vulns": vulns})
         return vulns
     except Exception:
         return cache.get("vulns") if isinstance(cache.get("vulns"), dict) else {}
@@ -1229,9 +1241,288 @@ def summarize_item_endpoint(body: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "id": item_id, "thai_summary_ai": ai_txt}
 
 
-def _call_cve_mcp_lookup(cve_id: str) -> dict[str, Any]:
-    """Lookup NVD CVSS/vector/CWE/description/published date and MITRE ATT&CK techniques via local cve-mcp (:8009)."""
+def _lookup_cve_org_api(cve_id: str, timeout: int = 6) -> dict[str, Any]:
+    """Fallback lookup against official CVE.org v5 API (CNA + CISA-ADP) when NVD lacks or omits a CVE record."""
     out: dict[str, Any] = {}
+    cid = str(cve_id or "").upper().strip()
+    if not CVE_RE.fullmatch(cid):
+        return out
+    try:
+        req = urllib.request.Request(
+            f"https://cveawg.mitre.org/api/cve/{cid}",
+            headers={"User-Agent": "Project-Malaria-ReportStudio/1.0", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return out
+
+    containers = data.get("containers") if isinstance(data, dict) else None
+    if not isinstance(containers, dict):
+        return out
+
+    cna = containers.get("cna") if isinstance(containers.get("cna"), dict) else {}
+    adp_list = containers.get("adp") if isinstance(containers.get("adp"), list) else []
+    meta = data.get("cveMetadata") if isinstance(data.get("cveMetadata"), dict) else {}
+
+    if meta.get("datePublished"):
+        out["published"] = str(meta["datePublished"])[:10]
+
+    # Description (prefer English CNA description)
+    for d in (cna.get("descriptions") or []):
+        if isinstance(d, dict) and str(d.get("lang") or "").lower().startswith("en") and d.get("value"):
+            out["summary"] = re.sub(r"\s+", " ", str(d["value"])).strip()[:700]
+            break
+    if not out.get("summary") and cna.get("title"):
+        out["summary"] = str(cna["title"]).strip()[:400]
+
+    # Collect metrics & CWEs from CNA first, then CISA-ADP / other ADP blocks
+    sources: list[dict[str, Any]] = [cna]
+    has_cisa_adp = False
+    for adp in adp_list:
+        if not isinstance(adp, dict):
+            continue
+        short_name = str(((adp.get("providerMetadata") or {}).get("shortName")) or "").upper()
+        if "CISA" in short_name:
+            has_cisa_adp = True
+        sources.append(adp)
+
+    for src in sources:
+        if "cvss" not in out:
+            for m in (src.get("metrics") or []):
+                if not isinstance(m, dict):
+                    continue
+                for cvss_key in ("cvssV3_1", "cvssV3_0", "cvssV4_0", "cvssV2_0"):
+                    cv = m.get(cvss_key)
+                    if isinstance(cv, dict) and cv.get("baseScore") is not None:
+                        try:
+                            out["cvss"] = float(cv["baseScore"])
+                        except Exception:
+                            pass
+                        if cv.get("baseSeverity"):
+                            out["cvss_severity"] = str(cv["baseSeverity"]).upper()
+                        if cv.get("vectorString"):
+                            out["vector"] = str(cv["vectorString"]).strip()
+                        break
+                if "cvss" in out:
+                    break
+        if "cwe" not in out:
+            for pt in (src.get("problemTypes") or []):
+                if not isinstance(pt, dict):
+                    continue
+                for ptd in (pt.get("descriptions") or []):
+                    if not isinstance(ptd, dict):
+                        continue
+                    cwe_id = str(ptd.get("cweId") or "").upper()
+                    if not cwe_id:
+                        cm = CWE_RE.search(str(ptd.get("description") or ""))
+                        cwe_id = cm.group(0).upper() if cm else ""
+                    if cwe_id and CWE_RE.fullmatch(cwe_id):
+                        out["cwe"] = cwe_id
+                        break
+                if "cwe" in out:
+                    break
+
+    # Collect structured affected vendor/product/version ranges from CNA + ADP (authoritative semver bounds)
+    affected_entries: list[dict[str, Any]] = []
+    for src in sources:
+        for aff in (src.get("affected") or []):
+            if not isinstance(aff, dict):
+                continue
+            vers_clean = []
+            for vr in (aff.get("versions") or []):
+                if not isinstance(vr, dict):
+                    continue
+                vers_clean.append({
+                    "version": str(vr.get("version") or "").strip(),
+                    "lessThan": str(vr.get("lessThan") or "").strip(),
+                    "lessThanOrEqual": str(vr.get("lessThanOrEqual") or "").strip(),
+                    "status": str(vr.get("status") or "").strip().lower(),
+                    "versionType": str(vr.get("versionType") or "").strip().lower(),
+                })
+            affected_entries.append({
+                "vendor": str(aff.get("vendor") or "").strip(),
+                "product": str(aff.get("product") or "").strip(),
+                "cpes": [str(x).lower() for x in (aff.get("cpes") or []) if x],
+                "defaultStatus": str(aff.get("defaultStatus") or "").strip().lower(),
+                "versions": vers_clean,
+            })
+    if affected_entries:
+        out["affected"] = affected_entries
+
+    if out:
+        out["cisa_adp"] = has_cisa_adp
+        out["source_tag"] = "CVE.org / CISA-ADP" if has_cisa_adp else "CVE.org (CNA)"
+    return out
+
+
+# Package ecosystem map for exact semver CVE discovery via OSV.dev (catches GHSA/CNA CVEs missed by NVD keywordSearch)
+_OSV_PACKAGE_MAP: dict[str, list[tuple[str, str]]] = {
+    "jquery": [("npm", "jquery")],
+    "jquery-ui": [("npm", "jquery-ui")],
+    "jquery ui": [("npm", "jquery-ui")],
+    "ckeditor": [("npm", "ckeditor4"), ("npm", "ckeditor")],
+    "ckeditor4": [("npm", "ckeditor4")],
+    "tinymce": [("npm", "tinymce")],
+    "select2": [("npm", "select2")],
+    "fullcalendar": [("npm", "fullcalendar")],
+    "datatables": [("npm", "datatables.net")],
+    "bootstrap": [("npm", "bootstrap")],
+    "lodash": [("npm", "lodash")],
+    "axios": [("npm", "axios")],
+    "moment": [("npm", "moment")],
+    "dompurify": [("npm", "dompurify")],
+    "handlebars": [("npm", "handlebars")],
+    "swagger-ui": [("npm", "swagger-ui-dist"), ("npm", "swagger-ui")],
+    "angular": [("npm", "angular"), ("npm", "@angular/core")],
+    "react": [("npm", "react")],
+    "vue": [("npm", "vue")],
+    "express": [("npm", "express")],
+    "next.js": [("npm", "next")],
+    "nuxt": [("npm", "nuxt")],
+    "django": [("PyPI", "django")],
+    "flask": [("PyPI", "flask")],
+    "fastapi": [("PyPI", "fastapi")],
+    "laravel": [("Packagist", "laravel/framework")],
+    "symfony": [("Packagist", "symfony/symfony")],
+    "drupal": [("Packagist", "drupal/core")],
+    "spring boot": [("Maven", "org.springframework.boot:spring-boot")],
+    "spring": [("Maven", "org.springframework:spring-core"), ("Maven", "org.springframework.boot:spring-boot")],
+    "apache struts": [("Maven", "org.apache.struts:struts2-core")],
+    "apache tomcat": [("Maven", "org.apache.tomcat:tomcat-catalina")],
+    "apache tika": [("Maven", "org.apache.tika:tika-core")],
+}
+
+# Product matchers for CISA KEV catalog (vendor/product substrings)
+_KEV_PRODUCT_KEYWORDS: dict[str, tuple[list[str], list[str]]] = {
+    "apache": (["apache"], ["http server", "httpd"]),
+    "apache http server": (["apache"], ["http server", "httpd"]),
+    "apache tomcat": (["apache"], ["tomcat"]),
+    "apache struts": (["apache"], ["struts"]),
+    "apache tika": (["apache"], ["tika"]),
+    "nginx": (["nginx", "f5"], ["nginx"]),
+    "php": (["php"], ["php"]),
+    "wordpress": (["wordpress"], ["wordpress"]),
+    "drupal": (["drupal"], ["drupal"]),
+    "joomla": (["joomla"], ["joomla"]),
+    "jquery": (["jquery", "openjs"], ["jquery"]),
+    "openssh": (["openbsd", "openssh"], ["openssh"]),
+    "openssl": (["openssl"], ["openssl"]),
+    "gitlab": (["gitlab"], ["gitlab"]),
+    "jenkins": (["jenkins"], ["jenkins"]),
+    "grafana": (["grafana"], ["grafana"]),
+    "spring": (["vmware", "pivotal", "spring"], ["spring"]),
+    "spring boot": (["vmware", "pivotal", "spring"], ["spring"]),
+    "redis": (["redis"], ["redis"]),
+    "postgresql": (["postgresql"], ["postgresql"]),
+    "mysql": (["oracle", "mysql"], ["mysql"]),
+    "iis": (["microsoft"], ["internet information services", "iis"]),
+    "exim": (["exim"], ["exim"]),
+    "samba": (["samba"], ["samba"]),
+    "confluence": (["atlassian"], ["confluence"]),
+    "ivanti": (["ivanti"], ["connect secure", "policy secure", "epmm", "avalanche"]),
+    "fortios": (["fortinet"], ["fortios", "fortiproxy"]),
+    "pan-os": (["palo alto"], ["pan-os"]),
+}
+
+
+def _search_cisa_kev_for_product(prod: str, ver: str, limit: int = 6) -> list[str]:
+    """Search locally-cached CISA KEV catalog for actively exploited CVEs matching `prod` (fast, zero-latency)."""
+    kev_map = _load_cisa_kev_map()
+    if not kev_map:
+        return []
+    p_low = (prod or "").lower().strip()
+    rule = _KEV_PRODUCT_KEYWORDS.get(p_low)
+    matches: list[tuple[str, str]] = []  # (date_added, cve_id)
+    for cid, entry in kev_map.items():
+        if not isinstance(entry, dict):
+            continue
+        v_txt = str(entry.get("vendor") or "").lower()
+        p_txt = str(entry.get("product") or "").lower()
+        n_txt = str(entry.get("name") or "").lower()
+        s_txt = str(entry.get("short_description") or "").lower()
+        matched = False
+        if rule:
+            v_keys, p_keys = rule
+            v_ok = any(vk in v_txt or vk in p_txt for vk in v_keys)
+            p_ok = any(pk in p_txt or pk in n_txt for pk in p_keys)
+            matched = v_ok and p_ok
+        else:
+            tok = p_low.split()[0] if p_low else ""
+            if len(tok) >= 4 and (tok in p_txt or tok in v_txt):
+                matched = True
+        if not matched:
+            continue
+        # Exclude third-party WordPress/Drupal plugins when checking core software
+        if p_low in ("wordpress", "drupal", "joomla", "php", "jquery") and _THIRD_PARTY_PLUGIN_RE.search(f"{p_txt} {n_txt} {s_txt}"):
+            continue
+        # Quick pre-check on CISA short_description if it already mentions an explicit version bound that excludes `ver`
+        if s_txt and ver:
+            ok_pre, _ = _version_matches_cve_description(prod, ver, entry.get("short_description") or "")
+            if not ok_pre and any(k in s_txt for k in ("before ", "prior to ", "through ", "up to ", "fixed in ")):
+                continue
+        matches.append((str(entry.get("date_added") or ""), cid))
+
+    matches.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [cid for _, cid in matches[:limit]]
+
+
+def _search_osv_for_package(prod: str, ver: str, timeout: int = 6) -> list[dict[str, Any]]:
+    """Query OSV.dev structured semver API for exact package+version vulnerability matches (e.g. jquery 3.4.1 -> CVE-2020-11023)."""
+    p_low = (prod or "").lower().strip()
+    pkgs = _OSV_PACKAGE_MAP.get(p_low)
+    if not pkgs or not ver:
+        return []
+    found: dict[str, dict[str, Any]] = {}
+    for eco, pkg_name in pkgs:
+        try:
+            body = json.dumps({"package": {"name": pkg_name, "ecosystem": eco}, "version": ver}).encode("utf-8")
+            req = urllib.request.Request(
+                "https://api.osv.dev/v1/query",
+                data=body,
+                headers={"Content-Type": "application/json", "User-Agent": "Project-Malaria-ReportStudio/1.0"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception:
+            continue
+        for vuln in (data.get("vulns") or []):
+            if not isinstance(vuln, dict):
+                continue
+            aliases = [str(a).upper().strip() for a in (vuln.get("aliases") or [])]
+            vid = str(vuln.get("id") or "").upper().strip()
+            cve_ids = [a for a in aliases if CVE_RE.fullmatch(a)]
+            if not cve_ids and CVE_RE.fullmatch(vid):
+                cve_ids = [vid]
+            if not cve_ids:
+                continue
+            summary = re.sub(r"\s+", " ", str(vuln.get("summary") or vuln.get("details") or "")).strip()[:700]
+            db_spec = vuln.get("database_specific") if isinstance(vuln.get("database_specific"), dict) else {}
+            cwe_ids = [str(c).upper() for c in (db_spec.get("cwe_ids") or []) if CWE_RE.fullmatch(str(c).upper())]
+            vec = ""
+            for sev in (vuln.get("severity") or []):
+                if isinstance(sev, dict) and str(sev.get("score") or "").startswith("CVSS:"):
+                    vec = str(sev["score"]).strip()
+                    break
+            for cid in cve_ids:
+                if cid not in found:
+                    found[cid] = {
+                        "cve": cid,
+                        "summary": summary,
+                        "cwe": cwe_ids[0] if cwe_ids else "",
+                        "vector": vec,
+                        "published": str(vuln.get("published") or "")[:10],
+                        "osv_id": vid,
+                        "osv_verified": True,
+                    }
+    return list(found.values())
+
+
+def _call_cve_mcp_lookup(cve_id: str) -> dict[str, Any]:
+    """Lookup CVSS/vector/CWE/description/published date via local cve-mcp (NVD), with automatic CVE.org (CNA/CISA-ADP) & CISA KEV fallback."""
+    out: dict[str, Any] = {}
+    sources: list[str] = []
     res = _call_cve_mcp_tool("lookup_cve", {"cve_id": cve_id}, timeout=8)
     raw_content = ""
     if isinstance(res, dict):
@@ -1249,7 +1540,9 @@ def _call_cve_mcp_lookup(cve_id: str) -> dict[str, Any]:
     elif isinstance(res, str):
         raw_content = res.strip()
 
-    if raw_content:
+    # Guard against error strings from cve-mcp ("CVE not found", "Rate limit", etc.)
+    if raw_content and not re.search(r"(?i)^(error|not found|failed|could not find|no cve found)\b", raw_content):
+        sources.append("NVD")
         score_m = re.search(r"(?im)^Score:\s*(\d+(?:\.\d)?)\s*([A-Z]+)?", raw_content)
         if score_m:
             out["cvss"] = float(score_m.group(1))
@@ -1279,64 +1572,566 @@ def _call_cve_mcp_lookup(cve_id: str) -> dict[str, Any]:
         else:
             out["summary"] = raw_content[:400]
 
+    # Always enrich with CVE.org v5 API (CNA + CISA-ADP) when summary/CVSS/CWE OR structured affected ranges are missing
+    if not out.get("summary") or out.get("cvss") is None or not out.get("cwe") or not out.get("affected"):
+        org_info = _lookup_cve_org_api(cve_id)
+        if org_info:
+            for k in ("cvss", "cvss_severity", "vector", "published", "cwe", "summary", "affected"):
+                if out.get(k) in (None, "", []) and org_info.get(k) not in (None, "", []):
+                    out[k] = org_info[k]
+            if org_info.get("cisa_adp"):
+                out["cisa_adp"] = True
+            src_tag = str(org_info.get("source_tag") or "CVE.org")
+            if src_tag not in sources:
+                sources.append(src_tag)
+
+    # Fallback/supplement from CISA KEV catalog if present
+    kev_entry = _load_cisa_kev_map().get(str(cve_id).upper().strip())
+    if isinstance(kev_entry, dict):
+        if "CISA KEV" not in sources:
+            sources.append("CISA KEV")
+        if not out.get("summary") and kev_entry.get("short_description"):
+            out["summary"] = str(kev_entry["short_description"]).strip()[:700]
+        if not out.get("cwe") and kev_entry.get("cwes"):
+            out["cwe"] = str(kev_entry["cwes"][0]).upper()
+
     atk = _call_cve_mcp_tool("get_attack_mapping", {"cve_id": cve_id}, timeout=6)
     if atk:
         t_ids = sorted(set(re.findall(r"\bT\d{4}(?:\.\d{3})?\b", json.dumps(atk) if not isinstance(atk, str) else atk)))
         if t_ids:
             out["mitre_techniques"] = t_ids[:6]
+    if sources:
+        out["intel_sources"] = sources
     return out
 
 
 # Known product/version signature patterns for automatic Tech -> CVE discovery
 _TECH_VERSION_PATTERNS = [
     re.compile(
-        r"\b(Apache(?:\s+HTTP\s+Server|\s+Tomcat|\s+Tika|\s+Struts)?|nginx|OpenSSH|PHP|Python|WordPress|Drupal|Joomla|jQuery|Bootstrap|Laravel|Symfony|Django|Flask|FastAPI|Spring(?:\s+Boot)?|Express|Next\.js|Nuxt|React|Vue|Angular|Redis|PostgreSQL|MySQL|MariaDB|MongoDB|Elasticsearch|RabbitMQ|GitLab|Jenkins|Grafana|Keycloak|Harbor|MinIO| Envoy|Traefik|HAProxy|Lighttpd|IIS|OpenSSL|Exim|Postfix|Dovecot|ProFTPD|vsftpd|Samba)[/\s_-]+v?(\d+\.\d+(?:\.\d+)?(?:p\d+)?)\b",
+        r"\b(Apache(?:\s+HTTP\s+Server|\s+Tomcat|\s+Tika|\s+Struts)?|nginx|OpenSSH|PHP|Python|WordPress|Drupal|Joomla|jQuery(?:\s+UI|-UI)?|CKEditor4?|TinyMCE|Select2|FullCalendar|DataTables|Bootstrap|Lodash|Axios|Moment|DOMPurify|Handlebars|Swagger-UI|Laravel|Symfony|Django|Flask|FastAPI|Spring(?:\s+Boot)?|Express|Next\.js|Nuxt|React|Vue|Angular|Redis|PostgreSQL|MySQL|MariaDB|MongoDB|Elasticsearch|RabbitMQ|GitLab|Jenkins|Grafana|Keycloak|Harbor|MinIO|Envoy|Traefik|HAProxy|Lighttpd|IIS|OpenSSL|Exim|Postfix|Dovecot|ProFTPD|vsftpd|Samba|Confluence|Ivanti|FortiOS|PAN-OS)[/\s_@-]+v?(\d+\.\d+(?:\.\d+)?(?:p\d+)?)\b",
+        re.IGNORECASE,
+    ),
+    # JS/CSS asset URLs like jquery.min.js?ver=3.4.1 or bootstrap.bundle.min.js?v=4.5.0
+    re.compile(
+        r"\b(jQuery|Bootstrap|CKEditor|TinyMCE|Lodash|Axios|Moment|DOMPurify|Handlebars)(?:\.(?:min|slim|bundle))*\.(?:js|css)\?(?:ver|v)=(\d+\.\d+(?:\.\d+)?)\b",
         re.IGNORECASE,
     ),
 ]
 
+# Lines clearly coming from local attacker/scanner tools rather than the target host
+_ATTACKER_NOISE_LINE_RE = re.compile(
+    r"(?i)(traceback\s+\(most\s+recent|site-packages|/usr/lib/python|/opt/homebrew|llama-server|model_studio|control_plane|python3\s+-c|curl/\d|sqlmap/|nuclei\s+v|nmap\s+\d|playwright|node_modules|/app/)"
+)
 
-def discover_software_cves(text_corpus: str, asset_technologies: Optional[list[str]] = None) -> list[dict[str, Any]]:
-    """Extract versioned software signatures from dossier/assets and map them to CVEs via cve-mcp (:8009)."""
-    candidates: dict[str, tuple[str, str]] = {}
-    combined = (text_corpus or "") + "\n" + "\n".join(asset_technologies or [])
-    for pat in _TECH_VERSION_PATTERNS:
-        for m in pat.finditer(combined):
-            prod = re.sub(r"\s+", " ", m.group(1).strip())
-            ver = m.group(2).strip()
-            key = f"{prod.lower()} {ver.lower()}"
-            if key not in candidates:
-                candidates[key] = (prod, ver)
+# Negative/disproven context around an explicit CVE mention
+_NEGATIVE_CVE_CONTEXT_RE = re.compile(
+    r"(?i)\b(not\s+vulnerable|not\s+affected|non[- ]vulnerable|patched|already\s+fixed|remediated|mitigated|false\s+positive|failed\s+to\s+reproduce|unable\s+to\s+reproduce|could\s+not\s+be\s+reproduced|immune|no\s+evidence\s+of|does\s+not\s+affect|unaffected)\b|"
+    r"(ไม่พบช่องโหว่|แก้ไขแล้ว|ไม่ได้รับผลกระทบ|ไม่ใช่ช่องโหว่|แพตช์แล้ว|ไม่สามารถทำซ้ำได้)"
+)
+
+# Distro backport markers (Ubuntu / Debian / RHEL / CentOS)
+_DISTRO_BACKPORT_RE = re.compile(
+    r"(?i)\b(ubuntu|debian|rhel|centos|rocky|alma|fedora|el[789]|deb\d+u\d+|ubuntu\d+\.\d+)\b"
+)
+
+# Third-party plugin / CMS / unrelated app indicators when matching a core runtime/library
+_THIRD_PARTY_PLUGIN_RE = re.compile(
+    r"(?i)(\bplugin\s+for\s+wordpress\b|\btheme\s+for\s+wordpress\b|\bwordpress\s+plugin\b|\bwordpress\s+theme\b|"
+    r"\bplugin\s+for\s+drupal\b|\bextension\s+for\s+joomla\b|\bmodule\s+for\s+drupal\b|"
+    r"\bmigrate\s+helper\b|\bsourcecodester\b|\bphpgurukul\b|\bcodeastro\b|\bcampcodes\b|"
+    r"\bin\s+[a-z0-9_-]+\s+cms\b|\bplugin\s+for\b|\badd-on\s+for\b|\bextension\s+for\b)"
+)
+
+# Product-specific impossible/corrupt version sanity caps (e.g. plugin ?ver=7.1.5 misattributed to WordPress core)
+_PRODUCT_MAX_MAJOR: dict[str, int] = {
+    "wordpress": 6,
+    "jquery": 4,
+    "nginx": 2,
+    "apache": 2,
+    "apache http server": 2,
+    "php": 9,
+    "openssl": 4,
+    "openssh": 11,
+    "bootstrap": 6,
+}
+
+_TECH_CVE_CACHE_VER = 8
+
+
+def _parse_ver_tuple(ver_str: str) -> tuple[int, ...]:
+    nums = re.findall(r"\d+", str(ver_str or ""))
+    return tuple(int(x) for x in nums[:4]) if nums else ()
+
+
+def _cmp_ver(a: tuple[int, ...], b: tuple[int, ...]) -> int:
+    ln = max(len(a), len(b))
+    pa = a + (0,) * (ln - len(a))
+    pb = b + (0,) * (ln - len(b))
+    return -1 if pa < pb else (1 if pa > pb else 0)
+
+
+def _extract_positive_cves(text: str) -> tuple[list[str], list[dict[str, str]]]:
+    """Extract CVE IDs from text while rejecting CVEs mentioned in negative/disproven contexts."""
+    positive: list[str] = []
+    rejected: list[dict[str, str]] = []
+    seen_pos: set[str] = set()
+    seen_rej: set[str] = set()
+    raw = text or ""
+    for m in CVE_RE.finditer(raw):
+        cid = m.group(0).upper()
+        # Inspect sentence/window around the CVE mention
+        start = max(0, m.start() - 120)
+        end = min(len(raw), m.end() + 140)
+        window = raw[start:end]
+        # Narrow to the same line/sentence if newlines exist
+        line_start = raw.rfind("\n", start, m.start())
+        line_end = raw.find("\n", m.end(), end)
+        snippet = raw[(line_start + 1 if line_start != -1 else start):(line_end if line_end != -1 else end)]
+        neg = _NEGATIVE_CVE_CONTEXT_RE.search(snippet) or _NEGATIVE_CVE_CONTEXT_RE.search(window)
+        if neg:
+            if cid not in seen_rej:
+                seen_rej.add(cid)
+                rejected.append({
+                    "cve": cid,
+                    "reason": f"NEGATIVE_CONTEXT: ถูกกล่าวถึงในบริบทที่ไม่ได้รับผลกระทบ/แก้ไขแล้ว ({neg.group(0)})",
+                })
+            continue
+        if cid not in seen_pos:
+            seen_pos.add(cid)
+            positive.append(cid)
+    return positive, rejected
+
+
+def _affected_entry_matches_product(prod: str, aff: dict[str, Any]) -> bool:
+    """Check whether a CVE.org `affected` record actually refers to core product `prod` (not a random third-party app)."""
+    p_low = (prod or "").lower().strip()
+    aff_prod = str(aff.get("product") or "").lower().strip()
+    aff_vendor = str(aff.get("vendor") or "").lower().strip()
+    cpes = " ".join(str(c).lower() for c in (aff.get("cpes") or []))
+
+    # Explicit strict matchers for high-collision core products
+    strict_rules: dict[str, tuple[list[str], list[str]]] = {
+        "php": (["php", "php-fpm"], ["cpe:2.3:a:php:php:"]),
+        "jquery": (["jquery"], ["cpe:2.3:a:jquery:jquery:"]),
+        "jquery-ui": (["jquery ui", "jquery-ui"], ["cpe:2.3:a:jqueryui:jquery_ui:", "cpe:2.3:a:jquery:jquery_ui:"]),
+        "jquery ui": (["jquery ui", "jquery-ui"], ["cpe:2.3:a:jqueryui:jquery_ui:", "cpe:2.3:a:jquery:jquery_ui:"]),
+        "nginx": (["nginx", "nginx open source", "nginx plus"], ["cpe:2.3:a:nginx:nginx:", "cpe:2.3:a:f5:nginx:"]),
+        "apache": (["apache http server", "http server", "httpd"], ["cpe:2.3:a:apache:http_server:"]),
+        "apache http server": (["apache http server", "http server", "httpd"], ["cpe:2.3:a:apache:http_server:"]),
+        "wordpress": (["wordpress", "wordpress core"], ["cpe:2.3:a:wordpress:wordpress:"]),
+        "bootstrap": (["bootstrap"], ["cpe:2.3:a:getbootstrap:bootstrap:", "cpe:2.3:a:twbs:bootstrap:"]),
+        "ckeditor": (["ckeditor", "ckeditor 4", "ckeditor4"], ["cpe:2.3:a:ckeditor:ckeditor:"]),
+        "ckeditor4": (["ckeditor", "ckeditor 4", "ckeditor4"], ["cpe:2.3:a:ckeditor:ckeditor:"]),
+        "openssh": (["openssh"], ["cpe:2.3:a:openbsd:openssh:"]),
+        "openssl": (["openssl"], ["cpe:2.3:a:openssl:openssl:"]),
+    }
+    if p_low in strict_rules:
+        exact_names, cpe_prefixes = strict_rules[p_low]
+        if any(cp in cpes for cp in cpe_prefixes):
+            return True
+        if aff_prod in exact_names:
+            # Guard against random third-party vendor using product="PHP"
+            if p_low == "php" and aff_vendor and aff_vendor not in ("php", "php group", "the php group", "n/a"):
+                return False
+            if p_low == "wordpress" and aff_vendor and aff_vendor not in ("wordpress", "wordpress.org", "n/a"):
+                return False
+            return True
+        return False
+
+    # Generic product match
+    tok = p_low.split()[0] if p_low else ""
+    if not tok:
+        return False
+    return aff_prod == p_low or (len(tok) >= 4 and (tok in aff_prod or f":{tok}:" in cpes))
+
+
+def _extract_best_ver_tuple(raw: str) -> tuple[int, ...]:
+    """Extract the most specific version tuple from CNA strings like 'Apache HTTP Server 2.4 2.4.49'."""
+    tokens = re.findall(r"\b(\d+\.\d+(?:\.\d+)*(?:p\d+)?)\b", str(raw or ""))
+    if tokens:
+        # Prefer the longest/most specific token (last one breaks ties, e.g. '2.4.49' over '2.4')
+        best = max(tokens, key=lambda t: (len(t.split(".")), len(t)))
+        return _parse_ver_tuple(best)
+    return _parse_ver_tuple(raw)
+
+
+def _eval_compound_version_expr(v_det: tuple[int, ...], expr: str) -> Optional[bool]:
+    """Evaluate compound CNA version constraints like '>= 1.0.3, < 3.5.0' or '< 2.4.50'."""
+    ops = re.findall(r"(<=|>=|<|>|=)\s*v?(\d+\.\d+(?:\.\d+)*(?:p\d+)?)", str(expr or ""))
+    if not ops:
+        return None
+    for op, vtxt in ops:
+        vt = _parse_ver_tuple(vtxt)
+        if not vt:
+            continue
+        c = _cmp_ver(v_det, vt)
+        if op == "<" and not (c < 0):
+            return False
+        if op == "<=" and not (c <= 0):
+            return False
+        if op == ">" and not (c > 0):
+            return False
+        if op == ">=" and not (c >= 0):
+            return False
+        if op == "=" and not (c == 0):
+            return False
+    return True
+
+
+def _verify_against_cve_org_affected(prod: str, detected_ver: str, affected_list: Any) -> tuple[Optional[bool], str]:
+    """
+    Deterministically evaluate `prod detected_ver` against CVE.org v5 structured
+    `affected[].versions[]` ranges (e.g. PHP 8.4.28 vs `8.4.0 <= v < 8.4.28`,
+    jQuery 3.4.1 vs `>= 1.0.3, < 3.5.0`, Apache 2.4.49 vs `Apache HTTP Server 2.4 2.4.49`).
+    Returns:
+      - (True, reason)  if structured version range explicitly covers `detected_ver`
+      - (False, reason) if product mismatches OR `detected_ver` is outside/patched
+      - (None, reason)  if CVE.org lacks usable structured version bounds (fall back to prose)
+    """
+    if not isinstance(affected_list, list) or not affected_list:
+        return None, "NO_AFFECTED_DATA"
+
+    v_det = _parse_ver_tuple(detected_ver)
+    if not v_det:
+        return None, "UNPARSEABLE_VERSION"
+
+    # Check if CVE.org explicitly names affected products; if none match `prod`, reject immediately
+    named_entries = [a for a in affected_list if isinstance(a, dict) and (a.get("product") or a.get("cpes"))]
+    if not named_entries:
+        return None, "NO_NAMED_PRODUCTS"
+
+    matching = [a for a in named_entries if _affected_entry_matches_product(prod, a)]
+    if not matching:
+        actual = ", ".join(sorted(set(str(a.get("product") or "") for a in named_entries if a.get("product"))))[:90]
+        return False, f"CVE_ORG_PRODUCT_MISMATCH: CVE.org ระบุว่ากระทบ {actual or 'ผลิตภัณฑ์อื่น'} ไม่ใช่ {prod}"
+
+    evaluated_rules = False
+    is_affected = False
+    is_explicitly_unaffected = False
+    range_summaries: list[str] = []
+
+    for aff in matching:
+        default_status = str(aff.get("defaultStatus") or "").lower()
+        for vr in (aff.get("versions") or []):
+            if not isinstance(vr, dict):
+                continue
+            st = str(vr.get("status") or default_status or "").lower()
+            v_start_raw = str(vr.get("version") or "").strip()
+            v_lt_raw = str(vr.get("lessThan") or "").strip()
+            v_lte_raw = str(vr.get("lessThanOrEqual") or "").strip()
+
+            if v_start_raw.lower() in ("unspecified", "n/a", "unknown") and not v_lt_raw and not v_lte_raw:
+                continue
+
+            # 1) Compound operator strings directly inside `version`, e.g. ">= 1.0.3, < 3.5.0"
+            if any(op in v_start_raw for op in ("<", ">")) and not v_lt_raw and not v_lte_raw:
+                comp_hit = _eval_compound_version_expr(v_det, v_start_raw)
+                if comp_hit is not None:
+                    evaluated_rules = True
+                    range_summaries.append(v_start_raw)
+                    if comp_hit:
+                        if st == "affected":
+                            is_affected = True
+                        elif st == "unaffected":
+                            is_explicitly_unaffected = True
+                    continue
+
+            v_start = (0,) if v_start_raw in ("", "0", "*", "all") else _extract_best_ver_tuple(v_start_raw)
+            v_lt = _extract_best_ver_tuple(v_lt_raw) if v_lt_raw and v_lt_raw not in ("*", "unspecified") else ()
+            v_lte = _extract_best_ver_tuple(v_lte_raw) if v_lte_raw and v_lte_raw not in ("*", "unspecified") else ()
+
+            if v_lt:
+                evaluated_rules = True
+                start_lbl = v_start_raw or "0"
+                range_summaries.append(f"[{start_lbl}, < {v_lt_raw})")
+                lo_ok = (not v_start) or _cmp_ver(v_det, v_start) >= 0
+                hi_ok = _cmp_ver(v_det, v_lt) < 0
+                if lo_ok and hi_ok:
+                    if st == "affected":
+                        is_affected = True
+                    elif st == "unaffected":
+                        is_explicitly_unaffected = True
+            elif v_lte:
+                evaluated_rules = True
+                start_lbl = v_start_raw or "0"
+                range_summaries.append(f"[{start_lbl}, <= {v_lte_raw}]")
+                lo_ok = (not v_start) or _cmp_ver(v_det, v_start) >= 0
+                hi_ok = _cmp_ver(v_det, v_lte) <= 0
+                if lo_ok and hi_ok:
+                    if st == "affected":
+                        is_affected = True
+                    elif st == "unaffected":
+                        is_explicitly_unaffected = True
+            elif v_start_raw:
+                # Handle wildcard like "8.4.*" or "7.2.x" or exact version (including prefixed strings like "Apache HTTP Server 2.4 2.4.49")
+                wild_m = re.search(r"\b(\d+(?:\.\d+)*)\.(?:\*|x)\b", v_start_raw, re.I)
+                if wild_m:
+                    evaluated_rules = True
+                    prefix = _parse_ver_tuple(wild_m.group(1))
+                    range_summaries.append(v_start_raw)
+                    if prefix and v_det[:len(prefix)] == prefix:
+                        if st == "affected":
+                            is_affected = True
+                        elif st == "unaffected":
+                            is_explicitly_unaffected = True
+                elif v_start:
+                    evaluated_rules = True
+                    range_summaries.append(v_start_raw)
+                    cmp_res = _cmp_ver(v_det, v_start)
+                    if st == "affected" and cmp_res == 0:
+                        is_affected = True
+                    elif st == "unaffected" and cmp_res >= 0 and v_start[0] == v_det[0]:
+                        is_explicitly_unaffected = True
+
+    if not evaluated_rules:
+        return None, "NO_STRUCTURED_VERSIONS"
+
+    if is_explicitly_unaffected and not is_affected:
+        return False, f"ALREADY_FIXED_IN_VERSION (CVE.org): เวอร์ชัน {detected_ver} อยู่ในสถานะ unaffected"
+    if is_affected and not is_explicitly_unaffected:
+        return True, "CVE_ORG_SEMVER_CONFIRMED"
+    ranges_txt = ", ".join(range_summaries[:4])
+    return False, f"ALREADY_FIXED_IN_VERSION (CVE.org): ช่วงเวอร์ชันที่กระทบคือ {ranges_txt} (ตรวจพบ {detected_ver} ซึ่งแพตช์แล้ว/ไม่อยู่ในช่วง)"
+
+
+def _version_matches_cve_description(prod: str, detected_ver: str, desc: str) -> tuple[bool, str]:
+    """Deterministically verify whether `prod detected_ver` is actually within the vulnerable version range described by NVD."""
+    d_low = (desc or "").lower()
+    p_low = (prod or "").lower().strip()
+    if not d_low:
+        return False, "NO_NVD_DESCRIPTION"
+
+    # 1) Reject third-party plugins/themes/unrelated CMS apps when checking core software
+    if p_low in ("wordpress", "jquery", "php", "nginx", "apache", "apache http server", "bootstrap", "drupal", "joomla", "python", "react", "vue"):
+        if _THIRD_PARTY_PLUGIN_RE.search(d_low):
+            return False, f"THIRD_PARTY_PLUGIN_NOT_CORE: CVE เป็นของปลั๊กอิน/แอปภายนอก ไม่ใช่ {prod} core"
+
+    # 2) For PHP specifically, ensure it's PHP runtime itself (not a random PHP script/project)
+    if p_low == "php":
+        if not re.search(r"(?i)\b(?:in\s+php\b|php\s+(?:versions?\s+)?\d+\.\d+|php\s+before\s+\d+\.\d+|php\s+from\s+\d+\.\d+|php\s+through\s+\d+\.\d+|php-fpm)", desc[:260]):
+            return False, "UNRELATED_PHP_APP: ไม่ใช่ช่องโหว่ของ PHP runtime core"
+
+    # 3) For jQuery specifically, ensure jQuery library itself is the vulnerable subject (not "downgrade jQuery from 3.7.1")
+    if p_low == "jquery":
+        if not re.search(r"(?i)^\s*(?:in\s+)?jquery\b|\bjquery\s+(?:before|prior\s+to|through|versions?\s+|<=?|<)\s*\d", desc[:200]):
+            return False, "UNRELATED_JQUERY_MENTION: แค่กล่าวถึง jQuery ในคำอธิบาย ไม่ใช่ช่องโหว่ของไลบรารี jQuery"
+
+    # 4) Product must appear in the subject/opening portion of the description (not merely a footnote)
+    p_token = p_low.split()[0]
+    if p_token not in d_low[:260]:
+        return False, f"PRODUCT_MISMATCH: คำอธิบายหลักของ NVD ไม่ได้ระบุถึง {prod}"
+
+    v_det = _parse_ver_tuple(detected_ver)
+    if not v_det:
+        return True, "OK"
+
+    # 5) Check explicit "only affects X.Y.Z" statements
+    only_m = re.search(r"(?i)\bonly\s+affects?\s+[^.,;]{0,40}?v?(\d+\.\d+(?:\.\d+)?)\b", desc)
+    if only_m:
+        v_only = _parse_ver_tuple(only_m.group(1))
+        if v_only and _cmp_ver(v_det, v_only) != 0:
+            return False, f"EXACT_VERSION_MISMATCH: กระทบเฉพาะเวอร์ชัน {only_m.group(1)} (ตรวจพบ {detected_ver})"
+
+    # 6) Check exclusive upper bounds: "before [versions] 1.23.2 and 1.22.1", "prior to X", "fixed in X", "patched in X"
+    excl_bounds: list[tuple[str, tuple[int, ...]]] = []
+    for bm in re.finditer(
+        r"(?i)\b(?:before(?:\s+versions?)?|below(?:\s+versions?)?|under(?:\s+versions?)?|less\s+than|prior\s+to|fixed\s+in(?:\s+versions?)?|patched\s+in(?:\s+versions?)?|resolved\s+in(?:\s+versions?)?)\s+([0-9][0-9a-z.,\s/-]{1,45})",
+        desc,
+    ):
+        chunk = bm.group(1)
+        for vtxt in re.findall(r"\b(\d+\.\d+(?:\.\d+)?(?:p\d+)?)\b", chunk):
+            vt = _parse_ver_tuple(vtxt)
+            if vt:
+                excl_bounds.append((vtxt, vt))
+
+    if excl_bounds:
+        # Match same major.minor branch first (e.g. nginx 1.22.1 vs "before 1.23.2 and 1.22.1")
+        same_branch = [(s, vt) for s, vt in excl_bounds if len(vt) >= 2 and len(v_det) >= 2 and vt[:2] == v_det[:2]]
+        if same_branch:
+            if all(_cmp_ver(v_det, vt) >= 0 for _, vt in same_branch):
+                fixed_str = ", ".join(s for s, _ in same_branch)
+                return False, f"ALREADY_FIXED_IN_VERSION: แก้ไขแล้วในเวอร์ชัน {fixed_str} (ตรวจพบ {detected_ver})"
+        else:
+            # If detected version is >= ALL exclusive upper bounds in the same major line,
+            # OR newer than EVERY fixed/before version mentioned across earlier major branches (e.g. PHP 8.4 vs fixed in 7.3.11)
+            same_major = [(s, vt) for s, vt in excl_bounds if vt[0] == v_det[0]]
+            if same_major and all(_cmp_ver(v_det, vt) >= 0 for _, vt in same_major):
+                fixed_str = ", ".join(s for s, _ in same_major)
+                return False, f"ALREADY_FIXED_IN_VERSION: แก้ไขแล้วก่อนหน้า (fixed in {fixed_str}, ตรวจพบ {detected_ver})"
+            if not same_major and all(_cmp_ver(v_det, vt) >= 0 for _, vt in excl_bounds):
+                fixed_str = ", ".join(s for s, _ in excl_bounds[:4])
+                return False, f"ALREADY_FIXED_IN_EARLIER_MAJOR: แก้ไขแล้วตั้งแต่รุ่นก่อนหน้า (fixed in {fixed_str}, ตรวจพบ {detected_ver})"
+
+    # 7) Check inclusive upper bounds: "up to and including X", "through X", "<= X", "X.Y.Z to A.B.C"
+    incl_bounds: list[tuple[str, tuple[int, ...]]] = []
+    for im in re.finditer(
+        r"(?i)(?:(?:up\s+to,?\s+and\s+including,?|up\s+to|through|<=)\s+v?(\d+\.\d+(?:\.\d+)?(?:p\d+)?)\b|\b\d+\.\d+(?:\.\d+)?\s+to\s+v?(\d+\.\d+(?:\.\d+)?(?:p\d+)?)\b)",
+        desc,
+    ):
+        istr = im.group(1) or im.group(2)
+        vt = _parse_ver_tuple(istr)
+        if vt:
+            incl_bounds.append((istr, vt))
+    if incl_bounds:
+        same_major = [(s, vt) for s, vt in incl_bounds if vt[0] == v_det[0]]
+        if same_major and all(_cmp_ver(v_det, vt) > 0 for _, vt in same_major):
+            max_str = ", ".join(s for s, _ in same_major)
+            return False, f"ABOVE_AFFECTED_RANGE: กระทบถึงเวอร์ชัน {max_str} เท่านั้น (ตรวจพบ {detected_ver})"
+        if not same_major and all(_cmp_ver(v_det, vt) > 0 for _, vt in incl_bounds):
+            max_str = ", ".join(s for s, _ in incl_bounds[:4])
+            return False, f"ABOVE_AFFECTED_RANGE: กระทบเฉพาะรุ่นก่อนหน้าถึง {max_str} เท่านั้น (ตรวจพบ {detected_ver})"
+
+    # 8) Check explicit lower bounds: "from X.Y.Z before/through A.B.C" or "greater than or equal to X.Y.Z"
+    for lm in re.finditer(
+        r"(?i)(?:\bfrom\s+v?(\d+\.\d+(?:\.\d+)?)\s+(?:before|through|to|up\s+to)\b|(?:greater\s+than\s+or\s+equal\s+to|>=)\s+v?(\d+\.\d+(?:\.\d+)?)\b)",
+        desc,
+    ):
+        lstr = lm.group(1) or lm.group(2)
+        vl = _parse_ver_tuple(lstr)
+        if vl and _cmp_ver(v_det, vl) < 0:
+            return False, f"BELOW_AFFECTED_RANGE: กระทบตั้งแต่เวอร์ชัน {lstr} ขึ้นไป (ตรวจพบ {detected_ver})"
+
+    return True, "OK"
+
+
+def discover_software_cves(text_corpus: str, asset_technologies: Optional[list[str]] = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Extract target software versions cleanly and verify candidate CVEs against NVD product + semver + vector rules."""
+    candidates: dict[str, tuple[str, str, bool]] = {}
+    filtered_out: list[dict[str, Any]] = []
+
+    # Strip attacker/scanner tool noise lines before scanning for target software versions
+    clean_lines: list[str] = []
+    for ln in (text_corpus or "").splitlines():
+        if _ATTACKER_NOISE_LINE_RE.search(ln):
+            continue
+        clean_lines.append(ln)
+    for t in (asset_technologies or []):
+        if t and not _ATTACKER_NOISE_LINE_RE.search(str(t)):
+            clean_lines.append(str(t))
+
+    for ln in clean_lines:
+        # Skip plugin/theme asset URLs so ?ver=X.Y.Z on a plugin isn't misattributed to WordPress core
+        low_ln = ln.lower()
+        is_wp_plugin_url = "/wp-content/plugins/" in low_ln or "/wp-content/themes/" in low_ln
+        has_distro = bool(_DISTRO_BACKPORT_RE.search(ln))
+        for pat in _TECH_VERSION_PATTERNS:
+            for m in pat.finditer(ln):
+                prod = re.sub(r"\s+", " ", m.group(1).strip())
+                ver = m.group(2).strip()
+                p_low = prod.lower()
+                if p_low == "wordpress" and is_wp_plugin_url:
+                    continue
+                v_tup = _parse_ver_tuple(ver)
+                max_maj = _PRODUCT_MAX_MAJOR.get(p_low)
+                if max_maj is not None and v_tup and v_tup[0] > max_maj:
+                    filtered_out.append({
+                        "cve": f"{prod} {ver}",
+                        "software": f"{prod} {ver}",
+                        "reason": f"IMPOSSIBLE_VERSION: {prod} {ver} เกินเวอร์ชันจริงของ {prod} core (น่าจะเป็นเวอร์ชันปลั๊กอิน)",
+                    })
+                    continue
+                key = f"{p_low} {ver.lower()}"
+                prev = candidates.get(key)
+                candidates[key] = (prod, ver, bool(prev[2] or has_distro) if prev else has_distro)
 
     if not candidates:
-        return []
+        return [], filtered_out
 
     cache = _load_json_cache(TECH_CVE_CACHE_FILE)
     now = time.time()
     dirty = False
     results: list[dict[str, Any]] = []
 
-    for key, (prod, ver) in list(candidates.items())[:8]:
+    for key, (prod, ver, backport_suspected) in list(candidates.items())[:8]:
         cached = cache.get(key)
-        if isinstance(cached, dict) and (now - float(cached.get("cached_at", 0))) < 86400:
-            cves = cached.get("cves") or []
+        if (
+            isinstance(cached, dict)
+            and int(cached.get("cache_ver") or 0) == _TECH_CVE_CACHE_VER
+            and (now - float(cached.get("cached_at", 0))) < 86400
+        ):
+            cves = list(cached.get("cves") or [])
+            rej_list = list(cached.get("rejected") or [])
         else:
-            resp = _call_cve_mcp_tool("search_cves", {"query": f"{prod} {ver}", "limit": 4}, timeout=8)
+            # Multi-source discovery: 1) CISA KEV catalog, 2) OSV.dev exact semver API, 3) NVD via cve-mcp
+            kev_cves = _search_cisa_kev_for_product(prod, ver, limit=6)
+            osv_entries = _search_osv_for_package(prod, ver, timeout=6)
+            osv_by_cve = {str(e["cve"]).upper(): e for e in osv_entries if e.get("cve")}
+
+            resp = _call_cve_mcp_tool("search_cves", {"query": f"{prod} {ver}", "limit": 6}, timeout=8)
             raw_txt = json.dumps(resp, ensure_ascii=False) if resp is not None else ""
-            cves = sorted(set(c.upper() for c in CVE_RE.findall(raw_txt)))[:4]
-            cache[key] = {"product": prod, "version": ver, "cves": cves, "cached_at": now}
+            nvd_cves = sorted(set(c.upper() for c in CVE_RE.findall(raw_txt)))[:6]
+
+            # Combine candidates preserving priority: CISA KEV -> OSV exact semver -> NVD keyword
+            candidate_cves: list[str] = []
+            for cid in kev_cves + list(osv_by_cve.keys()) + nvd_cves:
+                if cid not in candidate_cves:
+                    candidate_cves.append(cid)
+            candidate_cves = candidate_cves[:12]
+
+            kev_map_local = _load_cisa_kev_map()
+            cves = []
+            rej_list = []
+            scored_cves: list[tuple[int, float, str]] = []  # (is_not_kev, -cvss, cid)
+
+            for cid in candidate_cves:
+                osv_hit = osv_by_cve.get(cid)
+                info = _call_cve_mcp_lookup(cid)
+                desc = str(info.get("summary") or (osv_hit or {}).get("summary") or "")
+                vec = str(info.get("vector") or (osv_hit or {}).get("vector") or "").upper()
+                # Gate C: Reject local-only (AV:L / AV:P) banner candidates for remote web pentests
+                if "/AV:L/" in vec or "/AV:P/" in vec:
+                    rej_list.append({
+                        "cve": cid,
+                        "software": f"{prod} {ver}",
+                        "reason": f"LOCAL_ONLY_VECTOR ({vec.split('/')[1] if '/' in vec else 'AV:L'}): ไม่สามารถโจมตีจากระยะไกลผ่านเว็บได้",
+                    })
+                    continue
+                if osv_hit and osv_hit.get("osv_verified"):
+                    # OSV.dev already verified exact structured semver ranges against ecosystem advisories (e.g. GHSA/npm/PyPI)
+                    ok, reason = True, "OSV_SEMVER_VERIFIED"
+                else:
+                    # Prefer CVE.org v5 machine-readable structured affected[].versions[] bounds first!
+                    org_ok, org_reason = _verify_against_cve_org_affected(prod, ver, info.get("affected"))
+                    if org_ok is not None:
+                        ok, reason = org_ok, org_reason
+                    else:
+                        ok, reason = _version_matches_cve_description(prod, ver, desc)
+                if ok:
+                    is_kev = 0 if cid in kev_map_local else 1
+                    cvss_num = float(info.get("cvss") or 0.0)
+                    scored_cves.append((is_kev, -cvss_num, cid))
+                else:
+                    rej_list.append({
+                        "cve": cid,
+                        "software": f"{prod} {ver}",
+                        "reason": reason,
+                    })
+
+            scored_cves.sort(key=lambda x: (x[0], x[1], x[2]))
+            cves = [cid for _, _, cid in scored_cves[:8]]
+            cache[key] = {
+                "cache_ver": _TECH_CVE_CACHE_VER,
+                "product": prod,
+                "version": ver,
+                "cves": cves,
+                "rejected": rej_list,
+                "cached_at": now,
+            }
             dirty = True
 
-        results.append({
-            "software": f"{prod} {ver}",
-            "product": prod,
-            "version": ver,
-            "cves": cves,
-        })
+        filtered_out.extend(rej_list)
+        if cves:
+            results.append({
+                "software": f"{prod} {ver}",
+                "product": prod,
+                "version": ver,
+                "cves": cves[:8],
+                "backport_suspected": backport_suspected,
+            })
 
     if dirty:
         _save_json_cache(TECH_CVE_CACHE_FILE, cache)
-    return results
+    return results, filtered_out
 
 
 # Deterministic Vulnerability Taxonomy Rules (CWE + OWASP Top 10 + MITRE ATT&CK)
@@ -1446,7 +2241,8 @@ def map_finding_standards(finding: dict[str, Any], tech_discoveries: Optional[li
         str(finding.get(k) or "")
         for k in ("name", "vulnclass", "summary", "evidence", "report", "node_detail")
     )
-    explicit_cves = sorted(set(c.upper() for c in CVE_RE.findall(blob)))
+    explicit_cves, _ = _extract_positive_cves(blob)
+    explicit_cves = sorted(set(explicit_cves))
     matched_tech_cves: list[str] = []
     matched_software: list[str] = []
     for td in (tech_discoveries or []):
@@ -1536,10 +2332,10 @@ def enrich_cves(cve_ids: list[str], vex_by_cve: Optional[dict[str, dict[str, str
         except Exception:
             pass
 
-    for cid in need_mcp[:10]:
+    for cid in need_mcp[:16]:
         mcp_info = _call_cve_mcp_lookup(cid)
         entry = cache.get(cid) or {}
-        for k in ("cvss", "cvss_severity", "vector", "published", "cwe", "mitre_techniques", "summary"):
+        for k in ("cvss", "cvss_severity", "vector", "published", "cwe", "mitre_techniques", "summary", "cisa_adp", "intel_sources"):
             if mcp_info.get(k) not in (None, "", []):
                 entry[k] = mcp_info[k]
         entry["cached_at"] = now
@@ -1573,11 +2369,14 @@ def enrich_cves(cve_ids: list[str], vex_by_cve: Optional[dict[str, dict[str, str
         else:
             priority = "P3 - Standard"
 
-        eng_summary = str(cinfo.get("summary") or "")
+        eng_summary = str(cinfo.get("summary") or (kev.get("short_description") if kev else "") or "")
         vec = str(cinfo.get("vector") or "")
-        cwe_val = str(cinfo.get("cwe") or "")
+        cwe_val = str(cinfo.get("cwe") or ((kev.get("cwes") or [""])[0] if kev else "") or "")
         cvss_val = cinfo.get("cvss")
         thai_sum = str(cinfo.get("thai_summary_ai") or "") or _build_instant_thai_cve_summary(cid, eng_summary, vec, cvss_val, cwe_val)
+        sources = list(cinfo.get("intel_sources") or [])
+        if in_kev and "CISA KEV" not in sources:
+            sources.append("CISA KEV")
 
         out.append({
             "cve": cid,
@@ -1585,8 +2384,12 @@ def enrich_cves(cve_ids: list[str], vex_by_cve: Optional[dict[str, dict[str, str
             "epss_pct": epss_pct,
             "epss_percentile": cinfo.get("epss_percentile"),
             "in_cisa_kev": in_kev,
+            "kev_name": kev.get("name", "") if kev else "",
             "kev_due_date": kev.get("due_date", "") if kev else "",
             "kev_ransomware": kev.get("ransomware_use", "") if kev else "",
+            "kev_required_action": kev.get("required_action", "") if kev else "",
+            "cisa_adp": bool(cinfo.get("cisa_adp")),
+            "intel_sources": sources,
             "cvss": cvss_val,
             "cvss_severity": cinfo.get("cvss_severity", ""),
             "vector": vec,
@@ -1666,6 +2469,17 @@ def harvest_task_dossier(task_id: int = 0, workspace_path: str = "", extra_notes
                         "justification": str(ef.get("vex_justification") or ""),
                     }
 
+    # Automatic Anti-FP Skeptical Gate (Deterministic + Traffic Diff + Q-Learning + cached LLM verdicts)
+    skeptical_verdicts: dict[str, Any] = {}
+    if resolved_tid > 0:
+        try:
+            import bugtrace_upgrades as _btu
+            _aj = _btu.auto_judge_task_findings(resolved_tid, use_llm=False, force=False)
+            if isinstance(_aj, dict) and isinstance(_aj.get("verdicts"), dict):
+                skeptical_verdicts = _aj["verdicts"]
+        except Exception:
+            skeptical_verdicts = {}
+
     detailed_findings = []
     if isinstance(findings, list):
         for f in findings[:16]:
@@ -1674,11 +2488,30 @@ def harvest_task_dossier(task_id: int = 0, workspace_path: str = "", extra_notes
             nid = f.get("node_id") or f.get("id")
             fid = f.get("finding_id") or f.get("id")
             ef = ent_by_id.get(int(fid or 0)) or ent_by_node.get(int(nid or 0)) or {}
-            if ef.get("triage_status") == "noise":
+            f_status = str(f.get("status") or ef.get("status") or "").strip().lower()
+            if ef.get("triage_status") == "noise" or f_status in ("false_positive", "ignored", "duplicate"):
                 continue  # Exclude Noise/False Positives from active risk findings
+            sv = skeptical_verdicts.get(str(fid or "")) or skeptical_verdicts.get(str(nid or ""))
+            if (
+                isinstance(sv, dict)
+                and sv.get("verdict") == "likely_false_positive"
+                and f_status not in ("confirmed", "fixed", "resolved")
+            ):
+                suppressed_noise.append({
+                    "id": fid or nid,
+                    "title": f.get("name") or f.get("summary") or f"Finding #{fid or nid}",
+                    "severity": f.get("severity") or "info",
+                    "triage_status": "auto_blocked_fp",
+                    "skeptical_score": sv.get("score"),
+                    "suppression_reason": f"Auto-blocked by Skeptical Anti-FP Gate ({sv.get('score')}/10): {sv.get('reasoning_th') or ''}",
+                    "triggered_codes": (sv.get("deterministic") or {}).get("triggered_codes") or [],
+                })
+                continue
             detail = _call_artex_mcp("get_task_node_detail", {"task_id": resolved_tid, "id": int(nid)}) if (resolved_tid > 0 and nid) else None
             traffic = _call_artex_mcp("get_finding_traffic", {"finding_id": int(fid or nid or 0), "limit": 2}) if (fid or nid) else None
             merged_f = dict(f)
+            if isinstance(sv, dict):
+                merged_f["skeptical_verdict"] = sv
             if ef:
                 merged_f["fingerprint"] = ef.get("fingerprint", "")
                 merged_f["triage_status"] = ef.get("triage_status", "new")
@@ -1695,7 +2528,16 @@ def harvest_task_dossier(task_id: int = 0, workspace_path: str = "", extra_notes
         detailed_findings = [ef for ef in ent_findings if ef.get("triage_status") != "noise"][:16]
 
     evidence_images = []
-    if EVIDENCE_DIR.is_dir():
+    evidence_screenshots: list[dict[str, Any]] = []
+    try:
+        import screenshot_manager as _sm
+        if resolved_tid > 0:
+            _listing = _sm.list_screenshots(resolved_tid)
+            evidence_screenshots = list(_listing.get("screenshots") or [])[:16]
+            evidence_images = [str(s.get("rel_path") or s.get("name") or "") for s in evidence_screenshots if s.get("rel_path") or s.get("name")]
+    except Exception:
+        pass
+    if not evidence_images and resolved_tid <= 0 and EVIDENCE_DIR.is_dir():
         imgs = sorted(
             [p for p in EVIDENCE_DIR.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg")],
             key=lambda p: p.stat().st_mtime,
@@ -1795,21 +2637,32 @@ def harvest_task_dossier(task_id: int = 0, workspace_path: str = "", extra_notes
                 paths_found.insert(0, norm_p)
         return list(matched_a.values())[:6], paths_found[:8]
 
-    cve_blob = json.dumps(
-        {
-            "findings": detailed_findings,
-            "facts": expanded_facts,
-            "briefing": str(briefing.get("briefing_markdown") or "")[:4000],
-            "extra_notes": extra_notes,
-        },
-        ensure_ascii=False,
-    )
-    software_cves = discover_software_cves(cve_blob, asset_techs)
+    # Build genuine newline-delimited corpus (NEVER single-line json.dumps, otherwise
+    # _ATTACKER_NOISE_LINE_RE matching one noisy tool line would drop the entire corpus!)
+    cve_lines: list[str] = []
+    for mf in detailed_findings:
+        for k in ("name", "vulnclass", "summary", "evidence", "report", "node_detail"):
+            val = str(mf.get(k) or "").strip()
+            if val:
+                cve_lines.append(val)
+    for fc in expanded_facts:
+        for k in ("summary", "full_detail", "detail"):
+            val = str(fc.get(k) or "").strip()
+            if val:
+                cve_lines.append(val)
+    if briefing.get("briefing_markdown"):
+        cve_lines.append(str(briefing["briefing_markdown"])[:4000])
+    if extra_notes:
+        cve_lines.append(str(extra_notes))
+    cve_blob = "\n".join(cve_lines)
+    software_cves, auto_filtered_cves = discover_software_cves(cve_blob, asset_techs)
 
     # Map every active finding to CVE (if applicable) + CWE + OWASP Top 10 + MITRE ATT&CK + full Evidence/Reproduce details
     finding_mappings: list[dict[str, Any]] = []
     confirmed_cve_to_findings: dict[str, list[dict[str, Any]]] = {}
-    discovered_cve_ids = list(CVE_RE.findall(cve_blob))
+    pos_explicit_cves, neg_explicit_cves = _extract_positive_cves(cve_blob)
+    discovered_cve_ids = list(pos_explicit_cves)
+    auto_filtered_cves.extend(neg_explicit_cves)
     for sc in software_cves:
         discovered_cve_ids.extend(sc.get("cves") or [])
 
@@ -1860,10 +2713,13 @@ def harvest_task_dossier(task_id: int = 0, workspace_path: str = "", extra_notes
 
     # Map CVE -> Software -> Source Facts/Findings -> Assets, Paths, Raw Evidence & Safe Reproduce Guide!
     cve_to_softwares: dict[str, list[str]] = {}
+    cve_backport_flag: dict[str, bool] = {}
     for sc in software_cves:
         sw_name = str(sc.get("software") or "")
         for cid in (sc.get("cves") or []):
             cve_to_softwares.setdefault(cid, []).append(sw_name)
+            if sc.get("backport_suspected"):
+                cve_backport_flag[cid] = True
 
     for citem in cve_intel:
         cid = citem["cve"]
@@ -1922,6 +2778,7 @@ def harvest_task_dossier(task_id: int = 0, workspace_path: str = "", extra_notes
         is_confirmed = len(linked_findings) > 0
         citem["confirmation_status"] = "confirmed" if is_confirmed else "candidate"
         citem["matched_software"] = sw_list
+        citem["backport_suspected"] = bool(cve_backport_flag.get(cid)) and not is_confirmed
         citem["affected_assets"] = list(c_assets.values())[:6]
         citem["affected_paths"] = c_paths[:6]
         citem["source_refs"] = source_refs[:4]
@@ -1984,6 +2841,33 @@ def harvest_task_dossier(task_id: int = 0, workspace_path: str = "", extra_notes
             "paths": fp,
         })
 
+    # Separate operator-dismissed (VEX not_affected) CVEs out of active list into filtered_cves
+    active_cve_intel: list[dict[str, Any]] = []
+    vex_filtered_cves: list[dict[str, Any]] = []
+    for citem in cve_intel:
+        if citem.get("vex_status") == "not_affected":
+            vex_filtered_cves.append({
+                "cve": citem["cve"],
+                "software": ", ".join(citem.get("matched_software") or []),
+                "reason": f"VEX_NOT_AFFECTED: {citem.get('vex_justification') or 'Operator marked as False Positive / Not Affected'}",
+                "vex_dismissed": True,
+                "cvss": citem.get("cvss"),
+                "summary": citem.get("summary") or "",
+            })
+        else:
+            active_cve_intel.append(citem)
+    cve_intel = active_cve_intel
+
+    # Deduplicate filtered_cves
+    seen_filt: set[str] = set()
+    filtered_cves: list[dict[str, Any]] = []
+    for fc_item in vex_filtered_cves + auto_filtered_cves:
+        fkey = f"{fc_item.get('cve')}|{fc_item.get('software') or ''}"
+        if fkey in seen_filt:
+            continue
+        seen_filt.add(fkey)
+        filtered_cves.append(fc_item)
+
     all_cwes = sorted({c for fm in finding_mappings for c in (fm.get("cwes") or [])} | {str(c.get("cwe")) for c in cve_intel if c.get("cwe")})
     all_owasp = sorted({str(fm.get("owasp")) for fm in finding_mappings if fm.get("owasp")})
     all_mitre = sorted({m for fm in finding_mappings for m in (fm.get("mitre_attack") or [])} | {m for c in cve_intel for m in (c.get("mitre_techniques") or [])})
@@ -1993,6 +2877,8 @@ def harvest_task_dossier(task_id: int = 0, workspace_path: str = "", extra_notes
         "cve_count": len(cve_intel),
         "confirmed_cve_count": sum(1 for c in cve_intel if c.get("confirmation_status") == "confirmed"),
         "candidate_cve_count": sum(1 for c in cve_intel if c.get("confirmation_status") == "candidate"),
+        "filtered_cve_count": len(filtered_cves),
+        "filtered_cves": filtered_cves[:30],
         "kev_count": sum(1 for c in cve_intel if c.get("in_cisa_kev")),
         "cwe_count": len(all_cwes),
         "owasp_count": len(all_owasp),
@@ -2007,6 +2893,24 @@ def harvest_task_dossier(task_id: int = 0, workspace_path: str = "", extra_notes
         "findings": finding_mappings,
         "recon_facts": recon_facts_view,
     }
+
+    compliance_summary = None
+    try:
+        import compliance_templates as _ct
+        if resolved_tid > 0:
+            _cstate = _ct.get_task_checklist(resolved_tid)
+            if _cstate.get("mode") == "standard" and (_cstate.get("items") or []):
+                _citems = _cstate.get("items") or []
+                compliance_summary = {
+                    "template_id": _cstate.get("template_id"),
+                    "template_name": _cstate.get("template_name"),
+                    "progress": _cstate.get("progress"),
+                    "issues": [it for it in _citems if it.get("status") == "Issues"],
+                    "passed_count": sum(1 for it in _citems if it.get("status") == "Pass"),
+                    "na_count": sum(1 for it in _citems if it.get("status") == "N/A"),
+                }
+    except Exception:
+        compliance_summary = None
 
     return {
         "task_id": resolved_tid,
@@ -2025,10 +2929,12 @@ def harvest_task_dossier(task_id: int = 0, workspace_path: str = "", extra_notes
         "cve_intel": cve_intel,
         "software_cves": software_cves,
         "standards_mapping": standards_mapping,
+        "compliance_checklist": compliance_summary,
         "facts": expanded_facts[:40],
         "chat_history": chat_hist,
         "workspace_snapshot": ws_snapshot,
         "evidence_images": evidence_images,
+        "evidence_screenshots": evidence_screenshots,
         "extra_notes": (extra_notes or "").strip(),
     }
 
@@ -2059,7 +2965,18 @@ def _format_dossier_for_prompt(dossier: dict[str, Any]) -> str:
         parts.append(f"Shared Workspace / Folder: {dossier['workspace_path']}")
     if dossier.get("extra_notes"):
         parts.append(f"Operator Focus Notes: {dossier['extra_notes']}")
-    if dossier.get("evidence_images"):
+    if dossier.get("evidence_screenshots"):
+        shot_lines = [
+            f"- file: {s.get('name')} (rel: {s.get('rel_path')}) | finding_id: {s.get('finding_id') or '-'} | URL: {s.get('url')} | Caption: {s.get('caption') or s.get('title') or '-'}"
+            for s in dossier["evidence_screenshots"][:14]
+        ]
+        parts.append(
+            "=== EVIDENCE IMAGE MANIFEST (สำหรับวางตำแหน่งรูปให้ระบบ pull_image ดึงแปะอัตโนมัติ) ===\n"
+            "วางตำแหน่งรูปตรงจุดที่เกี่ยวข้องในเนื้อหาด้วย block `{\"type\": \"pull_image\", \"file\": \"<ชื่อไฟล์.png>\", \"caption\": \"<คำอธิบายภาษาไทย>\"}` "
+            "หรือแท็กในข้อความ `[[PULL_IMAGE: <ชื่อไฟล์.png> | <คำอธิบายภาษาไทย>]]` แล้วระบบจะรันฟังก์ชัน pull_image ดึงภาพจริงมาแปะให้โดยอัตโนมัติ:\n"
+            + "\n".join(shot_lines)
+        )
+    elif dossier.get("evidence_images"):
         parts.append(f"Available Evidence Screenshots in evidence/: {', '.join(dossier['evidence_images'])}")
 
     if dossier.get("quality_gate"):
@@ -2073,6 +2990,19 @@ def _format_dossier_for_prompt(dossier: dict[str, Any]) -> str:
 
     if dossier.get("cve_intel"):
         parts.append("\n=== CVE / EPSS / CISA KEV / CVSS / MITRE RISK INTELLIGENCE (บังคับแสดงรหัส CVE, CVSS, EPSS%, สถานะ KEV และ VEX ในตารางและหัวข้อช่องโหว่) ===\n" + json.dumps(dossier["cve_intel"], ensure_ascii=False, indent=2)[:4500])
+
+    if dossier.get("compliance_checklist"):
+        cc = dossier["compliance_checklist"]
+        prog = cc.get("progress") or {}
+        cc_lines = [
+            f"Standard: {cc.get('template_name')} ({cc.get('template_id')})",
+            f"Progress: {prog.get('completed', 0)}/{prog.get('total', 0)} ({prog.get('percent', 0)}%) — Pass: {prog.get('pass', 0)} | Issues: {prog.get('issues', 0)} | N/A: {prog.get('na', 0)} | Remaining: {prog.get('not_started', 0)}",
+        ]
+        for iss in (cc.get("issues") or [])[:20]:
+            cc_lines.append(
+                f"  * [{iss.get('id')}] ({iss.get('category')}) {iss.get('name')} | Target: {iss.get('affected_target') or '-'} | Likelihood: {iss.get('likelihood') or '-'} | Impact: {iss.get('impact') or '-'} | Risk: {iss.get('risk') or '-'} | Notes: {str(iss.get('notes') or '')[:240]}"
+            )
+        parts.append("\n=== COMPLIANCE CHECKLIST & OTG RISK MATRIX (อ้างอิง Test ID เช่น WSTG-* และระดับความเสี่ยงตามตารางนี้) ===\n" + "\n".join(cc_lines))
 
     if dossier.get("software_cves"):
         parts.append("\n=== AUTO-DISCOVERED SOFTWARE VERSION -> CVE MAPPING (จาก cve-mcp NVD Lookup) ===\n" + json.dumps(dossier["software_cves"], ensure_ascii=False, indent=2)[:2500])
@@ -2247,11 +3177,26 @@ def _normalize_blocks(blocks: list[dict[str, Any]], section_title: str) -> list[
                             norm_rows.append(padded)
                     if len(norm_rows) >= 2:
                         out.append({"type": "table", "rows": norm_rows, "header": True})
-        elif ty in ("figure", "placeholder"):
-            cap = _sanitize_block_text(b.get("caption") or "หลักฐานประกอบจากการตรวจสอบ")
-            img = str(b.get("image") or "").strip()
-            if ty == "figure" and img:
-                out.append({"type": "figure", "image": img, "caption": cap})
+        elif ty in ("figure", "placeholder", "pull_image", "image_slot", "image"):
+            cap = _sanitize_block_text(b.get("caption") or b.get("text") or "หลักฐานประกอบจากการตรวจสอบ")
+            img = str(b.get("image") or b.get("file") or b.get("filename") or b.get("src") or "").strip()
+            url_ref = str(b.get("url") or "").strip()
+            fid_ref = 0
+            try:
+                fid_ref = int(b.get("finding_id") or 0)
+            except Exception:
+                fid_ref = 0
+            if ty in ("pull_image", "image_slot", "image") or img or url_ref or fid_ref > 0:
+                slot: dict[str, Any] = {
+                    "type": "pull_image" if ty in ("pull_image", "image_slot", "image") else "figure",
+                    "image": img,
+                    "caption": cap,
+                }
+                if url_ref:
+                    slot["url"] = url_ref
+                if fid_ref > 0:
+                    slot["finding_id"] = fid_ref
+                out.append(slot)
             else:
                 out.append({"type": "placeholder", "caption": cap})
         elif ty == "note":
@@ -2308,7 +3253,8 @@ def _validate_section_blocks(
     if len(joined.strip()) < 420:
         issues.append(f"เนื้อหาในหัวข้อ '{section_spec.get('title')}' สั้นเกินไป ({len(joined.strip())} ตัวอักษร) ต้องอธิบายเชิงเทคนิคอย่างละเอียดอย่างน้อย 500+ ตัวอักษร")
 
-    leftover_ph = PLACEHOLDER_RE.findall(joined)
+    joined_clean = _PULL_IMAGE_INLINE_RE.sub("", joined)
+    leftover_ph = PLACEHOLDER_RE.findall(joined_clean)
     if leftover_ph:
         issues.append(f"ยังมี Placeholder ที่ยังไม่ได้เติมข้อมูลจริงหลงเหลืออยู่: {', '.join(leftover_ph[:5])}")
 
@@ -2332,7 +3278,7 @@ def _build_section_system_prompt(style_rules: list[str]) -> str:
         "  * `{\"type\": \"bullet\", \"text\": \"...\"}`\n"
         "  * `{\"type\": \"table\", \"rows\": [[\"คอลัมน์ 1\", \"คอลัมน์ 2\"], [\"ข้อมูลจริง 1\", \"ข้อมูลจริง 2\"]]}` (แถวแรกคือหัวตาราง และต้องมีแถวข้อมูลจริงอย่างน้อย 1-15 แถว)\n"
         "  * `{\"type\": \"code\", \"lines\": [\"บรรทัดโค้ดหรือโครงสร้างไฟล์...\"]}`\n"
-        "  * `{\"type\": \"figure\", \"image\": \"ชื่อไฟล์.png\", \"caption\": \"คำอธิบายรูป\"}` (เฉพาะกรณีมีไฟล์จริงใน Available Evidence Screenshots)\n"
+        "  * `{\"type\": \"pull_image\", \"file\": \"ชื่อไฟล์.png\", \"caption\": \"คำอธิบายรูปภาษาไทย\"}` (หรือใส่แท็ก `[[PULL_IMAGE: ชื่อไฟล์.png | คำอธิบายรูป]]` ในเนื้อหา — แค่ระบุตำแหน่งและชื่อไฟล์จาก EVIDENCE IMAGE MANIFEST หรือ URL เป้าหมาย แล้วฟังก์ชัน `pull_image` ของระบบจะดึงไฟล์ภาพจริงมาแปะให้อัตโนมัติโดยที่คุณไม่ต้องจัดการดึงไฟล์เอง)\n"
         "  * `{\"type\": \"status\", \"value\": \"Tested - ยืนยันผลจากการตรวจสอบจริง\"}`\n"
         "  * `{\"type\": \"note\", \"text\": \"...\"}` และ `{\"type\": \"signature\", \"date\": \"...\", \"unit\": \"ฝ่ายปฏิบัติการทางไซเบอร์ สำนักปฏิบัติการ\"}` (เฉพาะหัวข้อสุดท้ายเมื่อได้รับคำสั่ง)\n"
         "ห้ามส่งข้อความอื่นนอกเหนือจาก JSON `{\"blocks\": [...]}`!"
@@ -2419,6 +3365,386 @@ def _fallback_guarantee_section(
     return blocks
 
 
+_PULL_IMAGE_INLINE_RE = re.compile(
+    r"\[\[\s*(?:PULL_IMAGE|IMAGE|IMG|SCREENSHOT)\s*:\s*([^\]|]+?)(?:\s*\|\s*([^\]]*))?\s*\]\]",
+    re.IGNORECASE,
+)
+
+
+def _match_screenshot_record(
+    ref: str,
+    shots: list[dict[str, Any]],
+    *,
+    finding_id: int = 0,
+    url_hint: str = "",
+) -> dict[str, Any] | None:
+    """Resolve a model-specified filename / shot_id / URL / finding_id to a captured screenshot."""
+    raw = (ref or "").strip().strip("`\"'")
+    raw_low = raw.lower()
+    base_low = os.path.basename(raw_low) if raw_low else ""
+    stem_low = os.path.splitext(base_low)[0] if base_low else ""
+    url_low = (url_hint or "").strip().lower()
+
+    # 1) Exact rel_path / filename / shot_id match
+    if raw_low:
+        for s in shots:
+            rp = str(s.get("rel_path") or "").lower()
+            nm = str(s.get("name") or "").lower()
+            sid = str(s.get("id") or "").lower()
+            if raw_low in (rp, nm, sid) or (base_low and base_low in (nm, os.path.basename(rp))) or (stem_low and stem_low == sid):
+                return s
+
+    # 2) Exact or suffix URL/path match (e.g. "/app.js", "app.js", "https://target/styles.css")
+    for needle in (url_low, raw_low):
+        if not needle:
+            continue
+        for s in shots:
+            su = str(s.get("url") or "").lower()
+            if not su:
+                continue
+            spath = urllib.parse.urlparse(su).path.lower()
+            if needle == su or needle == spath or (len(needle) >= 4 and (su.endswith(needle) or spath.endswith("/" + needle.lstrip("/")))):
+                return s
+
+    # 3) Explicit finding_id match
+    if finding_id > 0:
+        for s in shots:
+            if int(s.get("finding_id") or 0) == finding_id:
+                return s
+
+    # 4) Fuzzy caption/filename keyword match (e.g. "finding_42", "styles", "login")
+    if raw_low:
+        m_fid = re.search(r"(?:finding[_#-]?|f#)(\d+)", raw_low)
+        if m_fid:
+            fid_num = int(m_fid.group(1))
+            for s in shots:
+                if int(s.get("finding_id") or 0) == fid_num:
+                    return s
+        for s in shots:
+            cap_low = str(s.get("caption") or "").lower()
+            su_low = str(s.get("url") or "").lower()
+            if stem_low and len(stem_low) >= 4 and (stem_low in su_low or stem_low in cap_low):
+                return s
+    return None
+
+
+def pull_image_for_slot(
+    ref: str,
+    *,
+    task_id: int,
+    shots: list[dict[str, Any]],
+    caption: str = "",
+    finding_id: int = 0,
+    url_hint: str = "",
+    target_origin: str = "",
+    workspace_path: str = "",
+    auto_capture_missing_urls: bool = True,
+) -> tuple[dict[str, Any] | None, str]:
+    """Deterministic `pull_image` resolver:
+    Takes a lightweight slot specified by the model (filename, shot_id, finding_id, or URL)
+    and returns `(figure_block, resolution_source)` ready for assemble.py (.docx) & Markdown."""
+    matched = _match_screenshot_record(ref, shots, finding_id=finding_id, url_hint=url_hint)
+    if matched:
+        rel = str(matched.get("rel_path") or matched.get("name") or "")
+        if (EVIDENCE_DIR / rel).is_file():
+            sh_cap = str(caption or matched.get("caption") or matched.get("title") or "").strip()
+            sh_url = str(matched.get("url") or "").strip()
+            full_cap = f"{sh_cap} ({sh_url})" if (sh_cap and sh_url and sh_url not in sh_cap) else (sh_cap or sh_url or "หลักฐานภาพหน้าจอ")
+            return ({
+                "type": "figure",
+                "image": rel,
+                "image_url": str(matched.get("image_url") or ""),
+                "caption": full_cap,
+                "width_cm": 15.0,
+                "border": True,
+            }, "matched_shot")
+
+    # Check direct image file inside EVIDENCE_DIR / task folder / workspace
+    raw = (ref or "").strip().strip("`\"'")
+    if raw and not re.match(r"^https?://", raw, re.IGNORECASE):
+        cand_paths = [
+            EVIDENCE_DIR / raw,
+            EVIDENCE_DIR / f"task-{task_id}" / os.path.basename(raw),
+            EVIDENCE_DIR / os.path.basename(raw),
+        ]
+        if workspace_path:
+            cand_paths.append(Path(workspace_path) / raw)
+            cand_paths.append(Path(workspace_path) / os.path.basename(raw))
+        for cp in cand_paths:
+            try:
+                if cp.is_file() and cp.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+                    # Ensure file lives under EVIDENCE_DIR so assemble.py & web preview can both read it
+                    try:
+                        rel_str = str(cp.resolve().relative_to(EVIDENCE_DIR.resolve()))
+                    except ValueError:
+                        dst_dir = EVIDENCE_DIR / f"task-{max(0, int(task_id or 0))}"
+                        dst_dir.mkdir(parents=True, exist_ok=True)
+                        dst = dst_dir / os.path.basename(cp.name)
+                        shutil.copy2(cp, dst)
+                        rel_str = str(dst.resolve().relative_to(EVIDENCE_DIR.resolve()))
+                    return ({
+                        "type": "figure",
+                        "image": rel_str,
+                        "caption": caption or os.path.basename(rel_str),
+                        "width_cm": 15.0,
+                        "border": True,
+                    }, "local_file")
+            except Exception:
+                continue
+
+    # On-demand live capture if model placed an HTTP URL (or target-relative /path) not yet screenshotted
+    if auto_capture_missing_urls:
+        live_url = ""
+        if url_hint and re.match(r"^https?://", url_hint, re.IGNORECASE):
+            live_url = url_hint.strip()
+        elif raw and re.match(r"^https?://", raw, re.IGNORECASE):
+            live_url = raw
+        elif raw.startswith("/") and target_origin:
+            live_url = urllib.parse.urljoin(target_origin.rstrip("/") + "/", raw)
+        if live_url:
+            try:
+                import screenshot_manager as _sm
+                cap_res = _sm.capture_screenshot(
+                    task_id=task_id,
+                    url=live_url,
+                    caption=caption or f"Report Evidence ({live_url})",
+                    finding_id=finding_id,
+                    source="report_pull",
+                    full_page=False,
+                    dedupe=True,
+                )
+                if cap_res.get("ok") and cap_res.get("screenshot"):
+                    sh = cap_res["screenshot"]
+                    shots.append(sh)
+                    sh_cap = str(caption or sh.get("caption") or "").strip()
+                    full_cap = f"{sh_cap} ({live_url})" if (sh_cap and live_url not in sh_cap) else (sh_cap or live_url)
+                    return ({
+                        "type": "figure",
+                        "image": str(sh.get("rel_path") or sh.get("name") or ""),
+                        "image_url": str(sh.get("image_url") or ""),
+                        "caption": full_cap,
+                        "width_cm": 15.0,
+                        "border": True,
+                    }, "live_captured")
+            except Exception:
+                pass
+
+    return None, "unresolved"
+
+
+def pull_images_into_blocks(
+    blocks: list[dict[str, Any]],
+    *,
+    task_id: int,
+    dossier: dict[str, Any],
+    auto_capture_missing_urls: bool = True,
+    auto_place_unplaced_findings: bool = True,
+    append_remaining_appendix: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Post-LLM deterministic Image Puller:
+    1) Expands every model-placed `pull_image`/`figure` block and inline `[[PULL_IMAGE: file | caption]]`
+       marker into a real verified `figure` block pointing to the PNG in `pipeline/evidence/task-<id>/`.
+    2) Auto-places remaining finding-linked screenshots inline right inside the matching finding subsection.
+    3) Appends any unplaced general evidence screenshots cleanly at the end without duplicates."""
+    shots: list[dict[str, Any]] = list(dossier.get("evidence_screenshots") or [])
+    if not shots and task_id > 0:
+        try:
+            import screenshot_manager as _sm
+            shots = list((_sm.list_screenshots(task_id).get("screenshots") or []))
+        except Exception:
+            shots = []
+
+    target_origin = ""
+    raw_target = str(dossier.get("task_target") or "").strip()
+    if raw_target:
+        t_m = re.search(r"https?://[^\s<>'\"`)\]}]+", raw_target, re.IGNORECASE)
+        if t_m:
+            p = urllib.parse.urlparse(t_m.group(0))
+            target_origin = f"{p.scheme}://{p.netloc}"
+    workspace_path = str(dossier.get("workspace_path") or "")
+
+    stats = {
+        "from_model_slots": 0,
+        "live_captured": 0,
+        "auto_inlined": 0,
+        "appendix_attached": 0,
+        "unresolved_slots": 0,
+        "pulled_total": 0,
+    }
+    used_rel_paths: set[str] = set()
+    resolved_blocks: list[dict[str, Any]] = []
+
+    def _register_fig(fig: dict[str, Any], mode: str):
+        rel = str(fig.get("image") or "").strip()
+        if rel:
+            used_rel_paths.add(rel)
+        resolved_blocks.append(fig)
+        stats["pulled_total"] += 1
+        if mode == "live_captured":
+            stats["live_captured"] += 1
+            stats["from_model_slots"] += 1
+        elif mode in ("matched_shot", "local_file"):
+            stats["from_model_slots"] += 1
+
+    # Stage 1: Resolve all explicit model blocks & inline [[PULL_IMAGE: ...]] markers at exact positions
+    for b in blocks:
+        ty = str(b.get("type") or "").strip().lower()
+        if ty in ("pull_image", "image_slot", "figure", "placeholder"):
+            ref = str(b.get("image") or b.get("file") or b.get("filename") or "").strip()
+            url_hint = str(b.get("url") or "").strip()
+            fid_hint = int(b.get("finding_id") or 0) if str(b.get("finding_id") or "").isdigit() else 0
+            cap = str(b.get("caption") or "").strip()
+            if ref or url_hint or fid_hint > 0:
+                fig, mode = pull_image_for_slot(
+                    ref,
+                    task_id=task_id,
+                    shots=shots,
+                    caption=cap,
+                    finding_id=fid_hint,
+                    url_hint=url_hint,
+                    target_origin=target_origin,
+                    workspace_path=workspace_path,
+                    auto_capture_missing_urls=auto_capture_missing_urls,
+                )
+                if fig:
+                    _register_fig(fig, mode)
+                else:
+                    stats["unresolved_slots"] += 1
+                    resolved_blocks.append({"type": "placeholder", "caption": cap or f"ไม่พบไฟล์ภาพ: {ref or url_hint}"})
+            else:
+                resolved_blocks.append(b)
+            continue
+
+        # Check text-bearing blocks for inline [[PULL_IMAGE: filename | caption]] tags
+        if ty in ("plain", "bullet", "dash", "numbered", "lead", "note") and isinstance(b.get("text"), str):
+            txt = b["text"]
+            matches = list(_PULL_IMAGE_INLINE_RE.finditer(txt))
+            if matches:
+                cleaned_txt = _PULL_IMAGE_INLINE_RE.sub("", txt).strip()
+                if cleaned_txt:
+                    b_copy = dict(b)
+                    b_copy["text"] = cleaned_txt
+                    resolved_blocks.append(b_copy)
+                for m in matches:
+                    ref_tok = (m.group(1) or "").strip()
+                    cap_tok = (m.group(2) or "").strip()
+                    fig, mode = pull_image_for_slot(
+                        ref_tok,
+                        task_id=task_id,
+                        shots=shots,
+                        caption=cap_tok,
+                        target_origin=target_origin,
+                        workspace_path=workspace_path,
+                        auto_capture_missing_urls=auto_capture_missing_urls,
+                    )
+                    if fig:
+                        _register_fig(fig, mode)
+                    else:
+                        stats["unresolved_slots"] += 1
+                        resolved_blocks.append({"type": "placeholder", "caption": cap_tok or f"ไม่พบไฟล์ภาพ: {ref_tok}"})
+                continue
+
+        resolved_blocks.append(b)
+
+    # Stage 2: Smart inline placement for unplaced finding-linked screenshots right under matching sections
+    if auto_place_unplaced_findings and shots:
+        unplaced_finding_shots = [
+            s for s in shots
+            if str(s.get("rel_path") or "").strip() not in used_rel_paths
+            and (int(s.get("finding_id") or 0) > 0 or str(s.get("source") or "") == "auto_finding")
+        ]
+        for sh in unplaced_finding_shots:
+            rel = str(sh.get("rel_path") or sh.get("name") or "").strip()
+            if not rel or rel in used_rel_paths or not (EVIDENCE_DIR / rel).is_file():
+                continue
+            fid = int(sh.get("finding_id") or 0)
+            sh_url = str(sh.get("url") or "")
+            sh_path = urllib.parse.urlparse(sh_url).path.strip()
+            # Build strong matching tokens (finding ID, specific endpoint path like /app.js or /api/documents)
+            tokens: list[str] = []
+            if fid > 0:
+                tokens.extend([f"finding #{fid}", f"finding {fid}", f"#{fid}"])
+            if sh_path and len(sh_path) >= 4 and sh_path != "/":
+                tokens.append(sh_path.lower())
+                if os.path.basename(sh_path) and len(os.path.basename(sh_path)) >= 4:
+                    tokens.append(os.path.basename(sh_path).lower())
+
+            # Find best matching content block (preferring finding details over executive summary)
+            insert_idx = -1
+            for idx_b, blk in enumerate(resolved_blocks):
+                bty = str(blk.get("type") or "")
+                if bty in ("heading", "signature", "figure", "placeholder"):
+                    continue
+                btxt = " ".join([
+                    str(blk.get("text") or ""),
+                    str(blk.get("label") or ""),
+                    " ".join(str(x) for x in (blk.get("lines") or [])) if bty == "code" else "",
+                ]).lower()
+                if any(tok in btxt for tok in tokens):
+                    insert_idx = idx_b + 1
+                    # Advance past an immediately following code/bullet block of the same finding
+                    while insert_idx < len(resolved_blocks) and resolved_blocks[insert_idx].get("type") in ("code", "bullet", "dash"):
+                        insert_idx += 1
+                    break
+
+            if insert_idx > 0:
+                sh_cap = str(sh.get("caption") or sh.get("title") or "").strip()
+                full_cap = f"{sh_cap} ({sh_url})" if (sh_cap and sh_url and sh_url not in sh_cap) else (sh_cap or sh_url or "หลักฐานภาพหน้าจอ")
+                fig_blk = {
+                    "type": "figure",
+                    "image": rel,
+                    "image_url": str(sh.get("image_url") or ""),
+                    "caption": full_cap,
+                    "width_cm": 15.0,
+                    "border": True,
+                }
+                resolved_blocks.insert(insert_idx, fig_blk)
+                used_rel_paths.add(rel)
+                stats["auto_inlined"] += 1
+                stats["pulled_total"] += 1
+
+    # Stage 3: Append any remaining unplaced screenshots to Visual Evidence Appendix (before signature if present)
+    if append_remaining_appendix and shots:
+        remaining = [
+            s for s in shots[:12]
+            if str(s.get("rel_path") or "").strip() not in used_rel_paths
+            and (EVIDENCE_DIR / str(s.get("rel_path") or s.get("name") or "")).is_file()
+        ]
+        if remaining:
+            appendix_blocks: list[dict[str, Any]] = [
+                {"type": "heading", "text": "ภาคผนวกหลักฐานภาพหน้าจอจากการตรวจสอบ (Visual Evidence Screenshots)"},
+                {
+                    "type": "plain",
+                    "text": f"ภาพหน้าจอหลักฐานจริงเพิ่มเติมจำนวน {len(remaining)} รายการจากภารกิจ Task #{task_id} เพื่อประกอบการยืนยันสถานะระบบและซอร์สโค้ดฝั่งไคลเอนต์",
+                },
+            ]
+            for sh in remaining:
+                rel = str(sh.get("rel_path") or sh.get("name") or "").strip()
+                sh_cap = str(sh.get("caption") or sh.get("title") or "").strip()
+                sh_url = str(sh.get("url") or "").strip()
+                full_cap = f"{sh_cap} ({sh_url})" if (sh_cap and sh_url and sh_url not in sh_cap) else (sh_cap or sh_url or "Evidence Screenshot")
+                appendix_blocks.append({
+                    "type": "figure",
+                    "image": rel,
+                    "image_url": str(sh.get("image_url") or ""),
+                    "caption": full_cap,
+                    "width_cm": 15.0,
+                    "border": True,
+                })
+                used_rel_paths.add(rel)
+                stats["appendix_attached"] += 1
+                stats["pulled_total"] += 1
+
+            # Insert right before trailing signature block if one exists
+            sig_idx = next((i for i in range(len(resolved_blocks) - 1, -1, -1) if resolved_blocks[i].get("type") == "signature"), -1)
+            if sig_idx >= 0:
+                resolved_blocks = resolved_blocks[:sig_idx] + appendix_blocks + resolved_blocks[sig_idx:]
+            else:
+                resolved_blocks.extend(appendix_blocks)
+
+    return resolved_blocks, stats
+
+
 def _render_markdown_from_spec(spec: dict[str, Any]) -> str:
     lines: list[str] = []
     for idx, t in enumerate(spec.get("titles") or []):
@@ -2470,8 +3796,13 @@ def _render_markdown_from_spec(spec: dict[str, Any]) -> str:
             fig_no += 1
             cap = b.get("caption", "")
             img = b.get("image", "")
+            img_url = b.get("image_url", "")
             if ty == "figure" and img:
-                lines.append(f"\n> **[รูปภาพที่ {fig_no}]** `{img}` - {cap}\n")
+                if img_url:
+                    lines.append(f"\n![รูปภาพที่ {fig_no}: {cap}]({img_url})\n")
+                    lines.append(f"*รูปภาพที่ {fig_no}: {cap} (`{img}`)*\n")
+                else:
+                    lines.append(f"\n> **[รูปภาพที่ {fig_no}]** `{img}` - {cap}\n")
             else:
                 lines.append(f"\n> **[กรอบรูปภาพที่ {fig_no}]** {cap}\n")
         elif ty == "note":
@@ -2505,6 +3836,22 @@ def _run_report_job(
         tpl = next((t for t in templates if t.get("id") == template_id), None)
         if not tpl:
             tpl = next((t for t in templates if t.get("is_default")), templates[0])
+
+        if task_id > 0:
+            _upd(status="running", stage="กำลังคัดกรอง False Positive ด้วย Skeptical Anti-FP Gate + Q-Learning Memory...")
+            try:
+                import bugtrace_upgrades as _btu
+                _btu.auto_judge_task_findings(task_id=task_id, use_llm=True, force=False)
+            except Exception:
+                pass
+
+        if task_id > 0:
+            _upd(status="running", stage="Skeptical Anti-FP Gate: กำลังตรวจสอบหลักฐานและคัดกรอง False Positive อัตโนมัติก่อนสร้างรายงาน...")
+            try:
+                import bugtrace_upgrades as _btu
+                _btu.auto_judge_task_findings(task_id, use_llm=True, force=False)
+            except Exception:
+                pass
 
         _upd(status="running", stage="กำลังดึงหลักฐาน ข้อค้นพบ และโครงสร้างไฟล์จากภารกิจ (Harvesting Dossier)...")
         dossier = harvest_task_dossier(task_id=task_id, workspace_path=workspace_path, extra_notes=extra_notes)
@@ -2575,6 +3922,15 @@ def _run_report_job(
             all_blocks.extend(sec_blocks)
             _upd(completed_sections=idx + 1)
 
+        _upd(stage="กำลังดึงภาพหลักฐานอัตโนมัติ (pull_image) มาแปะตามตำแหน่งในรายงาน...")
+        all_blocks, pull_stats = pull_images_into_blocks(
+            all_blocks,
+            task_id=resolved_tid,
+            dossier=dossier,
+            auto_capture_missing_urls=True,
+            auto_place_unplaced_findings=True,
+            append_remaining_appendix=True,
+        )
         _upd(stage="กำลังประกอบไฟล์รายงาน Word (.docx) และ Markdown (.md)...")
         target_label = dossier.get("task_target") or Path(dossier.get("workspace_path") or "").name or dossier.get("task_title") or f"Task #{resolved_tid}"
         doc_titles = list(bp.get("doc_titles") or [])
@@ -2620,9 +3976,11 @@ def _run_report_job(
             "sections": sum(1 for b in all_blocks if b.get("type") == "heading"),
             "subsections": sum(1 for b in all_blocks if b.get("type") == "sub"),
             "tables": sum(1 for b in all_blocks if b.get("type") == "table"),
+            "figures": sum(1 for b in all_blocks if b.get("type") == "figure"),
             "blocks": len(all_blocks),
             "chars": len(md_content),
             "gate_repairs": gate_repairs,
+            "image_pull": pull_stats,
             "docx_size_bytes": docx_path.stat().st_size if docx_path.is_file() else 0,
             "md_size_bytes": md_path.stat().st_size if md_path.is_file() else 0,
         }

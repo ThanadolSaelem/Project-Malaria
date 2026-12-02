@@ -38,9 +38,11 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
 import type { LLMProfile, Task } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 import { AssetsTab } from "./_tabs/assets-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
+import { ChecklistTab } from "./_tabs/checklist-tab";
 import { CoverageGraphTab } from "./_tabs/coverage-graph-tab";
 import { CredentialsTab } from "./_tabs/credentials-tab";
 import { FindingsTab } from "./_tabs/findings-tab";
@@ -48,24 +50,137 @@ import { GovernanceTab } from "./_tabs/governance-tab";
 import { GraphTab } from "./_tabs/graph-tab";
 import { InterceptTab } from "./_tabs/intercept-tab";
 import { OverviewTab } from "./_tabs/overview-tab";
+import { FilesTab } from "./_tabs/files-tab";
 import { ReportTab } from "./_tabs/report-tab";
 import { RetestsTab } from "./_tabs/retests-tab";
+import { ScreenshotsTab } from "./_tabs/screenshots-tab";
+import { SearchesTab } from "./_tabs/searches-tab";
 import { SessionsTab } from "./_tabs/sessions-tab";
+import { VectorStoreTab } from "./_tabs/vector-store-tab";
 
-const TABS = [
+type MainTab =
+  | "sessions"
+  | "overview"
+  | "findings"
+  | "scope"
+  | "governance"
+  | "searches"
+  | "vector_store"
+  | "files"
+  | "screenshots"
+  | "report";
+type OverviewSub = "summary" | "graph" | "coverage" | "broadcast";
+type FindingsSub = "findings" | "retests" | "checklist";
+type ScopeSub = "assets" | "credentials";
+type GovernanceSub = "governance" | "intercept";
+
+const TABS: { value: MainTab; label: string }[] = [
   { value: "sessions", label: "Sessions" },
-  { value: "overview", label: "Overview" },
-  { value: "graph", label: "Exploration graph" },
-  { value: "broadcast", label: "Broadcast" },
-  { value: "findings", label: "Findings" },
-  { value: "retests", label: "Retests" },
-  { value: "assets", label: "Test assets" },
-  { value: "credentials", label: "Credentials" },
-  { value: "coverage", label: "Asset coverage" },
-  { value: "intercept", label: "Interception approval" },
-  { value: "governance", label: "Governance" },
+  { value: "overview", label: "Overview & Graphs" },
+  { value: "findings", label: "Findings & Retests" },
+  { value: "scope", label: "Scope & Auth" },
+  { value: "governance", label: "Governance & Safety" },
+  { value: "searches", label: "Searches" },
+  { value: "vector_store", label: "Vector Store" },
+  { value: "files", label: "Files" },
+  { value: "screenshots", label: "Screenshots" },
   { value: "report", label: "Report" },
 ];
+
+function resolveInitialTabs(raw: string): {
+  main: MainTab;
+  overviewSub?: OverviewSub;
+  findingsSub?: FindingsSub;
+  scopeSub?: ScopeSub;
+  governanceSub?: GovernanceSub;
+} {
+  switch (raw) {
+    case "sessions":
+      return { main: "sessions" };
+    case "overview":
+    case "summary":
+      return { main: "overview", overviewSub: "summary" };
+    case "graph":
+      return { main: "overview", overviewSub: "graph" };
+    case "coverage":
+      return { main: "overview", overviewSub: "coverage" };
+    case "broadcast":
+      return { main: "overview", overviewSub: "broadcast" };
+    case "findings":
+      return { main: "findings", findingsSub: "findings" };
+    case "retests":
+      return { main: "findings", findingsSub: "retests" };
+    case "checklist":
+    case "compliance":
+      return { main: "findings", findingsSub: "checklist" };
+    case "scope":
+    case "assets":
+      return { main: "scope", scopeSub: "assets" };
+    case "credentials":
+      return { main: "scope", scopeSub: "credentials" };
+    case "governance":
+      return { main: "governance", governanceSub: "governance" };
+    case "intercept":
+      return { main: "governance", governanceSub: "intercept" };
+    case "searches":
+      return { main: "searches" };
+    case "vector_store":
+    case "vector-store":
+    case "memory":
+      return { main: "vector_store" };
+    case "files":
+      return { main: "files" };
+    case "screenshots":
+      return { main: "screenshots" };
+    case "report":
+      return { main: "report" };
+    default:
+      return { main: "sessions" };
+  }
+}
+
+function SubViewBar<T extends string>({
+  items,
+  value,
+  onChange,
+}: {
+  items: { value: T; label: string; badge?: number }[];
+  value: T;
+  onChange: (next: T) => void;
+}) {
+  return (
+    <div className="mb-4 flex flex-wrap items-center gap-1.5 border-b pb-3">
+      {items.map((item) => {
+        const active = item.value === value;
+        return (
+          <button
+            key={item.value}
+            type="button"
+            onClick={() => onChange(item.value)}
+            className={cn(
+              "inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 font-medium text-xs transition-colors",
+              active
+                ? "border-foreground bg-foreground text-background shadow-xs"
+                : "border-border bg-card/60 text-muted-foreground hover:border-foreground/40 hover:text-foreground",
+            )}
+          >
+            <span>{item.label}</span>
+            {item.badge !== undefined && item.badge > 0 && (
+              <span
+                className={cn(
+                  "inline-flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 font-mono text-[10px] font-semibold leading-none",
+                  active ? "bg-background text-foreground" : "bg-amber-500 text-white",
+                )}
+              >
+                {item.badge > 99 ? "99+" : item.badge}
+              </span>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
 
 function taskProfileIDs(task: Task): string[] {
   if (task.llm_profile_ids && task.llm_profile_ids.length > 0) {
@@ -214,12 +329,27 @@ function TaskDetailInner() {
   const [task, setTask] = React.useState<Task | null>(null);
   const [paused, setPaused] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
-  const [tab, setTab] = React.useState(() => (TABS.some((t) => t.value === urlTab) ? urlTab : "sessions"));
+  const initial = React.useMemo(() => resolveInitialTabs(urlTab), [urlTab]);
+  const [tab, setTab] = React.useState<MainTab>(() => initial.main);
+  const [overviewSub, setOverviewSub] = React.useState<OverviewSub>(() => initial.overviewSub ?? "summary");
+  const [findingsSub, setFindingsSub] = React.useState<FindingsSub>(() => initial.findingsSub ?? "findings");
+  const [scopeSub, setScopeSub] = React.useState<ScopeSub>(() => initial.scopeSub ?? "assets");
+  const [governanceSub, setGovernanceSub] = React.useState<GovernanceSub>(() => initial.governanceSub ?? "governance");
   React.useEffect(() => {
-    if (urlTab && TABS.some((t) => t.value === urlTab)) setTab(urlTab);
+    if (!urlTab) return;
+    const resolved = resolveInitialTabs(urlTab);
+    setTab(resolved.main);
+    if (resolved.overviewSub) setOverviewSub(resolved.overviewSub);
+    if (resolved.findingsSub) setFindingsSub(resolved.findingsSub);
+    if (resolved.scopeSub) setScopeSub(resolved.scopeSub);
+    if (resolved.governanceSub) setGovernanceSub(resolved.governanceSub);
   }, [urlTab]);
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
   const [reportJobActive, setReportJobActive] = React.useState<{ completed_sections: number; total_sections: number } | null>(null);
+  const [screenshotCount, setScreenshotCount] = React.useState<number>(0);
+  const [searchCount, setSearchCount] = React.useState<number>(0);
+  const [vectorCount, setVectorCount] = React.useState<number>(0);
+  const [fileCount, setFileCount] = React.useState<number>(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
   const [switchingChat, setSwitchingChat] = React.useState(false);
@@ -268,13 +398,42 @@ function TaskDetailInner() {
             setReportJobActive(null);
           }
         })
-        .catch(() => {});
+        .catch(() => { });
     };
     pollReportJob();
     const timer = setInterval(pollReportJob, 4000);
     return () => {
       alive = false;
       clearInterval(timer);
+    };
+  }, [id]);
+
+  // Fetch per-task observability badge counts (Screenshots, Searches, Vector Store, Files).
+  React.useEffect(() => {
+    if (!id) return;
+    let alive = true;
+    Promise.all([
+      fetch(`/model-studio-api/screenshots?task_id=${encodeURIComponent(id)}`, { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      fetch(`/model-studio-api/observability/searches?task_id=${encodeURIComponent(id)}`, { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      fetch(`/model-studio-api/observability/vector-store?task_id=${encodeURIComponent(id)}`, { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      fetch(`/model-studio-api/observability/files?task_id=${encodeURIComponent(id)}`, { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+    ]).then(([shotRes, srchRes, vecRes, fileRes]) => {
+      if (!alive) return;
+      if (shotRes?.ok) setScreenshotCount(Number(shotRes.total ?? 0));
+      if (srchRes?.ok) setSearchCount(Number(srchRes.total ?? 0));
+      if (vecRes?.ok) setVectorCount(Number(vecRes.summary?.total_playbooks ?? 0));
+      if (fileRes?.ok) setFileCount(Number(fileRes.total ?? 0));
+    });
+    return () => {
+      alive = false;
     };
   }, [id]);
 
@@ -386,9 +545,9 @@ function TaskDetailInner() {
   );
 
   return (
-    <Tabs value={tab} onValueChange={setTab} className="flex flex-1 flex-col gap-0">
+    <Tabs value={tab} onValueChange={(v) => setTab(v as MainTab)} className="flex h-full min-h-0 flex-1 flex-col gap-0 overflow-hidden">
       {/* Top fixed area */}
-      <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6">
+      <header className="z-10 flex shrink-0 flex-col gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6">
         <div className="flex items-center gap-2">
           <SidebarTrigger className="-ml-1" />
           <Button asChild variant="ghost" size="icon" className="size-7">
@@ -430,7 +589,7 @@ function TaskDetailInner() {
                   target: task.name || task.description,
                   source: "task_detail",
                 })
-                .catch(() => {})
+                .catch(() => { })
                 .finally(() => router.push("/ai"));
             }}
             title="Switch to Deep Agent IDE (/ai) sharing this task"
@@ -477,9 +636,29 @@ function TaskDetailInner() {
             {TABS.map((t) => (
               <TabsTrigger key={t.value} value={t.value}>
                 {t.label}
-                {t.value === "intercept" && interceptPendingCount > 0 && (
+                {t.value === "governance" && interceptPendingCount > 0 && (
                   <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white">
                     {interceptPendingCount > 99 ? "99+" : interceptPendingCount}
+                  </span>
+                )}
+                {t.value === "searches" && searchCount > 0 && (
+                  <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-muted-foreground/20 px-1 font-mono text-[10px] font-semibold leading-none text-foreground">
+                    {searchCount > 99 ? "99+" : searchCount}
+                  </span>
+                )}
+                {t.value === "vector_store" && vectorCount > 0 && (
+                  <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-muted-foreground/20 px-1 font-mono text-[10px] font-semibold leading-none text-foreground">
+                    {vectorCount > 99 ? "99+" : vectorCount}
+                  </span>
+                )}
+                {t.value === "files" && fileCount > 0 && (
+                  <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-muted-foreground/20 px-1 font-mono text-[10px] font-semibold leading-none text-foreground">
+                    {fileCount > 99 ? "99+" : fileCount}
+                  </span>
+                )}
+                {t.value === "screenshots" && screenshotCount > 0 && (
+                  <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-muted-foreground/20 px-1 font-mono text-[10px] font-semibold leading-none text-foreground">
+                    {screenshotCount > 99 ? "99+" : screenshotCount}
                   </span>
                 )}
                 {t.value === "report" && reportJobActive && (
@@ -497,40 +676,98 @@ function TaskDetailInner() {
       </header>
 
       {/* Tab content */}
-      <div className="flex-1 p-4 lg:p-6">
-        <TabsContent value="sessions" className="mt-0">
+      <div
+        className={cn(
+          "min-h-0 flex-1 p-4 lg:p-6",
+          ["sessions", "searches", "vector_store", "files", "screenshots"].includes(tab)
+            ? "flex flex-col overflow-hidden"
+            : "overflow-y-auto overscroll-contain",
+        )}
+      >
+        <TabsContent value="sessions" className="mt-0 flex h-full min-h-0 flex-1 flex-col overflow-hidden">
           <SessionsTab taskId={id} taskPaused={task?.status === "paused"} />
         </TabsContent>
+
         <TabsContent value="overview" className="mt-0">
-          <OverviewTab taskId={id} />
+          <SubViewBar
+            value={overviewSub}
+            onChange={setOverviewSub}
+            items={[
+              { value: "summary", label: "Summary" },
+              { value: "graph", label: "Exploration Graph" },
+              { value: "coverage", label: "Asset Coverage" },
+              { value: "broadcast", label: "Broadcast Timeline" },
+            ]}
+          />
+          {overviewSub === "summary" && <OverviewTab taskId={id} />}
+          {overviewSub === "graph" && <GraphTab taskId={id} />}
+          {overviewSub === "coverage" && (
+            <CoverageGraphTab taskId={id} coverageEnabled={task?.coverage_enabled !== false} />
+          )}
+          {overviewSub === "broadcast" && <BroadcastTab taskId={id} />}
         </TabsContent>
-        <TabsContent value="graph" className="mt-0">
-          <GraphTab taskId={id} />
-        </TabsContent>
-        <TabsContent value="broadcast" className="mt-0">
-          <BroadcastTab taskId={id} />
-        </TabsContent>
+
         <TabsContent value="findings" className="mt-0">
-          <FindingsTab taskId={id} />
+          <SubViewBar
+            value={findingsSub}
+            onChange={setFindingsSub}
+            items={[
+              { value: "findings", label: "Findings" },
+              { value: "retests", label: "Retests & Verification" },
+              { value: "checklist", label: "Compliance Checklist" },
+            ]}
+          />
+          {findingsSub === "findings" && <FindingsTab taskId={id} />}
+          {findingsSub === "retests" && <RetestsTab key={id} taskId={id} />}
+          {findingsSub === "checklist" && <ChecklistTab key={id} taskId={id} />}
         </TabsContent>
-        <TabsContent value="retests" className="mt-0">
-          <RetestsTab key={id} taskId={id} />
+
+        <TabsContent value="scope" className="mt-0">
+          <SubViewBar
+            value={scopeSub}
+            onChange={setScopeSub}
+            items={[
+              { value: "assets", label: "Test Assets & Scope" },
+              { value: "credentials", label: "Credentials & Target Auth" },
+            ]}
+          />
+          {scopeSub === "assets" && <AssetsTab taskId={id} />}
+          {scopeSub === "credentials" && <CredentialsTab taskId={id} />}
         </TabsContent>
-        <TabsContent value="assets" className="mt-0">
-          <AssetsTab taskId={id} />
-        </TabsContent>
-        <TabsContent value="credentials" className="mt-0">
-          <CredentialsTab taskId={id} />
-        </TabsContent>
-        <TabsContent value="coverage" className="mt-0">
-          <CoverageGraphTab taskId={id} coverageEnabled={task?.coverage_enabled !== false} />
-        </TabsContent>
-        <TabsContent value="intercept" className="mt-0">
-          <InterceptTab taskId={id} />
-        </TabsContent>
+
         <TabsContent value="governance" className="mt-0">
-          <GovernanceTab taskId={id} onOpenReport={() => setTab("report")} />
+          <SubViewBar
+            value={governanceSub}
+            onChange={setGovernanceSub}
+            items={[
+              { value: "governance", label: "Governance, Docs & Egress" },
+              { value: "intercept", label: "Interception Approvals", badge: interceptPendingCount },
+            ]}
+          />
+          {governanceSub === "governance" && <GovernanceTab taskId={id} onOpenReport={() => setTab("report")} />}
+          {governanceSub === "intercept" && <InterceptTab taskId={id} />}
         </TabsContent>
+
+        <TabsContent value="searches" className="mt-0 flex h-full min-h-0 flex-1 flex-col overflow-hidden">
+          <SearchesTab taskId={id} taskRunning={!terminal} onCountChange={setSearchCount} />
+        </TabsContent>
+
+        <TabsContent value="vector_store" className="mt-0 flex h-full min-h-0 flex-1 flex-col overflow-hidden">
+          <VectorStoreTab taskId={id} onCountChange={setVectorCount} />
+        </TabsContent>
+
+        <TabsContent value="files" className="mt-0 flex h-full min-h-0 flex-1 flex-col overflow-hidden">
+          <FilesTab taskId={id} onCountChange={setFileCount} />
+        </TabsContent>
+
+        <TabsContent value="screenshots" className="mt-0 flex h-full min-h-0 flex-1 flex-col overflow-hidden">
+          <ScreenshotsTab
+            taskId={id}
+            taskRunning={!terminal}
+            onCountChange={setScreenshotCount}
+          />
+        </TabsContent>
+
         <TabsContent value="report" className="mt-0">
           <ReportTab taskId={id} />
         </TabsContent>

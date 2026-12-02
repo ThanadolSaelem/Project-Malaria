@@ -87,6 +87,10 @@
       "headers": {
         "X-API-Key": "ak_project_malaria_artex_mcp_key_2026"
       }
+    },
+    "bugtraceai": {
+      "url": "http://host.docker.internal:9002/sse",
+      "trust": true
     }
   },
   "hooks": {

@@ -172,13 +172,35 @@ func normalizeOllamaBaseURL(raw string) string {
 // usable. Ollama (local server) is keyless; every cloud format needs one.
 func (c Config) NeedsAPIKey() bool { return c.Format != FormatOllama }
 
+func isLocalOrCompactEndpoint(c Config) bool {
+	if c.Format == FormatOllama {
+		return true
+	}
+	b := strings.ToLower(strings.TrimSpace(c.BaseURL))
+	m := strings.ToLower(strings.TrimSpace(c.Model))
+	if strings.Contains(b, "litellm:4000") || strings.Contains(b, ":8090") || strings.Contains(b, ":8091") || strings.Contains(b, ":8092") || strings.Contains(b, ":11434") {
+		return true
+	}
+	switch m {
+	case "inkling", "inkling2", "inkling-2-mini", "cyber-model", "cyber-tiel", "cybermodel", "orchestrator", "exploit-specialist":
+		return true
+	}
+	return false
+}
+
 // CompactionWindow returns the model context window in TOKENS for compaction
 // thresholds, resolved from the user-configured size (ContextWindowK). 0/unset →
-// a 200K default; otherwise clamped to [32K, 1M] so compaction stays effective.
+// 48K for local GGUF/LiteLLM profiles (PentAGI window-compaction discipline so
+// compact/MoE models never drown in 35K+ raw tool output) or 200K cloud default;
+// otherwise clamped to [32K, 1M] so compaction stays effective.
 func (c Config) CompactionWindow() int {
 	k := c.ContextWindowK
 	if k <= 0 {
-		k = defaultWindowK
+		if isLocalOrCompactEndpoint(c) {
+			k = 48
+		} else {
+			k = defaultWindowK
+		}
 	}
 	if k < minWindowK {
 		k = minWindowK

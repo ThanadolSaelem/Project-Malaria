@@ -130,6 +130,65 @@ def capture(url: str, out: str = "", full_page: bool = True,
     return result
 
 
+def hydrate_spa(url: str, wait_ms: int = 2500, timeout_ms: int = 20000,
+                headers: dict | None = None) -> dict:
+    """Render an SPA in headless Chromium, wait for hydration, and capture
+    dynamically loaded <script src>, links, and intercepted XHR/Fetch API URLs."""
+    from playwright.sync_api import sync_playwright
+
+    launch = {"headless": True,
+              "args": ["--no-sandbox", "--disable-dev-shm-usage"]}
+    if CHROME_PATH:
+        launch["executable_path"] = CHROME_PATH
+
+    xhr_urls: list[str] = []
+    seen_xhr: set[str] = set()
+    with sync_playwright() as p:
+        browser = p.chromium.launch(**launch)
+        try:
+            ctx = browser.new_context(
+                viewport={"width": 1280, "height": 800},
+                ignore_https_errors=True,
+                extra_http_headers=headers or {},
+            )
+            page = ctx.new_page()
+
+            def _on_req(req):
+                rtype = getattr(req, "resource_type", "")
+                if rtype in ("xhr", "fetch", "script"):
+                    u = req.url
+                    if u and u not in seen_xhr and len(xhr_urls) < 120:
+                        seen_xhr.add(u)
+                        xhr_urls.append(u)
+
+            page.on("request", _on_req)
+            resp = page.goto(url, wait_until="networkidle", timeout=int(timeout_ms))
+            if int(wait_ms) > 0:
+                page.wait_for_timeout(min(int(wait_ms), 8000))
+            title = page.title()
+            dom_info = page.evaluate("""() => {
+                const scripts = Array.from(document.querySelectorAll('script[src]')).map(s => s.src).filter(Boolean);
+                const links = Array.from(document.querySelectorAll('a[href], form[action]'))
+                    .map(el => el.href || el.action).filter(Boolean);
+                return { scripts: [...new Set(scripts)].slice(0, 60), links: [...new Set(links)].slice(0, 120) };
+            }""")
+            html = page.content()[:180000]
+            status = resp.status if resp else None
+        finally:
+            browser.close()
+
+    return {
+        "ok": True,
+        "url": url,
+        "status": status,
+        "title": title,
+        "scripts": dom_info.get("scripts") or [],
+        "links": dom_info.get("links") or [],
+        "xhr_endpoints": xhr_urls,
+        "html": html,
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
     def _send(self, code: int, obj: dict):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -146,7 +205,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
-        if self.path.rstrip("/") != "/screenshot":
+        route = self.path.rstrip("/")
+        if route not in ("/screenshot", "/hydrate"):
             self._send(404, {"ok": False, "error": "not found"})
             return
         try:
@@ -160,19 +220,27 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, {"ok": False, "error": "missing 'url'"})
             return
         try:
-            result = capture(
-                url=url,
-                out=req.get("out", ""),
-                full_page=req.get("full_page", True),
-                wait_until=req.get("wait_until", "load"),
-                wait_selector=req.get("wait_selector", ""),
-                timeout_ms=req.get("timeout_ms", 20000),
-                width=req.get("width", 1280),
-                height=req.get("height", 800),
-                headers=req.get("headers") or {},
-                describe=req.get("describe", False),
-                describe_prompt=req.get("describe_prompt", ""),
-            )
+            if route == "/hydrate":
+                result = hydrate_spa(
+                    url=url,
+                    wait_ms=req.get("wait_ms", 2500),
+                    timeout_ms=req.get("timeout_ms", 20000),
+                    headers=req.get("headers") or {},
+                )
+            else:
+                result = capture(
+                    url=url,
+                    out=req.get("out", ""),
+                    full_page=req.get("full_page", True),
+                    wait_until=req.get("wait_until", "load"),
+                    wait_selector=req.get("wait_selector", ""),
+                    timeout_ms=req.get("timeout_ms", 20000),
+                    width=req.get("width", 1280),
+                    height=req.get("height", 800),
+                    headers=req.get("headers") or {},
+                    describe=req.get("describe", False),
+                    describe_prompt=req.get("describe_prompt", ""),
+                )
             self._send(200, result)
         except Exception as e:
             self._send(200, {"ok": False, "error": f"{type(e).__name__}: {e}"})

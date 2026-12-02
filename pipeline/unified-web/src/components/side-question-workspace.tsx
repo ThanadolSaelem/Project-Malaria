@@ -238,14 +238,14 @@ export function SideQuestionWorkspace({
   const mobile = useIsMobile();
   return (
     <>
-      <ResizablePanelGroup orientation="horizontal" className="min-h-0 min-w-0 flex-1">
-        <ResizablePanel id="main-conversation" minSize="35%" className="flex min-h-0 min-w-0 flex-col">
+      <ResizablePanelGroup orientation="horizontal" className="h-full min-h-0 min-w-0 flex-1 overflow-hidden">
+        <ResizablePanel id="main-conversation" minSize="35%" className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
           {children}
         </ResizablePanel>
         {side.open && side.enabled && !mobile && (
           <>
             <ResizableHandle withHandle />
-            <ResizablePanel id="side-question" defaultSize="38%" minSize="280px" maxSize="65%">
+            <ResizablePanel id="side-question" defaultSize="38%" minSize="280px" maxSize="65%" className="flex h-full min-h-0 flex-col overflow-hidden">
               <SidePanel side={side} label={label} composerLayout={composerLayout} />
             </ResizablePanel>
           </>

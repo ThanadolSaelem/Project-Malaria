@@ -18,6 +18,7 @@ import {
   SaveIcon,
   ShieldCheckIcon,
   SquareIcon,
+  StarIcon,
   TerminalIcon,
   Trash2Icon,
   ZapIcon,
@@ -35,9 +36,19 @@ import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
+import { api } from "@/lib/api";
+import type { LLMProfile } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import {
+  buildProfileUpdatePayload,
+  CompressionEngineToggle,
+  effectiveCompactionK,
+  findLinkedProfilesForSlot,
+  slotCtxToProfileK,
+} from "./context-sync";
 import { FileBrowserModal, type FileBrowserFilter } from "./file-browser-modal";
+import { LocalRoutingTab } from "./local-routing-tab";
 import {
   type EngineInfo,
   estimateClientMemory,
@@ -82,17 +93,33 @@ export function RunSettingsPanel({
   engines,
   ggufs,
   totalRamGib,
+  profiles = [],
+  noaCompaction = false,
+  savingNoa = false,
+  onToggleNoa,
+  onActivatedProfile,
+  onDeleteSlot,
   onReloadState,
+  onReloadProfiles,
   onRescanGgufs,
 }: {
   slot: SlotConfig;
   engines: EngineInfo[];
   ggufs: GGUFInfo[];
   totalRamGib: number;
+  profiles?: LLMProfile[];
+  noaCompaction?: boolean;
+  savingNoa?: boolean;
+  onToggleNoa?: (next: boolean) => void;
+  onActivatedProfile?: (id: string, name: string) => Promise<void>;
+  onDeleteSlot?: (slot: SlotConfig) => Promise<void>;
   onReloadState: () => Promise<void>;
+  onReloadProfiles?: () => Promise<void>;
   onRescanGgufs: () => Promise<void>;
 }) {
   const [draft, setDraft] = React.useState<SlotConfig>(slot);
+  const [syncingProfiles, setSyncingProfiles] = React.useState(false);
+  const [activatingRoute, setActivatingRoute] = React.useState(false);
   const [advancedOpen, setAdvancedOpen] = React.useState(true);
   const [cmdOpen, setCmdOpen] = React.useState(false);
   const [dirty, setDirty] = React.useState(false);
@@ -160,6 +187,80 @@ export function RunSettingsPanel({
   const totalLayers = (activeMeta?.block_count ?? 24) + 1;
   const gpuLayersPlaced = draft.gpu_layers >= 99 ? totalLayers : Math.min(totalLayers, Math.max(0, draft.gpu_layers));
 
+  const linkedProfiles = React.useMemo(
+    () => findLinkedProfilesForSlot(draft, profiles),
+    [draft, profiles],
+  );
+  const activeLinkedProfile = React.useMemo(
+    () => linkedProfiles.find((p) => p.is_default) ?? null,
+    [linkedProfiles],
+  );
+  const draftCtxK = slotCtxToProfileK(draft.ctx_size);
+  const staleLinkedProfiles = React.useMemo(
+    () => linkedProfiles.filter((p) => effectiveCompactionK(p.context_window_k ?? 0) !== draftCtxK),
+    [linkedProfiles, draftCtxK],
+  );
+
+  async function syncLinkedProfilesContext(ctxSize: number, silent = false) {
+    const targets = findLinkedProfilesForSlot(draft, profiles);
+    if (targets.length === 0) return;
+    const targetK = slotCtxToProfileK(ctxSize);
+    const toUpdate = targets.filter((p) => (p.context_window_k ?? 0) !== targetK);
+    if (toUpdate.length === 0) return;
+    setSyncingProfiles(true);
+    try {
+      for (const p of toUpdate) {
+        await api.saveLLMProfile(buildProfileUpdatePayload(p, { context_window_k: targetK }));
+      }
+      await onReloadProfiles?.();
+      if (!silent) {
+        toast.success(`อัปเดตเพดาน Auto-Compression เป็น ${targetK}K เรียบร้อย`);
+      }
+    } catch (e) {
+      toast.error(`อัปเดต Context Window ไม่สำเร็จ: ${(e as Error).message}`);
+    } finally {
+      setSyncingProfiles(false);
+    }
+  }
+
+  async function setSlotAsActiveRoute() {
+    if (activatingRoute) return;
+    setActivatingRoute(true);
+    try {
+      const existing = linkedProfiles[0];
+      if (existing) {
+        if ((existing.context_window_k ?? 0) !== draftCtxK) {
+          await api.saveLLMProfile(buildProfileUpdatePayload(existing, { context_window_k: draftCtxK }));
+        }
+        if (onActivatedProfile) {
+          await onActivatedProfile(existing.id, existing.name);
+        } else {
+          await api.activateLLMProfile(existing.id);
+          await onReloadProfiles?.();
+        }
+      } else {
+        const profileName = `Local · ${slot.label}`;
+        const { id } = await api.saveLLMProfile({
+          name: profileName,
+          format: "openai",
+          model: slot.alias || slot.id,
+          base_url: "http://litellm:4000/v1",
+          api_key: "sk-local-litellm",
+          context_window_k: draftCtxK,
+          streaming: true,
+          priority: 20,
+        });
+        await api.activateLLMProfile(String(id));
+        toast.success(`ตั้ง "${slot.label}" เป็นโมเดลหลักของ Agent แล้ว (${draftCtxK}K)`);
+        await onReloadProfiles?.();
+      }
+    } catch (e) {
+      toast.error(`ตั้งเป็น Active ไม่สำเร็จ: ${(e as Error).message}`);
+    } finally {
+      setActivatingRoute(false);
+    }
+  }
+
   async function saveOnly(): Promise<boolean> {
     setBusyAction("save");
     try {
@@ -169,10 +270,12 @@ export function RunSettingsPanel({
       });
       if (!res.ok) throw new Error(res.error || "Save failed");
       setDirty(false);
+      // Always keep ARTEX Agent compaction window locked to this Local Slot's Context Length
+      await syncLinkedProfilesContext(draft.ctx_size, true);
       toast.success(
         res.litellm === "restarted"
-          ? `บันทึก ${slot.label} และรีสตาร์ท LiteLLM พร้อม aliases ใหม่แล้ว`
-          : `บันทึกการตั้งค่า ${slot.label} และซิงก์เข้าระบบแล้ว`,
+          ? `บันทึก ${slot.label} (${draftCtxK}K) และรีสตาร์ท LiteLLM พร้อม aliases ใหม่แล้ว`
+          : `บันทึกการตั้งค่า ${slot.label} (${draftCtxK}K) เรียบร้อยแล้ว`,
       );
       await onReloadState();
       return true;
@@ -265,9 +368,15 @@ export function RunSettingsPanel({
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-xl border bg-card/60 px-4 py-3">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
+            <StarIcon
+              className={cn(
+                "size-4 shrink-0",
+                activeLinkedProfile ? "fill-foreground text-foreground" : "text-muted-foreground",
+              )}
+            />
             <h2 className="truncate font-semibold text-base tracking-tight">{slot.label}</h2>
             <Badge variant="outline" className="font-mono text-xs">
-              :{slot.port}
+              Local · :{slot.port}
             </Badge>
             <Badge
               variant="outline"
@@ -284,6 +393,11 @@ export function RunSettingsPanel({
                   ? "Loading..."
                   : "Stopped"}
             </Badge>
+            {activeLinkedProfile && (
+              <Badge variant="outline" className="border-foreground/40 bg-foreground text-background text-xs">
+                Active Route
+              </Badge>
+            )}
             {dirty && (
               <Badge variant="outline" className="border-foreground/50 text-foreground text-xs">
                 Unsaved changes
@@ -296,6 +410,17 @@ export function RunSettingsPanel({
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-2">
+          {!activeLinkedProfile && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={activatingRoute}
+              onClick={() => void setSlotAsActiveRoute()}
+            >
+              {activatingRoute ? <Loader2Icon className="animate-spin" /> : <StarIcon />}
+              Set as Active
+            </Button>
+          )}
           {slot.live.timings.last_tg_tok_s !== null && (
             <Badge
               variant="secondary"
@@ -349,6 +474,19 @@ export function RunSettingsPanel({
               Start
             </Button>
           )}
+          {slot.custom && onDeleteSlot && !activeLinkedProfile && (
+            <Button
+              size="icon"
+              variant="outline"
+              className="size-8 text-muted-foreground hover:text-destructive"
+              aria-label="Delete custom local model"
+              title="ลบ Local Model นี้"
+              disabled={busyAction !== null}
+              onClick={() => void onDeleteSlot(slot)}
+            >
+              <Trash2Icon className="size-3.5" />
+            </Button>
+          )}
         </div>
       </div>
 
@@ -378,8 +516,9 @@ export function RunSettingsPanel({
 
       <Tabs defaultValue="settings" onValueChange={(v) => { if (v === "logs") void loadLogs(); }}>
         <TabsList>
-          <TabsTrigger value="settings">Run Settings</TabsTrigger>
-          <TabsTrigger value="logs">Live Logs & Timings</TabsTrigger>
+          <TabsTrigger value="settings">Engine &amp; Context</TabsTrigger>
+          <TabsTrigger value="routing">Agent Routing &amp; Limits</TabsTrigger>
+          <TabsTrigger value="logs">Live Logs &amp; Timings</TabsTrigger>
         </TabsList>
 
         <TabsContent value="settings" className="mt-4 flex flex-col gap-4">
@@ -609,6 +748,34 @@ export function RunSettingsPanel({
                   value={[Math.min(262144, draft.ctx_size)]}
                   onValueChange={(vals) => patch({ ctx_size: vals[0] ?? 32768 })}
                 />
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-muted-foreground">
+                    ใช้ค่านี้เป็นทั้งความจุ <code className="font-mono">llama-server</code> และเพดาน{" "}
+                    <b>Auto-Compression</b> ของ Agent โดยอัตโนมัติ ({draftCtxK}K · {draft.ctx_size.toLocaleString()} tokens)
+                  </span>
+                  {staleLinkedProfiles.length > 0 && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-6 border-destructive/50 px-2 text-destructive text-[11px] hover:text-destructive"
+                      disabled={syncingProfiles}
+                      onClick={() => void syncLinkedProfilesContext(draft.ctx_size, false)}
+                    >
+                      {syncingProfiles ? <Loader2Icon className="mr-1 size-3 animate-spin" /> : null}
+                      ค่าเดิมใน DB ({effectiveCompactionK(staleLinkedProfiles[0].context_window_k ?? 0)}K) · กดปรับเป็น {draftCtxK}K
+                    </Button>
+                  )}
+                </div>
+
+                {onToggleNoa && (
+                  <CompressionEngineToggle
+                    noaCompaction={noaCompaction}
+                    saving={savingNoa}
+                    onToggle={onToggleNoa}
+                  />
+                )}
               </div>
 
               <div className="grid min-w-0 gap-4 md:grid-cols-2">
@@ -1052,6 +1219,26 @@ export function RunSettingsPanel({
               </Button>
             </div>
           </div>
+        </TabsContent>
+
+        <TabsContent value="routing" className="mt-4 flex flex-col gap-4">
+          <LocalRoutingTab
+            slot={draft}
+            slotCtxSize={draft.ctx_size}
+            slotReasoningEffort={draft.reasoning_effort || ""}
+            linkedProfiles={linkedProfiles}
+            onReloadProfiles={async () => {
+              await onReloadProfiles?.();
+            }}
+            onActivated={async (id, name) => {
+              if (onActivatedProfile) {
+                await onActivatedProfile(id, name);
+              } else {
+                await api.activateLLMProfile(id);
+                await onReloadProfiles?.();
+              }
+            }}
+          />
         </TabsContent>
 
         <TabsContent value="logs" className="mt-4 flex flex-col gap-4">

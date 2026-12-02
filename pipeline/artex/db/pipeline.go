@@ -47,6 +47,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_conv_links_conv_task ON conversation_links
 		// Log-friendly non-fatal fallback if pgvector extension isn't installed yet on an external DB
 		_ = perr
 	}
+	if aerr := d.EnsureAntiFoxMergeTables(); aerr != nil {
+		return aerr
+	}
 	return nil
 }
 

@@ -54,6 +54,17 @@ function isFullBleed(pathname: string) {
   return normalized.startsWith("/function/tasks/");
 }
 
+function isViewportLockedRoute(pathname: string, moduleId: UnifiedModuleId | null) {
+  if (moduleId === "qwen" || moduleId === "observer") return true;
+  const normalized = pathname.replace(/\/+$/, "");
+  return (
+    normalized === "/chat" ||
+    normalized.startsWith("/chat/") ||
+    normalized === "/function/tasks/detail" ||
+    normalized.startsWith("/function/tasks/detail/")
+  );
+}
+
 interface WorkspaceModeTab {
   id: string;
   label: string;
@@ -76,14 +87,14 @@ const UNIFIED_WORKSPACE_GROUPS: readonly WorkspaceModeGroup[] = [
     tabs: [
       {
         id: "pentest-chat",
-        label: "Pentest Graph Chat",
+        label: "Graph Chat",
         subtitle: "Interactive Pentest Agent + Knowledge Graph + Safety Gate",
         url: "/chat",
       },
       {
         id: "deep-agent-ide",
-        label: "Deep Agent IDE & Terminal",
-        subtitle: "Multi-Session Sandbox + Code Audit + 7 MCP Servers",
+        label: "Deep Agent IDE",
+        subtitle: "Multi-Session Sandbox + Code Audit + MCP Servers",
         url: "/ai",
       },
     ],
@@ -94,64 +105,88 @@ const UNIFIED_WORKSPACE_GROUPS: readonly WorkspaceModeGroup[] = [
     tabs: [
       {
         id: "pentest-tasks",
-        label: "Pentest Tasks & Graphs",
+        label: "Tasks",
         subtitle: "Autonomous Planner/Worker Missions & Coverage Graph",
         url: "/function/tasks",
       },
       {
         id: "autonomous-goals",
-        label: "Autonomous Goals",
+        label: "Goals",
         subtitle: "Long-Running Verify-Loop Objectives",
         url: "/ai/goals",
       },
       {
         id: "scheduled-workflows",
-        label: "Scheduled Workflows",
+        label: "Scheduled",
         subtitle: "Recurring Cron & Playbook Automation",
         url: "/ai/scheduled-tasks",
       },
     ],
   },
   {
-    id: "live-monitor",
-    title: "Live Monitor",
-    tabs: [
-      {
-        id: "observer",
-        label: "Telemetry & Subagent Graph",
-        subtitle: "Real-Time Orchestration & Subagent Status",
-        url: "/observer",
-      },
-      {
-        id: "live-stream",
-        label: "Live Agent Stream",
-        subtitle: "Live Terminal & Tool Execution Stream",
-        url: "/ai/live",
-      },
-    ],
-  },
-  {
     id: "target-assets",
-    title: "Target Assets & Inventory",
+    title: "Assets & Recon",
     showSyncButton: true,
     tabs: [
       {
         id: "target-assets",
-        label: "Target Assets & Scope",
+        label: "Target Scope",
         subtitle: "Pentest Scope, Companies & Attack Graph Assets",
         url: "/function/assets",
       },
       {
         id: "recon-inventory",
-        label: "Recon Asset Inventory",
+        label: "Recon Inventory",
         subtitle: "Subdomains, Ports, Fingerprints & Screenshots",
         url: "/scopesentry/asset-information/index",
       },
       {
         id: "recon-sync",
-        label: "Recon Sync Control",
+        label: "Sync Control",
         subtitle: "ScopeSentry MCP Data Source & Selective Sync",
         url: "/function/sync",
+      },
+    ],
+  },
+  {
+    id: "monitor-logs",
+    title: "Monitor & Logs",
+    tabs: [
+      {
+        id: "observer",
+        label: "Live Graph",
+        subtitle: "Real-Time Orchestration & Subagent Status",
+        url: "/observer",
+      },
+      {
+        id: "live-stream",
+        label: "Agent Stream",
+        subtitle: "Live Terminal & Tool Execution Stream",
+        url: "/ai/live",
+      },
+      {
+        id: "http-traffic",
+        label: "HTTP Traffic",
+        subtitle: "Captured Proxy & Agent HTTP Requests/Responses",
+        url: "/function/traffic",
+      },
+      {
+        id: "commands",
+        label: "Commands",
+        subtitle: "Shell & Security Tool Execution History",
+        url: "/function/commands",
+      },
+      {
+        id: "llm-records",
+        label: "LLM Logs",
+        subtitle: "Model Prompt/Completion Audit & Token Usage",
+        url: "/function/llm-records",
+      },
+      {
+        id: "workspace",
+        label: "Workspace",
+        subtitle: "Task Artifacts, Exploits & Downloaded Files",
+        url: "/function/workspace",
       },
     ],
   },
@@ -161,105 +196,93 @@ const UNIFIED_WORKSPACE_GROUPS: readonly WorkspaceModeGroup[] = [
     tabs: [
       {
         id: "approvals",
-        label: "Approval Records",
+        label: "Approvals",
         subtitle: "Human-in-the-Loop Command Decisions",
         url: "/system/intercept/approvals",
       },
       {
         id: "intercept-rules",
-        label: "Command Interception Rules",
+        label: "Intercept Rules",
         subtitle: "Regex & Tool Safety Policies",
         url: "/system/intercept",
       },
       {
         id: "asset-blocklist",
-        label: "Asset Blocklist",
+        label: "Blocklist",
         subtitle: "Out-of-Scope Domains, IPs & CIDRs",
         url: "/system/intercept/assets",
       },
     ],
   },
   {
-    id: "llm-models",
-    title: "LLM Models",
-    tabs: [
-      {
-        id: "llm-pool",
-        label: "Model Pool & Failover Profiles",
-        subtitle: "LiteLLM Profiles, Routing & Rate Limits",
-        url: "/system/llm",
-      },
-      {
-        id: "ide-runtime",
-        label: "Agent Runtime Settings",
-        subtitle: "Deep Agent IDE Runtime & Environment",
-        url: "/ai/settings",
-      },
-    ],
-  },
-  {
-    id: "agents-subagents",
-    title: "Agents & Subagents",
+    id: "agents-tools",
+    title: "Agents & Tools",
     tabs: [
       {
         id: "pentest-agents",
-        label: "Pentest Agents & Prompts",
+        label: "Agents",
         subtitle: "Planner, Worker, Retester & Custom Triggers",
         url: "/system/agents",
       },
       {
+        id: "mcp-servers",
+        label: "MCP Servers",
+        subtitle: "Model Context Protocol Bridges & Tool Endpoints",
+        url: "/system/mcp",
+      },
+      {
+        id: "skills",
+        label: "Skills",
+        subtitle: "Playbooks, Workflows & SKILL.md Knowledge",
+        url: "/system/skills",
+      },
+      {
+        id: "custom-tools",
+        label: "Tools",
+        subtitle: "Python/Shell Custom Tools & Schemas",
+        url: "/system/tools",
+      },
+      {
         id: "ide-subagents",
-        label: "IDE Subagents & Extensions",
+        label: "IDE Plugins",
         subtitle: "Subagent Roles, Extensions & Runtime Bindings",
         url: "/ai/plugins",
       },
     ],
   },
   {
-    id: "skills-tools",
-    title: "Skills & Tools",
+    id: "system-admin",
+    title: "System & Admin",
     tabs: [
       {
-        id: "skills",
-        label: "Agent Skills (SKILL.md)",
-        subtitle: "Playbooks, Workflows & Agent Skill Visibility",
-        url: "/system/skills",
+        id: "system-settings",
+        label: "General",
+        subtitle: "Concurrency, Egress Proxy & Global Engine Config",
+        url: "/system/settings",
       },
       {
-        id: "custom-tools",
-        label: "Custom & Built-in Tools",
-        subtitle: "Python/Shell Custom Tools & Schemas",
-        url: "/system/tools",
+        id: "ide-runtime",
+        label: "IDE Runtime",
+        subtitle: "Deep Agent IDE Workspace, Shell & Experimental Settings",
+        url: "/ai/settings",
       },
-    ],
-  },
-  {
-    id: "notifications-channels",
-    title: "Notifications & Channels",
-    tabs: [
+      {
+        id: "access-control",
+        label: "Access & Audit",
+        subtitle: "Users, RBAC Roles, Permissions & Audit Trail",
+        url: "/system/access",
+      },
       {
         id: "webhooks",
-        label: "Alert Webhooks",
+        label: "Webhooks",
         subtitle: "Vulnerability Push Notifications",
         url: "/system/notify",
       },
       {
         id: "bot-channels",
-        label: "Interactive Bot Channels",
+        label: "Bot Channels",
         subtitle: "Two-Way ChatOps & Messaging Channels",
         url: "/ai/channels",
-      },
-    ],
-  },
-  {
-    id: "system-settings-logs",
-    title: "System Settings & Logs",
-    tabs: [
-      {
-        id: "system-settings",
-        label: "System Settings",
-        subtitle: "Concurrency, Confinement & Global Engine Config",
-        url: "/system/settings",
       },
       {
         id: "system-logs",
@@ -281,6 +304,12 @@ function isModeTabActive(pathname: string, tabUrl: string): boolean {
   }
   if (tabUrl === "/system/intercept") {
     return pathname === "/system/intercept";
+  }
+  if (tabUrl === "/scopesentry/asset-information/index") {
+    return pathname === "/scopesentry" || pathname.startsWith("/scopesentry/");
+  }
+  if (tabUrl === "/models") {
+    return pathname === "/models" || pathname.startsWith("/models/") || pathname === "/system/llm";
   }
   if (tabUrl === "/function/tasks") {
     return pathname === "/function/tasks";
@@ -360,11 +389,19 @@ function ModuleSurface({
     if (active) window.dispatchEvent(new Event("resize"));
   }, [active]);
 
+  const lockedModule = id === "qwen" || id === "observer";
+
   return (
     <section
       aria-hidden={!active}
       data-unified-module={id}
-      className={active ? "flex min-h-[calc(100dvh-3rem)] w-full min-w-0 flex-1 flex-col" : "hidden"}
+      className={
+        active
+          ? lockedModule
+            ? "flex h-full min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden"
+            : "flex min-h-[calc(100dvh-3rem)] w-full min-w-0 flex-1 flex-col"
+          : "hidden"
+      }
     >
       <Module active={active} theme={theme} path={path} onNavigate={onNavigate} />
     </section>
@@ -516,6 +553,7 @@ function UnifiedHostInner({ children }: { children: ReactNode }) {
   const theme = resolvedThemeMode;
   const isModuleRoute = currentModule !== null;
   const fullBleed = !isModuleRoute && isFullBleed(pathname);
+  const viewportLocked = isViewportLockedRoute(pathname, currentModule?.id ?? null);
 
   const defaultOpen = typeof document === "undefined" ? true : getClientCookie("sidebar_state") !== "false";
   const variant = readPref<SidebarVariant>(
@@ -552,6 +590,7 @@ function UnifiedHostInner({ children }: { children: ReactNode }) {
   return (
     <SidebarProvider
       defaultOpen={defaultOpen}
+      className={cn(viewportLocked && "h-dvh max-h-dvh overflow-hidden")}
       style={
         {
           "--sidebar-width": "calc(var(--spacing) * 68)",
@@ -567,6 +606,8 @@ function UnifiedHostInner({ children }: { children: ReactNode }) {
           "peer-data-[variant=inset]:border",
           "[--dashboard-header-height:--spacing(12)]",
           "min-w-0 overflow-x-clip",
+          viewportLocked &&
+            "h-dvh max-h-dvh min-h-0 overflow-hidden md:peer-data-[variant=inset]:h-[calc(100dvh-1rem)] md:peer-data-[variant=inset]:max-h-[calc(100dvh-1rem)]",
         )}
       >
         {!fullBleed && (
@@ -616,7 +657,7 @@ function UnifiedHostInner({ children }: { children: ReactNode }) {
                     className={cn(
                       "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium text-xs transition-colors",
                       active
-                        ? "bg-primary text-primary-foreground shadow-xs"
+                        ? "bg-foreground text-background shadow-xs"
                         : "text-muted-foreground hover:bg-accent hover:text-accent-foreground",
                     )}
                   >

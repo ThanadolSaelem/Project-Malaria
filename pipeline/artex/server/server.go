@@ -238,6 +238,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			log.Printf("[pipeline] ensure tables: %v", err)
 		}
 		s.engine.SetOnTaskComplete(s.hookEnterpriseOnTaskComplete)
+		agent.TaskIntelProvider = s.buildTaskIntelBriefing
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // wire visible skills/MCP + traffic/orchestration host tools into the agent toolset
 		domainReg := buildDomainReg(m.pg, m.Assets(), s.evidenceStore(), s.notifyReporterForStandaloneFinding)
 		wireTools(m.pg, domainReg)   // built-in tools table: filter per agent + override description/schema + inject defaults
@@ -247,6 +248,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		if err := s.seedFindingRetester(); err != nil {
 			log.Printf("[retester] seed: %v", err)
 		}
+		s.seedProjectMalariaWebSearchV2()
+		s.migratePromptsCVEResearchV4()
+		s.migratePromptsPentAGIGranularV5()
 		go s.evidenceStore().RunGC(s.ctx)
 		go func() {
 			t := time.NewTicker(30 * time.Second)
@@ -958,6 +962,27 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/enterprise/playbooks", s.enterpriseSavePlaybook)
 	mux.HandleFunc("POST /api/enterprise/playbooks/sync", s.enterpriseSyncPlaybooks)
 	mux.HandleFunc("DELETE /api/enterprise/playbooks/{id}", s.enterpriseDeletePlaybook)
+	// AntiFox-merged Enterprise Delivery: RBAC, Audit Trail, Project Docs 2-Tier RAG, Kill-Chain Enrich, Egress Proxy
+	mux.HandleFunc("GET /api/auth/me", s.authMe)
+	mux.HandleFunc("GET /api/enterprise/rbac/permissions", s.rbacPermissions)
+	mux.HandleFunc("GET /api/enterprise/rbac/roles", s.rbacListRoles)
+	mux.HandleFunc("POST /api/enterprise/rbac/roles", s.rbacSaveRole)
+	mux.HandleFunc("DELETE /api/enterprise/rbac/roles/{id}", s.rbacDeleteRole)
+	mux.HandleFunc("GET /api/enterprise/rbac/users", s.rbacListUsers)
+	mux.HandleFunc("POST /api/enterprise/rbac/users", s.rbacCreateUser)
+	mux.HandleFunc("PATCH /api/enterprise/rbac/users/{id}", s.rbacUpdateUser)
+	mux.HandleFunc("DELETE /api/enterprise/rbac/users/{id}", s.rbacDeleteUser)
+	mux.HandleFunc("GET /api/enterprise/audit-logs", s.enterpriseListAuditLogs)
+	mux.HandleFunc("GET /api/enterprise/knowledge/docs", s.enterpriseListKnowledgeDocs)
+	mux.HandleFunc("POST /api/enterprise/knowledge/docs", s.enterpriseUploadKnowledgeDoc)
+	mux.HandleFunc("DELETE /api/enterprise/knowledge/docs/{id}", s.enterpriseDeleteKnowledgeDoc)
+	mux.HandleFunc("GET /api/enterprise/knowledge/search", s.enterpriseSearchKnowledge)
+	mux.HandleFunc("GET /api/enterprise/findings/{id}/kill-chain", s.enterpriseGetFindingKillChain)
+	mux.HandleFunc("POST /api/enterprise/findings/{id}/kill-chain", s.enterpriseSaveFindingKillChain)
+	mux.HandleFunc("POST /api/enterprise/findings/{id}/enrich", s.enterpriseEnrichFinding)
+	mux.HandleFunc("POST /api/enterprise/egress-proxy/test", s.enterpriseTestEgressProxy)
+	mux.HandleFunc("GET /api/enterprise/tasks/{id}/egress-proxy", s.enterpriseGetTaskEgressPolicy)
+	mux.HandleFunc("POST /api/enterprise/tasks/{id}/egress-proxy", s.enterpriseSetTaskEgressPolicy)
 	// Skill CRUD (filesystem)
 	mux.HandleFunc("GET /api/skills", s.fsListSkills)
 	mux.HandleFunc("POST /api/skills", s.fsCreateSkill)
@@ -2522,6 +2547,13 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		}
 		if !notified && from != *body.Status {
 			log.Printf("[notify] status-change event not registered finding=%d %s→%s (status was updated)", id, from, *body.Status)
+		}
+		if from != *body.Status {
+			s.notifyFPFeedback(id, *body.Status, "")
+			s.audit(r, "finding", "status_change", "success", fmt.Sprintf("Finding #%d status %s -> %s", id, from, *body.Status), map[string]any{"finding_id": id, "from": from, "to": *body.Status})
+			if strings.EqualFold(*body.Status, "confirmed") {
+				s.triggerAutoEnrichFindingAsync(id, s.requestActor(r))
+			}
 		}
 	}
 	if body.Severity != nil {

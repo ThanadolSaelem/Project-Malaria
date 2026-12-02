@@ -60,6 +60,47 @@ func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 			deferred[t.Key] = t.Agents
 		}
 	}
+	// PentAGI Lean Specialist Tool Budgets: withhold heavy schemas of secondary /
+	// cross-task / administrative host tools from every-turn prompts while keeping
+	// them 100% unlocked & listed in <available-deferred-tools> via SearchExtraTools /
+	// ExecuteExtraTool. Core high-frequency specialist tools (search_exploits_and_web,
+	// search_playbook_memory, capture_evidence_screenshot, traffic_search, traffic_get,
+	// update_finding_report) remain EAGER for zero-hop execution.
+	leanDeferredHostTools := map[string]bool{
+		"list_tasks":               true,
+		"list_llm_profiles":        true,
+		"spawn_task":               true,
+		"start_target_assessment":  true,
+		"sync_scopesentry_assets":  true,
+		"pause_task":               true,
+		"get_task_graph":           true,
+		"list_task_findings":       true,
+		"add_task_hint":            true,
+		"list_task_worker_traces":  true,
+		"search_task_worker_traces": true,
+		"get_finding_traffic":      true,
+		"bind_finding_traffic":     true,
+		"list_report_templates":    true,
+		"generate_task_report":     true,
+		"save_playbook_memory":     true,
+		"sandbox_exec":             true,
+		"sandbox_manage":           true,
+		"web_dedup_and_mine_js":    true,
+		"skeptical_judge_finding":  true,
+		"get_task_auth_context":    true,
+		"search_project_knowledge": true,
+		"traffic_blob":             true,
+		"get_compliance_checklist": true,
+	}
+	if allRows, err := s.m.pg.ListTools(); err == nil {
+		for _, row := range allRows {
+			if row.Enabled && leanDeferredHostTools[row.Key] && len(row.Agents) > 0 {
+				if _, exists := deferred[row.Key]; !exists {
+					deferred[row.Key] = row.Agents
+				}
+			}
+		}
+	}
 	return tools, deferred
 }
 
@@ -89,6 +130,14 @@ func (s *Server) orchestrationTools() []actool.CoreTool {
 		s.toolSavePlaybookMemory(),
 		s.toolSandboxExec(),
 		s.toolSandboxManage(),
+		s.toolWebDedupAndMineJS(),
+		s.toolSkepticalJudgeFinding(),
+		s.toolGetTaskAuthContext(),
+		s.toolSearchProjectKnowledge(),
+		s.toolCaptureEvidenceScreenshot(),
+		s.toolSearchExploitsAndWeb(),
+		s.toolGetComplianceChecklist(),
+		s.toolUpdateComplianceChecklist(),
 	}
 }
 
@@ -638,6 +687,9 @@ func (s *Server) seedOrchestrationTools() {
 	s.migratePipelineToolsAndPromptsV2()
 	s.migratePipelineToolsV3()
 	s.migratePipelineToolsV4()
+	s.migrateEvidenceScreenshotToolV1()
+	s.migrateExploitSearchToolV1()
+	s.migrateComplianceChecklistToolsV1()
 	s.seedProjectMalariaWebSearch()
 	s.migratePromptsCompletenessV3()
 	// Note: pentest's default tool bindings need no migration — BuiltinToolSeeds already seeds
@@ -827,6 +879,92 @@ func (s *Server) migratePipelineToolsV4() {
 	log.Printf("[pipeline] bound pgvector playbook memory & per-task Kali sandbox tools onto agents (one-time)")
 }
 
+// migrateEvidenceScreenshotToolV1 binds capture_evidence_screenshot onto pentest,
+// execution, retest, and reporting agents once so agents can attach live visual proof.
+func (s *Server) migrateEvidenceScreenshotToolV1() {
+	const flag = "pipeline_evidence_screenshot_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	for _, key := range []string{"worker", "pentest", "retester", "reporter", "auto", "mainagent"} {
+		_ = s.m.pg.AddAgentToToolBinding(key, []string{"capture_evidence_screenshot"})
+	}
+	log.Printf("[pipeline] bound capture_evidence_screenshot onto execution & reporting agents (one-time)")
+}
+
+// migrateExploitSearchToolV1 binds search_exploits_and_web (Sploitus + DuckDuckGo)
+// onto planning, execution, retest, and reporting agents once.
+func (s *Server) migrateExploitSearchToolV1() {
+	const flag = "pipeline_exploit_search_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	for _, key := range []string{"worker", "planner", "pentest", "retester", "reporter", "auto", "mainagent"} {
+		_ = s.m.pg.AddAgentToToolBinding(key, []string{"search_exploits_and_web"})
+	}
+	log.Printf("[pipeline] bound search_exploits_and_web (Sploitus + DuckDuckGo) onto agents (one-time)")
+}
+
+// migrateComplianceChecklistToolsV1 binds get_compliance_checklist and
+// update_checklist_item onto execution, planning, retest, and reporting agents once.
+func (s *Server) migrateComplianceChecklistToolsV1() {
+	const flag = "pipeline_compliance_checklist_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	for _, key := range []string{"worker", "planner", "pentest", "retester", "reporter", "auto", "mainagent"} {
+		_ = s.m.pg.AddAgentToToolBinding(key, []string{"get_compliance_checklist", "update_checklist_item"})
+	}
+	log.Printf("[pipeline] bound compliance checklist tools (get_compliance_checklist, update_checklist_item) onto agents (one-time)")
+}
+
+// migratePromptsPentAGIGranularV5 appends PentAGI's Granular Subtask Generator/Refiner
+// and Lean Specialist Execution rules to existing DB prompts (one-time, idempotent)
+// so both compact MoE models (Inkling-2-Mini) and large specialists (Cyber-Tiel)
+// decompose single-prompt engagements into crisp atomic subtasks across all tasks.
+func (s *Server) migratePromptsPentAGIGranularV5() {
+	const flag = "prompts_pentagi_granular_v5"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	appendOnce := func(key, marker, addendum string) {
+		a, err := s.m.pg.GetAgentByKey(key)
+		if err != nil || a == nil {
+			return
+		}
+		cur, err := s.m.pg.CurrentPrompt(a.ID)
+		if err != nil || strings.TrimSpace(cur) == "" || strings.Contains(cur, marker) {
+			return
+		}
+		_, _ = s.m.pg.ResetPromptToDefault(a.ID, strings.TrimRight(cur, "\n")+"\n\n"+addendum)
+	}
+
+	appendOnce("planner", "[PENTAGI GRANULAR SUBTASK PROTOCOL]", `[PENTAGI GRANULAR SUBTASK PROTOCOL]
+- Never dispatch a broad monolithic intent ("pentest the entire target"). Decompose every single-prompt goal via TodoWrite into 5-7 atomic, single-objective subtasks (1: Entrypoint & JS/CSS bundle mining -> 2: Stack/CVE/Sploitus intel via search_playbook_memory & search_exploits_and_web -> 3: Auth/Session/Rate-limit -> 4: Role-matrix IDOR/BOLA/BFLA -> 5: Injection/RCE/WAF bypass per endpoint group -> 6: Upload/XSS/Business-logic & capture_evidence_screenshot).
+- Act as Subtask Refiner on every wake-up: mark satisfied TodoWrite steps completed, prune dead paths, and dispatch concrete atomic follow-ups naming [exact URL/endpoint + single hypothesis + expected fact/finding].
+- Keep internal reasoning brief (<250 words) and write all intent summaries & tool arguments in concise technical English.`)
+
+	appendOnce("worker", "[PENTAGI SPECIALIST EXECUTION DISCIPLINE]", `[PENTAGI SPECIALIST EXECUTION DISCIPLINE]
+- Keep internal thinking brief (<250 words) and act immediately with structured tool calls — never answer in plain text without executing tools.
+- Use technical English for all Bash commands, search_exploits_and_web queries, and search_playbook_memory lookups.
+- Never repeat the exact same tool call with identical arguments; if blocked or empty, pivot parameters/tactics.
+- Mandatory Barrier Write-Back: always persist conclusions via record_fact (plus insert_assets / report_finding / capture_evidence_screenshot when applicable) before ending with a one-sentence summary.`)
+
+	for _, chatKey := range []string{"pentest", "auto"} {
+		appendOnce(chatKey, "[PENTAGI STRUCTURED EXECUTION]", `[PENTAGI STRUCTURED EXECUTION]
+- Break broad single-prompt requests into an ordered TodoWrite checklist of atomic verification steps (Recon & JS bundle mining -> search_playbook_memory & search_exploits_and_web -> Auth/IDOR matrix -> Injection/Upload verification -> capture_evidence_screenshot & report_finding) and execute step-by-step using structured tool calls rather than long speculative prose.`)
+	}
+	log.Printf("[prompts] applied PentAGI Granular Subtask & Lean Specialist upgrade v5")
+}
+
 // seedProjectMalariaWebSearch enables keyless web search (ddgs fallback if
 // unset) and sets web_search=true on core pentest/orchestration agents ONCE
 // (guarded by a settings flag) so newly discovered tech stacks, WAFs, and
@@ -856,6 +994,31 @@ func (s *Server) seedProjectMalariaWebSearch() {
 	log.Printf("[web_search] enabled default web_search=true on worker/planner/pentest/auto/mainagent (one-time)")
 }
 
+// seedProjectMalariaWebSearchV2 extends default web_search=true ONCE onto the
+// retester and reporter agents so finding re-verification and vulnerability report
+// generation can verify CVE/CWE advisories, vendor patches, and public PoCs online
+// while respecting any later user toggle.
+func (s *Server) seedProjectMalariaWebSearchV2() {
+	const flag = "project_malaria_web_search_v2"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	if _, ok, _ := s.m.pg.GetSetting(settingWebSearchOn); !ok {
+		_, backend, _, _, _ := s.m.WebSearch()
+		_ = s.m.SetWebSearch(true, backend, nil, nil, nil)
+	}
+	for _, key := range []string{"retester", "reporter"} {
+		if a, err := s.m.pg.GetAgentByKey(key); err == nil && a != nil && !a.WebSearch {
+			if serr := s.m.pg.SetAgentWebSearch(key, true); serr != nil {
+				log.Printf("[web_search] failed to enable web_search for %s: %v", key, serr)
+			}
+		}
+	}
+	log.Printf("[web_search] enabled default web_search=true on retester/reporter (one-time)")
+}
+
 // migratePromptsCompletenessV3 upgrades planner, worker, and pentest prompts
 // ONCE on existing DBs to enforce untested-asset checks before prove_goal,
 // dynamic web_search/CVE research, and asset_ids anchoring on facts.
@@ -883,6 +1046,43 @@ func (s *Server) migratePromptsCompletenessV3() {
 			log.Printf("[prompts] failed to upgrade %s completeness prompt v3: %v", key, err)
 		} else {
 			log.Printf("[prompts] %s prompt: appended completeness & web_search v3 version", key)
+		}
+	}
+}
+
+// migratePromptsCVEResearchV4 upgrades planner, worker, pentest, retester, and
+// reporter prompts ONCE on existing DBs to enforce concrete CVE/CWE intelligence
+// lookup (`mcp__cve__cve_run` + `web_search`) alongside live verification.
+func (s *Server) migratePromptsCVEResearchV4() {
+	const flag = "pipeline_cve_research_workflow_v4"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	seeds := agent.BuiltinPromptSeeds()
+	targets := map[string]string{
+		"planner":  seeds["planner"],
+		"worker":   seeds["worker"],
+		"pentest":  seeds["pentest"],
+		"retester": agent.RetesterDefaultPrompt,
+		"reporter": agent.ReporterDefaultPrompt,
+	}
+	for key, tmpl := range targets {
+		if tmpl == "" {
+			continue
+		}
+		a, err := s.m.pg.GetAgentByKey(key)
+		if err != nil || a == nil {
+			continue
+		}
+		if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
+			continue
+		}
+		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
+			log.Printf("[prompts] failed to upgrade %s CVE/web_search prompt v4: %v", key, err)
+		} else {
+			log.Printf("[prompts] %s prompt: appended active CVE/CWE & web_search v4 version", key)
 		}
 	}
 }
@@ -1092,6 +1292,7 @@ func (s *Server) seedReporterAgent() {
 	if err := s.m.pg.SeedPromptIfEmpty(a.ID, agent.ReporterDefaultPrompt); err != nil {
 		log.Printf("[reporter] seed prompt failed: %v", err)
 	}
+	_ = s.m.pg.SetAgentWebSearch("reporter", true)
 	// Trigger run policy: parallel + none — one report per vulnerability, several findings concurrently each writing its own.
 	// merge must be none: otherwise (default all) a wave of findings merges into one run and parallelism is pointless.
 	// maxParallel=5: at most 5 report sessions at once, avoiding a burst of too many LLM calls.

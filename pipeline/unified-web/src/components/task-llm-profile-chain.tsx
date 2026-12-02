@@ -2,10 +2,11 @@
 
 import * as React from "react";
 
-import { ArrowDownIcon, ArrowUpIcon, XIcon } from "lucide-react";
+import { ArrowDownIcon, ArrowUpIcon, GripVerticalIcon, XIcon } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 import {
   Combobox,
   ComboboxChip,
@@ -69,11 +70,22 @@ export function TaskLLMProfileChain({
     [profilesByID],
   );
 
+  const [dragIdx, setDragIdx] = React.useState<number | null>(null);
+  const [dragOverIdx, setDragOverIdx] = React.useState<number | null>(null);
+
   const move = (index: number, offset: -1 | 1) => {
     const target = index + offset;
     if (target < 0 || target >= value.length) return;
     const next = [...value];
     [next[index], next[target]] = [next[target], next[index]];
+    onValueChange(next);
+  };
+
+  const reorder = (fromIdx: number, toIdx: number) => {
+    if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || fromIdx >= value.length || toIdx >= value.length) return;
+    const next = [...value];
+    const [moved] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, moved);
     onValueChange(next);
   };
 
@@ -141,11 +153,43 @@ export function TaskLLMProfileChain({
         <div className="flex flex-col divide-y rounded-lg border">
           {value.map((id, index) => {
             const profile = profilesByID.get(id);
+            const isDragging = dragIdx === index;
+            const isDragOver = dragOverIdx === index && dragIdx !== index;
             return (
               <div
                 key={id}
-                className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 px-2.5 py-2 sm:flex"
+                draggable={!disabled}
+                onDragStart={(e) => {
+                  setDragIdx(index);
+                  e.dataTransfer.effectAllowed = "move";
+                  e.dataTransfer.setData("text/plain", String(index));
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = "move";
+                  if (dragOverIdx !== index) setDragOverIdx(index);
+                }}
+                onDragLeave={() => {
+                  if (dragOverIdx === index) setDragOverIdx(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  if (dragIdx !== null) reorder(dragIdx, index);
+                  setDragIdx(null);
+                  setDragOverIdx(null);
+                }}
+                onDragEnd={() => {
+                  setDragIdx(null);
+                  setDragOverIdx(null);
+                }}
+                className={cn(
+                  "grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 px-2.5 py-2 transition-colors select-none sm:flex",
+                  !disabled && "cursor-grab active:cursor-grabbing",
+                  isDragging && "opacity-45",
+                  isDragOver && "bg-muted/70 ring-1 ring-foreground/40",
+                )}
               >
+                <GripVerticalIcon className="size-3.5 shrink-0 text-muted-foreground" />
                 <span className="w-5 shrink-0 text-center text-muted-foreground text-xs tabular-nums">{index + 1}</span>
                 <div className="min-w-0 sm:flex-1">
                   <p className="truncate font-medium text-sm">{profile?.name ?? `Profile #${id}`}</p>

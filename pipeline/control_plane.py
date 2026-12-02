@@ -56,6 +56,11 @@ sys.path.insert(0, str(HERE))
 import model_studio
 import report_studio
 import sandbox_manager
+import bugtrace_upgrades
+import skill_crystallizer
+import screenshot_manager
+import pentagi_observability
+import compliance_templates
 _LOCK = threading.Lock()
 
 
@@ -322,6 +327,12 @@ def sync_qwen_settings(cfg: dict) -> str:
             if api_key:
                 entry["headers"] = {header_auth: api_key}
         mcp_servers[mcp_id] = entry
+
+    # Preserve BugTraceAI legacy SSE MCP server across Model Studio / Topology syncs
+    mcp_servers.setdefault("bugtraceai", {
+        "url": "http://host.docker.internal:9002/sse",
+        "trust": True,
+    })
 
     settings = {
         "$schema": "https://json.schemastore.org/qwen-settings.json",
@@ -2350,6 +2361,154 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             self._send_json(sandbox_manager.list_sandboxes(tid))
             return
 
+        if path == "/api/model-studio/web-intel/auth":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            reveal = (qs.get("reveal") or ["false"])[0].strip().lower() in ("1", "true", "yes")
+            self._send_json(bugtrace_upgrades.get_task_auth_config(tid, reveal=reveal))
+            return
+
+        if path == "/api/model-studio/web-intel/verdicts":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            self._send_json(bugtrace_upgrades.list_skeptical_verdicts(tid))
+            return
+
+        if path == "/api/model-studio/web-intel/fp-memory":
+            self._send_json(bugtrace_upgrades.get_fp_memory_overview())
+            return
+
+        if path == "/api/model-studio/learning/status":
+            self._send_json(skill_crystallizer.get_learning_status())
+            return
+
+        if path == "/api/model-studio/screenshots":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            q_str = (qs.get("q") or [""])[0]
+            self._send_json(screenshot_manager.list_screenshots(tid, q=q_str))
+            return
+
+        if path == "/api/model-studio/screenshots/file":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            shot_id = (qs.get("id") or [""])[0].strip()
+            resolved = screenshot_manager.resolve_screenshot_file(tid, shot_id)
+            if not resolved:
+                self._send_json({"ok": False, "error": "Screenshot file not found"}, status=404)
+                return
+            fpath, mime = resolved
+            raw_bytes = fpath.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(raw_bytes)))
+            self.end_headers()
+            self.wfile.write(raw_bytes)
+            return
+
+        if path == "/api/model-studio/observability/searches":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            q_str = (qs.get("q") or [""])[0]
+            eng_str = (qs.get("engine") or [""])[0]
+            self._send_json(pentagi_observability.list_search_logs(tid, q=q_str, engine=eng_str))
+            return
+
+        if path == "/api/model-studio/observability/vector-store":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            q_str = (qs.get("q") or [""])[0]
+            act_str = (qs.get("action") or [""])[0]
+            self._send_json(pentagi_observability.get_vector_store_overview(tid, q=q_str, action=act_str))
+            return
+
+        if path == "/api/model-studio/observability/files":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            q_str = (qs.get("q") or [""])[0]
+            grp_str = (qs.get("group") or [""])[0]
+            self._send_json(pentagi_observability.list_task_files(tid, q=q_str, group=grp_str))
+            return
+
+        if path == "/api/model-studio/observability/files/content":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            grp_str = (qs.get("group") or [""])[0].strip()
+            rel_str = (qs.get("path") or [""])[0]
+            res = pentagi_observability.read_task_file(tid, grp_str, rel_str)
+            self._send_json(res, status=200 if res.get("ok") else 404)
+            return
+
+        if path == "/api/model-studio/observability/files/download":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            grp_str = (qs.get("group") or [""])[0].strip()
+            rel_str = (qs.get("path") or [""])[0]
+            inline_mode = (qs.get("inline") or ["0"])[0].strip() in ("1", "true", "yes")
+            resolved = pentagi_observability.resolve_task_file_download(tid, grp_str, rel_str)
+            if not resolved:
+                self._send_json({"ok": False, "error": "File not found"}, status=404)
+                return
+            fpath, mime, dl_name = resolved
+            raw_bytes = fpath.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            if not inline_mode:
+                self.send_header("Content-Disposition", f'attachment; filename="{dl_name}"')
+            else:
+                self.send_header("Cache-Control", "public, max-age=3600")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(raw_bytes)))
+            self.end_headers()
+            self.wfile.write(raw_bytes)
+            return
+
+        if path == "/api/model-studio/compliance/templates":
+            self._send_json(compliance_templates.list_templates())
+            return
+
+        if path == "/api/model-studio/compliance/templates/sample":
+            style = (qs.get("style") or ["flat"])[0].strip().lower()
+            raw_bytes, dl_name = compliance_templates.generate_sample_template_csv(style)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="{dl_name}"')
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(raw_bytes)))
+            self.end_headers()
+            self.wfile.write(raw_bytes)
+            return
+
+        if path == "/api/model-studio/compliance/task":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            st_f = (qs.get("status") or [""])[0]
+            cat_f = (qs.get("category") or [""])[0]
+            q_f = (qs.get("q") or [""])[0]
+            self._send_json(compliance_templates.get_task_checklist(tid, status_filter=st_f, category_filter=cat_f, q=q_f))
+            return
+
+        if path == "/api/model-studio/compliance/briefing":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            self._send_json(compliance_templates.build_prompt_directive(tid))
+            return
+
+        if path == "/api/model-studio/compliance/export":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            raw_bytes, dl_name = compliance_templates.export_checklist_csv(tid)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="{dl_name}"')
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(raw_bytes)))
+            self.end_headers()
+            self.wfile.write(raw_bytes)
+            return
+
         if path == "/api/model-studio/reports/content":
             rpt_id = (qs.get("id") or [""])[0].strip()
             self._send_json(report_studio.get_report_content(rpt_id))
@@ -2451,6 +2610,14 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             self._send_json(model_studio.save_slot(str(body.get("id") or ""), body.get("config") or {}))
             return
 
+        if path == "/api/model-studio/slot/create":
+            self._send_json(model_studio.create_slot(body or {}))
+            return
+
+        if path == "/api/model-studio/slot/delete":
+            self._send_json(model_studio.delete_slot(str(body.get("id") or "")))
+            return
+
         if path == "/api/model-studio/slot/action":
             self._send_json(model_studio.slot_action(str(body.get("id") or ""), str(body.get("action") or "")))
             return
@@ -2513,6 +2680,145 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             self._send_json(res, status=200 if res.get("ok") else 500)
             return
 
+        if path == "/api/model-studio/reports/cve/dismiss":
+            res = report_studio.dismiss_cve_endpoint(body)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/reports/pull-images":
+            tid = int(body.get("task_id") or 0)
+            raw_blocks = body.get("blocks") if isinstance(body.get("blocks"), list) else []
+            dossier = report_studio.harvest_task_dossier(tid) if tid > 0 else {"task_target": str(body.get("target") or "")}
+            resolved, pstats = report_studio.pull_images_into_blocks(
+                raw_blocks,
+                task_id=tid,
+                dossier=dossier,
+                auto_capture_missing_urls=bool(body.get("auto_capture_missing_urls", True)),
+                auto_place_unplaced_findings=bool(body.get("auto_place_unplaced_findings", True)),
+                append_remaining_appendix=bool(body.get("append_remaining_appendix", True)),
+            )
+            self._send_json({"ok": True, "task_id": tid, "stats": pstats, "blocks": resolved})
+            return
+
+        if path == "/api/model-studio/learning/crystallize":
+            res = skill_crystallizer.crystallize_task(
+                task_id=int(body.get("task_id") or 0),
+                use_llm=bool(body.get("use_llm", True)),
+                force=bool(body.get("force", False)),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/screenshots/capture":
+            res = screenshot_manager.capture_screenshot(
+                task_id=int(body.get("task_id") or 0),
+                url=str(body.get("url") or ""),
+                caption=str(body.get("caption") or ""),
+                finding_id=int(body.get("finding_id") or 0),
+                source=str(body.get("source") or "manual"),
+                full_page=bool(body.get("full_page", False)),
+                wait_until=str(body.get("wait_until") or "load"),
+                wait_selector=str(body.get("wait_selector") or ""),
+                timeout_ms=int(body.get("timeout_ms") or 20000),
+                dedupe=bool(body.get("dedupe", False)),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/screenshots/capture-finding":
+            res = screenshot_manager.capture_for_finding(
+                task_id=int(body.get("task_id") or 0),
+                finding_id=int(body.get("finding_id") or 0),
+                title=str(body.get("title") or ""),
+                summary=str(body.get("summary") or ""),
+                evidence=str(body.get("evidence") or ""),
+                urls=body.get("urls") if isinstance(body.get("urls"), list) else None,
+                max_shots=int(body.get("max_shots") or 2),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/screenshots/auto-capture":
+            res = screenshot_manager.auto_capture_task(
+                task_id=int(body.get("task_id") or 0),
+                max_shots=int(body.get("max_shots") or 8),
+                force=bool(body.get("force", False)),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/screenshots/delete":
+            res = screenshot_manager.delete_screenshot(
+                task_id=int(body.get("task_id") or 0),
+                shot_id=str(body.get("id") or ""),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/observability/search":
+            res = pentagi_observability.execute_and_log_search(
+                task_id=int(body.get("task_id") or 0),
+                query=str(body.get("query") or ""),
+                engine=str(body.get("engine") or "auto"),
+                exploit_type=str(body.get("exploit_type") or "exploits"),
+                sort=str(body.get("sort") or "default"),
+                max_results=int(body.get("max_results") or 8),
+                initiator=str(body.get("initiator") or "pentester"),
+                executor=str(body.get("executor") or "searcher"),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/observability/vector-store/query":
+            res = pentagi_observability.query_vector_store(
+                task_id=int(body.get("task_id") or 0),
+                query=str(body.get("query") or ""),
+                limit=int(body.get("limit") or 8),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/observability/vector-store/log":
+            ev = pentagi_observability.log_vector_store_event(
+                task_id=int(body.get("task_id") or 0),
+                action=str(body.get("action") or "retrieve"),
+                query=str(body.get("query") or ""),
+                result=str(body.get("result") or ""),
+                doc_type=str(body.get("doc_type") or "playbook"),
+                tech_tags=body.get("tech_tags") if isinstance(body.get("tech_tags"), list) else [],
+                initiator=str(body.get("initiator") or "agent"),
+                executor=str(body.get("executor") or "pgvector"),
+            )
+            self._send_json({"ok": True, "log": ev})
+            return
+
+        if path == "/api/model-studio/compliance/templates/upload":
+            res = compliance_templates.upload_custom_template(body)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/compliance/task/apply":
+            res = compliance_templates.apply_template_to_task(
+                task_id=int(body.get("task_id") or 0),
+                template_id=str(body.get("template_id") or "adaptive_hunter"),
+                categories=body.get("categories") if isinstance(body.get("categories"), list) else None,
+                preserve_existing=bool(body.get("preserve_existing", True)),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/compliance/task/update":
+            raw_updates = body.get("items") or body.get("updates")
+            if not isinstance(raw_updates, list) and (body.get("test_id") or body.get("id")):
+                raw_updates = [body]
+            res = compliance_templates.update_checklist_items(
+                task_id=int(body.get("task_id") or 0),
+                updates=raw_updates if isinstance(raw_updates, list) else [],
+                updated_by=str(body.get("updated_by") or "agent"),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
         if path == "/api/model-studio/sandboxes/spawn":
             res = sandbox_manager.spawn_sandbox(
                 int(body.get("task_id") or 0),
@@ -2536,6 +2842,104 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                 int(body.get("task_id") or 0),
                 bool(body.get("wipe_files", False)),
             )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/dedup-mine":
+            res = bugtrace_upgrades.dedup_and_mine_js(body)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/skeptical-judge":
+            res = bugtrace_upgrades.skeptical_judge_finding(body)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/auth/save":
+            res = bugtrace_upgrades.save_task_auth_config(
+                int(body.get("task_id") or 0),
+                str(body.get("yaml") or ""),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/auth/totp":
+            secret = str(body.get("totp_secret") or body.get("secret") or "").strip()
+            tid = int(body.get("task_id") or 0)
+            if not secret and tid > 0:
+                cfg = bugtrace_upgrades.get_task_auth_config(tid, reveal=True)
+                secret = str((cfg.get("parsed") or {}).get("totp_secret") or "")
+            res = bugtrace_upgrades.generate_totp(secret)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/auth/delete":
+            res = bugtrace_upgrades.delete_task_auth_config(int(body.get("task_id") or 0))
+            self._send_json(res, status=200)
+            return
+
+        if path == "/api/model-studio/web-intel/fp-feedback":
+            res = bugtrace_upgrades.record_fp_feedback(body)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/auto-judge-task":
+            res = bugtrace_upgrades.auto_judge_task_findings(
+                task_id=int(body.get("task_id") or 0),
+                use_llm=bool(body.get("use_llm", True)),
+                force=bool(body.get("force", False)),
+                finding_id=int(body.get("finding_id") or 0),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/extract-doc":
+            res = bugtrace_upgrades.extract_document_text(
+                str(body.get("filename") or "doc.txt"),
+                str(body.get("content_b64") or ""),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/enrich-finding":
+            res = bugtrace_upgrades.enrich_finding_kill_chain(body)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/egress-test":
+            res = bugtrace_upgrades.test_egress_proxy(str(body.get("proxy_url") or ""))
+            self._send_json(res, status=200)
+            return
+
+        if path == "/api/model-studio/web-intel/dedup-mine":
+            res = bugtrace_upgrades.dedup_and_mine_js(body)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/skeptical-judge":
+            res = bugtrace_upgrades.skeptical_judge_finding(body)
+            self._send_json(res, status=200 if res.get("ok") else 500)
+            return
+
+        if path == "/api/model-studio/web-intel/auth/save":
+            res = bugtrace_upgrades.save_task_auth_config(
+                int(body.get("task_id") or 0),
+                str(body.get("yaml") or ""),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/auth/delete":
+            res = bugtrace_upgrades.delete_task_auth_config(int(body.get("task_id") or 0))
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/auth/totp":
+            secret = str(body.get("secret") or "").strip()
+            if not secret and body.get("task_id"):
+                saved = bugtrace_upgrades.get_task_auth_config(int(body.get("task_id") or 0), reveal=True)
+                secret = str((saved.get("parsed") or {}).get("totp_secret") or "")
+            res = bugtrace_upgrades.generate_totp(secret)
             self._send_json(res, status=200 if res.get("ok") else 400)
             return
 

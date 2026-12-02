@@ -2,7 +2,9 @@
 
 import * as React from "react";
 
-import { CpuIcon, FlaskConicalIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
+import Link from "next/link";
+
+import { ArrowRightIcon, CpuIcon, FlaskConicalIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -29,6 +31,8 @@ export default function SystemSettingsPage() {
   const [savingProxy, setSavingProxy] = React.useState(false);
   const [globalProxyInput, setGlobalProxyInput] = React.useState("");
   const [savingGlobalProxy, setSavingGlobalProxy] = React.useState(false);
+  const [testingEgress, setTestingEgress] = React.useState(false);
+  const [egressTestResult, setEgressTestResult] = React.useState<Awaited<ReturnType<typeof api.testEgressProxy>> | null>(null);
   const [testing, setTesting] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
@@ -147,20 +151,6 @@ export default function SystemSettingsPage() {
       .catch(() => setInjectWorker(!v)); // revert on failure
   };
 
-  const toggleNoaCompaction = (v: boolean) => {
-    setNoaCompaction(v); // optimistic
-    api
-      .setSettings({ noa_compaction: v })
-      .then((s) => {
-        apply(s);
-        toast.success(v ? "Enabled noa context compaction (applies to runs started afterwards)" : "Disabled noa context compaction (built-in compaction restored)");
-      })
-      .catch((e) => {
-        setNoaCompaction(!v); // revert on failure
-        toast.error(`Save failed: ${(e as Error).message}`);
-      });
-  };
-
   // Persist a web-search patch (enable and/or backend). Optimistic with refetch.
   const saveWebSearch = (patch: Partial<Settings>) => {
     setSaving(true);
@@ -228,6 +218,26 @@ export default function SystemSettingsPage() {
       })
       .catch((e) => toast.error("Save failed: " + (e as Error).message))
       .finally(() => setSavingGlobalProxy(false));
+  };
+
+  const runEgressProxyTest = () => {
+    setTestingEgress(true);
+    api
+      .testEgressProxy(globalProxyInput.trim())
+      .then((res) => {
+        setEgressTestResult(res);
+        if (res.ok) {
+          toast.success(
+            res.proxy_configured
+              ? `Proxy OK · Exit IP: ${res.proxy_ip} (${res.proxy_latency_ms}ms)`
+              : `Direct Exit IP: ${res.direct_ip} (${res.direct_latency_ms}ms)`,
+          );
+        } else {
+          toast.error("Egress proxy test failed: " + (res.proxy_error || res.direct_error || "unreachable"));
+        }
+      })
+      .catch((e) => toast.error("Egress test error: " + (e as Error).message))
+      .finally(() => setTestingEgress(false));
   };
 
   // Run a real "test" search ("test") against the CURRENT form values (backend +
@@ -354,10 +364,25 @@ export default function SystemSettingsPage() {
               <Button type="button" onClick={saveGlobalProxy} disabled={!loaded || savingGlobalProxy}>
                 Save
               </Button>
+              <Button type="button" variant="outline" onClick={runEgressProxyTest} disabled={!loaded || testingEgress}>
+                {testingEgress ? "Testing..." : "Test Egress IP"}
+              </Button>
             </div>
             <p className="text-muted-foreground text-xs">
               {globalProxyInput.trim() ? "Configured · all target traffic egresses through this proxy" : "Not configured · target traffic egresses directly"}
             </p>
+            {egressTestResult && (
+              <div className="rounded-md border bg-muted/40 p-2.5 font-mono text-xs">
+                <div>Direct IP: <strong>{egressTestResult.direct_ip || "—"}</strong> ({egressTestResult.direct_latency_ms}ms)</div>
+                {egressTestResult.proxy_configured && (
+                  <div className="mt-1">
+                    Proxy Exit IP: <strong>{egressTestResult.proxy_ip || "FAILED"}</strong> ({egressTestResult.proxy_latency_ms}ms)
+                    {egressTestResult.masked_ip_changed ? " · IP Masked OK" : ""}
+                    {egressTestResult.proxy_error ? ` · ${egressTestResult.proxy_error}` : ""}
+                  </div>
+                )}
+              </div>
+            )}
           </CardContent>
         </Card>
 
@@ -405,27 +430,20 @@ export default function SystemSettingsPage() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <FlaskConicalIcon className="size-4" />
-              Experimental features
+              Context Compression (noa compaction)
             </CardTitle>
             <CardDescription>
-              Mechanisms still being validated, off by default. They may change agent behavior or affect stability; enable only after understanding the impact.
-              <br />
-              <b>noa context compaction</b>: the model actively compacts long conversation history (norma v0.4.0). When enabled, the four agent types integrated into the platform (
-              <b>planner / worker / main agent / chat</b>) switch to noa-managed context in place of the built-in compaction,
-              and the pre-compaction originals are archived under the task working directory for later review. Switching takes effect immediately (for runs started afterwards) without rebuilding agents;
-              when disabled, the built-in compaction is restored immediately.
+              ย้ายการตั้งค่า Context Compression ไปอยู่คู่กับ <b>Context Length</b> และ <b>Compaction Context Window</b> ในหน้า{" "}
+              <b>AI Models &amp; Routing</b> เพื่อให้ปรับและซิงก์ค่าได้อย่างถูกต้องในจุดเดียว (สถานะปัจจุบัน:{" "}
+              <b>{noaCompaction ? "noa Model-Driven" : "Built-in Compaction"}</b>)
             </CardDescription>
           </CardHeader>
-          <CardContent className="flex items-center justify-between gap-4">
-            <Label htmlFor="noa-compaction" className="text-sm font-normal text-muted-foreground">
-              noa context compaction{noaCompaction ? " · On" : " · Off"}
-            </Label>
-            <Switch
-              id="noa-compaction"
-              checked={noaCompaction}
-              disabled={!loaded}
-              onCheckedChange={toggleNoaCompaction}
-            />
+          <CardContent>
+            <Button asChild size="sm" variant="outline">
+              <Link href="/models">
+                เปิด AI Models &amp; Routing <ArrowRightIcon className="ml-1.5 size-3.5" />
+              </Link>
+            </Button>
           </CardContent>
         </Card>
 

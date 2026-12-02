@@ -19,6 +19,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { api } from "@/lib/api";
 import type { LLMRetryOverride, LLMRetryPolicy, LLMRetryRule } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 export const ZERO_RULE: LLMRetryRule = { attempts: 0, interval_ms: 0 };
 export const ZERO_OVERRIDE: LLMRetryOverride = {
@@ -131,12 +132,14 @@ function NumField({
   onChange,
   placeholder,
   min,
+  className,
 }: {
   id: string;
   value: number;
   onChange: (n: number) => void;
   placeholder: string;
   min: number;
+  className?: string;
 }) {
   const [text, setText] = React.useState(value === 0 ? "" : String(value));
   // Keeps up when the parent swaps in a whole new set of values (policy loaded, profile switched); typing never reaches this,
@@ -150,7 +153,7 @@ function NumField({
       id={id}
       type="number"
       min={min}
-      className="w-28 shrink-0"
+      className={cn("w-full min-w-0 font-mono text-xs", className)}
       value={text}
       placeholder={placeholder}
       onChange={(e) => {
@@ -180,26 +183,37 @@ export function RetryRuleFields({
   const meta = RETRY_LAYERS[layer];
   const human = humanMs(value.interval_ms);
   return (
-    <div className={compact ? "grid gap-2" : "grid gap-3 rounded-lg border p-3"}>
-      <div className="grid gap-0.5">
-        <div className="flex flex-wrap items-baseline gap-2">
-          <Label className="text-sm">{meta.title}</Label>
-          <span className="text-muted-foreground text-xs">{meta.where}</span>
+    <div
+      className={
+        compact
+          ? "min-w-0 grid gap-2"
+          : "min-w-0 flex flex-col justify-between gap-3 rounded-xl border bg-card/50 p-4 transition-colors"
+      }
+    >
+      <div className="min-w-0 grid gap-1.5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2 border-b pb-1.5">
+          <Label className="font-semibold text-sm">{meta.title}</Label>
+          <span className="font-mono text-muted-foreground text-xs">{meta.where}</span>
         </div>
         {/* Which errors reach this layer, down to status codes — if the knobs seem to have no effect, the error most likely does not land on this layer at all. */}
-        <p className="text-muted-foreground text-xs">
+        <p className="min-w-0 text-muted-foreground text-xs break-words [overflow-wrap:anywhere]">
           <span className="font-medium text-foreground">Triggers</span>: {meta.trigger}
         </p>
         {!compact && meta.skips && (
-          <p className="text-muted-foreground text-xs">
+          <p className="min-w-0 text-muted-foreground text-xs break-words [overflow-wrap:anywhere]">
             <span className="font-medium text-foreground">Skipped here</span>: {meta.skips}
           </p>
         )}
-        {!compact && <p className="text-muted-foreground text-xs">{meta.desc}</p>}
+        {!compact && (
+          <p className="min-w-0 text-muted-foreground text-xs break-words [overflow-wrap:anywhere] leading-relaxed">
+            {meta.desc}
+          </p>
+        )}
       </div>
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-        <div className="flex items-center gap-2">
-          <Label htmlFor={`${idPrefix}-${layer}-n`} className="text-muted-foreground text-xs">
+
+      <div className="min-w-0 grid gap-2.5 border-t pt-2.5 sm:grid-cols-2">
+        <div className="flex min-w-0 flex-col gap-1">
+          <Label htmlFor={`${idPrefix}-${layer}-n`} className="text-muted-foreground text-xs truncate">
             {meta.attemptsLabel}
           </Label>
           <NumField
@@ -210,10 +224,15 @@ export function RetryRuleFields({
             onChange={(n) => onChange({ ...value, attempts: n })}
           />
         </div>
-        <div className="flex items-center gap-2">
-          <Label htmlFor={`${idPrefix}-${layer}-ms`} className="text-muted-foreground text-xs">
-            Interval ms
-          </Label>
+        <div className="flex min-w-0 flex-col gap-1">
+          <div className="flex min-w-0 items-center justify-between gap-1">
+            <Label htmlFor={`${idPrefix}-${layer}-ms`} className="text-muted-foreground text-xs shrink-0">
+              Interval (ms)
+            </Label>
+            <span className="truncate font-mono text-[11px] text-muted-foreground" title={human ? `Fixed ${human}` : meta.defInterval}>
+              {human ? `Fixed ${human}` : meta.defInterval}
+            </span>
+          </div>
           <NumField
             id={`${idPrefix}-${layer}-ms`}
             min={0}
@@ -221,10 +240,13 @@ export function RetryRuleFields({
             placeholder="Default backoff"
             onChange={(n) => onChange({ ...value, interval_ms: n })}
           />
-          <span className="text-muted-foreground text-xs">{human ? `Fixed ${human}` : meta.defInterval}</span>
         </div>
       </div>
-      {!compact && <p className="text-muted-foreground text-xs">Empty = use the default; {meta.offHint}.</p>}
+      {!compact && (
+        <p className="text-muted-foreground text-[11px] leading-normal">
+          Empty = ค่าเริ่มต้น · {meta.offHint}
+        </p>
+      )}
     </div>
   );
 }
@@ -319,7 +341,7 @@ export function RetryPolicyPanel() {
         Leaving everything empty keeps the current defaults, identical to the behavior before this page existed. The first three layers can be overridden per model profile.
       </div>
 
-      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+      <div className="grid min-w-0 grid-cols-1 gap-4 xl:grid-cols-2">
         {(Object.keys(RETRY_LAYERS) as LayerKey[]).map((k) => (
           <RetryRuleFields key={k} layer={k} idPrefix="gl" value={policy[k]} onChange={set(k)} />
         ))}

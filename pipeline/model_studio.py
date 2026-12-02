@@ -1358,6 +1358,156 @@ def save_slot(slot_id: str, patch: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _slugify_slot_id(raw: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", (raw or "").strip().lower()).strip("-")
+    return slug or f"local-{int(time.time()) % 10000}"
+
+
+def _next_available_port(slots: list[dict[str, Any]], start: int = 8094) -> int:
+    used = {int(s.get("port") or 0) for s in slots}
+    port = start
+    while port in used or port < 1024:
+        port += 1
+    return port
+
+
+def create_slot(payload: dict[str, Any]) -> dict[str, Any]:
+    with _STUDIO_LOCK:
+        data = load_studio_config()
+        slots = data["slots"]
+
+        label = str((payload or {}).get("label") or "").strip()
+        model_path = str((payload or {}).get("model_path") or "").strip()
+        if not label and model_path:
+            label = Path(model_path).stem
+        if not label:
+            return {"ok": False, "error": "กรุณาระบุชื่อโมเดล (Label)"}
+
+        raw_alias = str((payload or {}).get("alias") or "").strip()
+        base_id = _slugify_slot_id(raw_alias or label)
+        existing_ids = {str(s.get("id") or "") for s in slots}
+        slot_id = base_id
+        suffix = 2
+        while slot_id in existing_ids:
+            slot_id = f"{base_id}-{suffix}"
+            suffix += 1
+
+        req_port = int((payload or {}).get("port") or 0)
+        used_ports = {int(s.get("port") or 0) for s in slots}
+        if req_port <= 0:
+            port = _next_available_port(slots)
+        elif req_port in used_ports:
+            return {"ok": False, "error": f"พอร์ต :{req_port} ถูกใช้งานโดย Slot อื่นแล้ว"}
+        else:
+            port = req_port
+
+        alias = raw_alias or slot_id
+        aliases = _normalize_aliases((payload or {}).get("aliases") or [alias])
+        if alias not in aliases:
+            aliases.insert(0, alias)
+
+        engines = discover_engines()
+        default_bin = next((e["path"] for e in engines if e.get("available")), str(Path.home() / "llama.cpp" / "build" / "bin" / "llama-server"))
+        binary = str((payload or {}).get("binary") or "").strip() or default_bin
+
+        mmproj_path = str((payload or {}).get("mmproj_path") or "").strip()
+        mmproj_enabled = bool((payload or {}).get("mmproj_enabled", bool(mmproj_path)))
+
+        new_slot: dict[str, Any] = {
+            "id": slot_id,
+            "node_config_key": slot_id,
+            "custom": True,
+            "label": label,
+            "role": str((payload or {}).get("role") or "Custom Local Model"),
+            "port": port,
+            "alias": alias,
+            "target_alias": alias,
+            "aliases": aliases,
+            "log_file": f"llama-{slot_id}.log",
+            "enabled": True,
+            "binary": binary,
+            "model_path": model_path,
+            "mmproj_enabled": mmproj_enabled,
+            "mmproj_path": mmproj_path,
+            "ctx_size": max(2048, int((payload or {}).get("ctx_size") or 32768)),
+            "gpu_layers": int((payload or {}).get("gpu_layers") if (payload or {}).get("gpu_layers") is not None else 99),
+            "kv_cache_type": str((payload or {}).get("kv_cache_type") or "q8_0"),
+            "speculative_mode": str((payload or {}).get("speculative_mode") or "off"),
+            "draft_model_path": str((payload or {}).get("draft_model_path") or "").strip(),
+            "draft_n_max": int((payload or {}).get("draft_n_max") or 2),
+            "parallel_slots": max(1, int((payload or {}).get("parallel_slots") or 1)),
+            "batch_size": max(64, int((payload or {}).get("batch_size") or 512)),
+            "ubatch_size": max(64, int((payload or {}).get("ubatch_size") or 256)),
+            "threads": max(1, int((payload or {}).get("threads") or 6)),
+            "threads_batch": max(1, int((payload or {}).get("threads_batch") or 8)),
+            "reasoning_effort": str((payload or {}).get("reasoning_effort") or "").strip(),
+            "reasoning_preserve": bool((payload or {}).get("reasoning_preserve", False)),
+            "reasoning_budget": int((payload or {}).get("reasoning_budget") if (payload or {}).get("reasoning_budget") is not None else -1),
+            "ctx_checkpoints": int((payload or {}).get("ctx_checkpoints") or 8),
+            "context_shift": bool((payload or {}).get("context_shift", False)),
+            "flash_attn": bool((payload or {}).get("flash_attn", True)),
+            "sandbox": bool((payload or {}).get("sandbox", False)),
+            "n_predict": int((payload or {}).get("n_predict") or 4096),
+            "extra_args": str((payload or {}).get("extra_args") or "").strip(),
+            "presets": {},
+        }
+
+        for pkey in ("model_path", "mmproj_path", "draft_model_path"):
+            pval = str(new_slot.get(pkey) or "").strip()
+            if pval and pval.lower().endswith(".gguf"):
+                _remember_extra_scan_dir(data, pval)
+
+        slots.append(new_slot)
+        save_studio_config(data)
+        slots_snapshot = list(slots)
+
+    sync_res = _sync_downstream(slots_snapshot)
+    litellm_status = _restart_litellm_best_effort()
+
+    start_res = None
+    if bool((payload or {}).get("start_now")) and model_path:
+        start_res = slot_action(slot_id, "start")
+
+    return {
+        "ok": True,
+        "id": slot_id,
+        "slot": {**new_slot, "live": get_slot_live_info(new_slot)},
+        "sync": sync_res,
+        "litellm": litellm_status,
+        "start": start_res,
+    }
+
+
+def delete_slot(slot_id: str) -> dict[str, Any]:
+    builtin_ids = {s["id"] for s in _default_slots()}
+    if slot_id in builtin_ids:
+        return {"ok": False, "error": f"ไม่สามารถลบ Slot หลักของระบบ ({slot_id}) ได้"}
+
+    with _STUDIO_LOCK:
+        data = load_studio_config()
+        target = next((s for s in data["slots"] if s.get("id") == slot_id), None)
+        if target is None:
+            return {"ok": False, "error": f"ไม่พบ Slot: {slot_id}"}
+        port = int(target.get("port") or 0)
+        nkey = str(target.get("node_config_key") or slot_id)
+        if port > 0:
+            _stop_port(port)
+        data["slots"] = [s for s in data["slots"] if s.get("id") != slot_id]
+        save_studio_config(data)
+        slots_snapshot = list(data["slots"])
+
+    import control_plane
+
+    cfg = control_plane.load_node_config()
+    models = cfg.get("models") or {}
+    if nkey in models and models[nkey].get("type") == "local_llama":
+        models.pop(nkey, None)
+        control_plane.sync_all_configs(cfg)
+    sync_res = _sync_downstream(slots_snapshot)
+    litellm_status = _restart_litellm_best_effort()
+    return {"ok": True, "deleted": slot_id, "sync": sync_res, "litellm": litellm_status}
+
+
 def slot_preset(slot_id: str, action: str, name: str, config: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     data = load_studio_config()
     target = next((s for s in data["slots"] if s["id"] == slot_id), None)

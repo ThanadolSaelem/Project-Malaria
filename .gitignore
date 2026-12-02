@@ -75,5 +75,13 @@ pipeline/reporting/templates/
 pipeline/skills/thai-cyber-report/assets/*.docx
 pipeline/artex/skills/thai-cyber-report/assets/*.docx
 
+# host control-plane logs, per-machine learning ledger, custom uploaded checklists, and auto-learned case skills
+logs/
+pipeline/report-studio-data/
+pipeline/compliance_templates/*.json
+pipeline/artex/skills/learned-*/
+pipeline/skills/learned-*/
+
+
 
 

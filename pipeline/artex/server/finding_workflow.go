@@ -196,6 +196,8 @@ func (s *Server) notifyReporterForStandaloneFinding(taskID int64, recorded *db.R
 	if s == nil || s.m == nil || s.m.pg == nil || recorded == nil || recorded.FindingID <= 0 {
 		return
 	}
+	// Automatically capture visual web screenshot evidence for URLs cited in the finding (non-blocking).
+	s.notifyAutoCaptureFinding(taskID, recorded.FindingID, input.Name, input.Summary, input.Evidence)
 	triggers, err := s.m.pg.ListTriggersFor("reporter")
 	if err != nil {
 		return
