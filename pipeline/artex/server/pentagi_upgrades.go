@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -424,6 +425,15 @@ func (s *Server) enterpriseListPlaybooks(w http.ResponseWriter, r *http.Request)
 	if rawTid != "" {
 		fmt.Sscanf(rawTid, "%d", &tid)
 	}
+	limit := 100
+	if rawLim := strings.TrimSpace(r.URL.Query().Get("limit")); rawLim != "" {
+		if parsed, err := strconv.Atoi(rawLim); err == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	if limit > 200 {
+		limit = 200
+	}
 	if q == "" && tid > 0 {
 		items, _ := s.buildPlaybookBriefingForTask(tid, "")
 		if len(items) > 0 {
@@ -435,7 +445,7 @@ func (s *Server) enterpriseListPlaybooks(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
-	items, err := s.m.pg.SearchSemanticPlaybooks(q, nil, 15)
+	items, err := s.m.pg.SearchSemanticPlaybooks(q, nil, limit)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -452,11 +462,13 @@ func (s *Server) enterpriseSavePlaybook(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
+		Fingerprint  string   `json:"fingerprint"`
 		Title        string   `json:"title"`
 		PlaybookText string   `json:"playbook_text"`
 		VulnClass    string   `json:"vuln_class"`
 		Tactic       string   `json:"tactic"`
 		TechTags     []string `json:"tech_tags"`
+		SourceKind   string   `json:"source_kind"`
 		TaskID       int64    `json:"task_id"`
 	}
 	if err := decode(r, &req); err != nil {
@@ -467,13 +479,18 @@ func (s *Server) enterpriseSavePlaybook(w http.ResponseWriter, r *http.Request) 
 	if req.TaskID > 0 {
 		tidPtr = &req.TaskID
 	}
+	srcKind := strings.TrimSpace(req.SourceKind)
+	if srcKind != "crystallized_technique" && srcKind != "manual" && srcKind != "rsi_lesson" {
+		srcKind = "manual"
+	}
 	saved, err := s.m.pg.UpsertSemanticPlaybook(db.SemanticPlaybook{
+		Fingerprint:  strings.TrimSpace(req.Fingerprint),
 		Title:        req.Title,
 		PlaybookText: req.PlaybookText,
 		VulnClass:    req.VulnClass,
 		Tactic:       req.Tactic,
 		TechTags:     req.TechTags,
-		SourceKind:   "manual",
+		SourceKind:   srcKind,
 		SourceTaskID: tidPtr,
 	})
 	if err != nil {
@@ -521,6 +538,107 @@ func (s *Server) enterpriseDeletePlaybook(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "deleted_id": id, "total_store": s.m.pg.CountSemanticPlaybooks()})
+}
+
+func (s *Server) enterpriseExportPlaybooks(w http.ResponseWriter, r *http.Request) {
+	if s.pg(w) == nil {
+		return
+	}
+	items, err := s.m.pg.ListAllSemanticPlaybooks()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":          true,
+		"version":     "1.0",
+		"exported_at": time.Now().UTC().Format(time.RFC3339),
+		"count":       len(items),
+		"playbooks":   items,
+	})
+}
+
+func (s *Server) enterpriseImportPlaybooks(w http.ResponseWriter, r *http.Request) {
+	if s.pg(w) == nil {
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
+	if err != nil {
+		writeErr(w, 400, "failed to read import body: "+err.Error())
+		return
+	}
+	type importItem struct {
+		Fingerprint  string   `json:"fingerprint"`
+		Title        string   `json:"title"`
+		PlaybookText string   `json:"playbook_text"`
+		VulnClass    string   `json:"vuln_class"`
+		Tactic       string   `json:"tactic"`
+		TechTags     []string `json:"tech_tags"`
+		SourceKind   string   `json:"source_kind"`
+		SkillSlug    string   `json:"skill_slug"`
+	}
+	var items []importItem
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		writeErr(w, 400, "empty import payload")
+		return
+	}
+	if trimmed[0] == '[' {
+		if err := json.Unmarshal(trimmed, &items); err != nil {
+			writeErr(w, 400, "invalid JSON array: "+err.Error())
+			return
+		}
+	} else {
+		var wrap struct {
+			Playbooks []importItem `json:"playbooks"`
+		}
+		if err := json.Unmarshal(trimmed, &wrap); err != nil {
+			writeErr(w, 400, "invalid JSON bundle: "+err.Error())
+			return
+		}
+		items = wrap.Playbooks
+	}
+	if len(items) == 0 {
+		writeErr(w, 400, "no playbooks found in JSON file")
+		return
+	}
+	imported := 0
+	skipped := 0
+	for _, it := range items {
+		title := strings.TrimSpace(it.Title)
+		body := strings.TrimSpace(it.PlaybookText)
+		if title == "" || body == "" {
+			skipped++
+			continue
+		}
+		kind := strings.TrimSpace(it.SourceKind)
+		switch kind {
+		case "crystallized_technique", "manual", "rsi_lesson", "recon_pattern", "finding":
+		default:
+			kind = "manual"
+		}
+		_, err := s.m.pg.UpsertSemanticPlaybook(db.SemanticPlaybook{
+			Fingerprint:  strings.TrimSpace(it.Fingerprint),
+			Title:        title,
+			PlaybookText: body,
+			VulnClass:    strings.TrimSpace(it.VulnClass),
+			Tactic:       strings.TrimSpace(it.Tactic),
+			TechTags:     it.TechTags,
+			SourceKind:   kind,
+			SkillSlug:    strings.TrimSpace(it.SkillSlug),
+		})
+		if err != nil {
+			skipped++
+			continue
+		}
+		imported++
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":          true,
+		"imported":    imported,
+		"skipped":     skipped,
+		"total_store": s.m.pg.CountSemanticPlaybooks(),
+	})
 }
 
 // --- 3. BugTraceAI-Inspired Local-First Web DAST & Auth Tools ---

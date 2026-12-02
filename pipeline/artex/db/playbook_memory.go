@@ -318,8 +318,10 @@ RETURNING id, fingerprint, title, array_to_json(tech_tags)::text, vuln_class, ta
 
 // SearchSemanticPlaybooks executes hybrid pgvector cosine similarity + pg_trgm + tech_tag retrieval.
 func (d *DB) SearchSemanticPlaybooks(query string, extraTags []string, limit int) ([]SemanticPlaybook, error) {
-	if limit <= 0 || limit > 30 {
+	if limit <= 0 {
 		limit = 6
+	} else if limit > 200 {
+		limit = 200
 	}
 	q := strings.TrimSpace(query)
 	if q == "" && len(extraTags) == 0 {
@@ -368,6 +370,19 @@ FROM semantic_playbooks
 ORDER BY hybrid_score DESC, success_count DESC, updated_at DESC
 LIMIT $4
 `, emb, q, tags, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanPlaybookRows(rows)
+}
+
+// ListAllSemanticPlaybooks returns all playbooks in PostgreSQL for full JSON export/backup.
+func (d *DB) ListAllSemanticPlaybooks() ([]SemanticPlaybook, error) {
+	rows, err := d.Query(`
+SELECT id, fingerprint, title, array_to_json(tech_tags)::text, vuln_class, tactic, playbook_text, source_kind, source_task_id, success_count, hit_count, skill_slug, 1.0::float8, created_at, updated_at
+FROM semantic_playbooks
+ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
 	}

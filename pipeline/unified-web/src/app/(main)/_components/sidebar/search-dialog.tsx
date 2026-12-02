@@ -98,6 +98,7 @@ const quickJumpItems: SearchItem[] = [
   { id: "qj-retry-policy", group: "Quick Views", label: "Retry & Backoff Policy", url: "/models?view=retry", icon: ShieldCheck },
   { id: "qj-mcp", group: "Quick Views", label: "MCP Servers", url: "/system/mcp", icon: Plug },
   { id: "qj-skills", group: "Quick Views", label: "Agent Skills (SKILL.md)", url: "/system/skills", icon: Wrench },
+  { id: "qj-playbooks", group: "Quick Views", label: "Playbook Library (pgvector)", url: "/system/playbooks", icon: Brain },
   { id: "qj-tools", group: "Quick Views", label: "Custom & Built-in Tools", url: "/system/tools", icon: Wrench },
   { id: "qj-plugins", group: "Quick Views", label: "IDE Subagents & Plugins", url: "/ai/plugins", icon: Bot },
   { id: "qj-ide-runtime", group: "Quick Views", label: "IDE Runtime Settings", url: "/ai/settings", icon: Settings2 },

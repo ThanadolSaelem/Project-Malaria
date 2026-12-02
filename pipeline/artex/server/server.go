@@ -959,7 +959,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/enterprise/bundles/upload-spec", s.enterpriseUploadBundleSpec)
 	mux.HandleFunc("POST /api/enterprise/bundles/attach", s.enterpriseAttachBundle)
 	mux.HandleFunc("GET /api/enterprise/playbooks", s.enterpriseListPlaybooks)
+	mux.HandleFunc("GET /api/enterprise/playbooks/export", s.enterpriseExportPlaybooks)
 	mux.HandleFunc("POST /api/enterprise/playbooks", s.enterpriseSavePlaybook)
+	mux.HandleFunc("POST /api/enterprise/playbooks/import", s.enterpriseImportPlaybooks)
 	mux.HandleFunc("POST /api/enterprise/playbooks/sync", s.enterpriseSyncPlaybooks)
 	mux.HandleFunc("DELETE /api/enterprise/playbooks/{id}", s.enterpriseDeletePlaybook)
 	// AntiFox-merged Enterprise Delivery: RBAC, Audit Trail, Project Docs 2-Tier RAG, Kill-Chain Enrich, Egress Proxy

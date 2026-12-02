@@ -237,6 +237,12 @@ const UNIFIED_WORKSPACE_GROUPS: readonly WorkspaceModeGroup[] = [
         url: "/system/skills",
       },
       {
+        id: "playbooks",
+        label: "Playbooks",
+        subtitle: "Semantic pgvector Playbook Library & Reusable Techniques",
+        url: "/system/playbooks",
+      },
+      {
         id: "custom-tools",
         label: "Tools",
         subtitle: "Python/Shell Custom Tools & Schemas",

@@ -125,7 +125,7 @@ export const sidebarItems: NavGroup[] = [
         title: "Agents & Tools",
         url: "/system/agents",
         icon: Bot,
-        matchUrls: ["/system/agents", "/system/mcp", "/system/skills", "/system/tools", "/ai/plugins"],
+        matchUrls: ["/system/agents", "/system/mcp", "/system/skills", "/system/playbooks", "/system/tools", "/ai/plugins"],
       },
       {
         id: "settings",

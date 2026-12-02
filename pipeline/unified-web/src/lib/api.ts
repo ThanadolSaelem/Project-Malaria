@@ -1131,10 +1131,11 @@ export const api = {
   },
   enterpriseAttachBundle: (body: { bundle_id: number; task_id?: number; conversation_id?: number }) =>
     post<{ ok: boolean; bundle_id: number }>("/enterprise/bundles/attach", body),
-  enterpriseListPlaybooks: (params?: { q?: string; task_id?: string | number }) => {
+  enterpriseListPlaybooks: (params?: { q?: string; task_id?: string | number; limit?: number }) => {
     const sp = new URLSearchParams();
     if (params?.q) sp.set("q", params.q);
     if (params?.task_id) sp.set("task_id", String(params.task_id));
+    if (params?.limit) sp.set("limit", String(params.limit));
     return get<{
       ok: boolean;
       total_store: number;
@@ -1148,21 +1149,39 @@ export const api = {
         playbook_text: string;
         source_kind: string;
         source_task_id?: number;
+        success_count?: number;
+        hit_count?: number;
+        skill_slug?: string;
         similarity?: number;
+        created_at?: string;
         updated_at: string;
       }[];
     }>(`/enterprise/playbooks?${sp}`);
   },
   enterpriseSavePlaybook: (body: {
+    fingerprint?: string;
     title: string;
     playbook_text: string;
     vuln_class?: string;
     tactic?: string;
     tech_tags?: string[];
+    source_kind?: string;
     task_id?: number;
   }) => post<{ ok: boolean; total_store: number }>("/enterprise/playbooks", body),
   enterpriseSyncPlaybooks: (task_id = 0) =>
     post<{ ok: boolean; synced: number; total_store: number }>("/enterprise/playbooks/sync", { task_id }),
+  enterpriseExportPlaybooks: () =>
+    get<{
+      ok: boolean;
+      version: string;
+      exported_at: string;
+      count: number;
+      playbooks: Record<string, unknown>[];
+    }>("/enterprise/playbooks/export"),
+  enterpriseImportPlaybooks: (playbooks: Record<string, unknown>[]) =>
+    post<{ ok: boolean; imported: number; skipped: number; total_store: number }>("/enterprise/playbooks/import", {
+      playbooks,
+    }),
   enterpriseDeletePlaybook: (id: number) =>
     del<{ ok: boolean; deleted_id: number; total_store: number }>(`/enterprise/playbooks/${id}`),
   sandboxStatus: async (taskId: string | number) => {

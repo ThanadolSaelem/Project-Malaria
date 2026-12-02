@@ -43,6 +43,24 @@ cp pipeline/mac/llama.env.example pipeline/mac/llama.env   # optional: point GGU
 2. Go to `/models` (**Model Studio**) to configure local GGUF models or cloud provider routing.
 3. Go to `/system/llm` and create/configure an ARTEX LLM profile pointing to `http://litellm:4000/v1` (with your chosen model alias, e.g., `big-brain` or `cybermodel`).
 
+## Model Selection Guide (Including 4GB VRAM / 16GB RAM)
+
+See [`MODEL-GUIDE.md`](./MODEL-GUIDE.md) for tested model presets and `llama-server` flags across hardware tiers:
+
+- **4GB VRAM + 16GB RAM (Local 100% — run 1 `llama-server` port only):**
+  - Fast (100% VRAM): `Qwen3-4B-Q4_K_M.gguf` (`-ngl 99 -fa on -ctk q8_0 -ctv q8_0 -c 16384`)
+  - Smarter (VRAM + RAM split): `Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf` or `Qwen3-8B-Q4_K_M.gguf` (`-ngl 22 -fa on -ctk q8_0 -ctv q8_0 -c 16384`)
+- **4GB VRAM + 16GB RAM (Hybrid):** Cloud API Planner/Worker via LiteLLM + Local `Qwen2.5-3B-Instruct-Q4_K_M.gguf` summarizer
+- **High-RAM Mac / 16–48GB+ GPU:** `sergiogmn/Inkling-2-Mini-Cyber-GGUF` vs `Cyber-Tiel-Coder-35B-A3B`
+
+## Migrating Playbooks Between Machines
+
+Playbooks are stored in PostgreSQL (`pgvector`) rather than Git. To move them to a new machine:
+
+1. Open **Agents & Tools → Playbooks** (`http://127.0.0.1:3000/system/playbooks`).
+2. Click **Export JSON** on the source machine to download `malaria-playbooks-YYYY-MM-DD.json`.
+3. Click **Import JSON** on the new machine to restore all playbooks with automatic `pgvector` re-indexing and deduplication.
+
 ## What Stays Local (Gitignored)
 
 The following files are machine-specific or sensitive and intentionally excluded from Git:
