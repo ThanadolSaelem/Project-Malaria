@@ -82,7 +82,6 @@ const primaryItems: SearchItem[] = sidebarItems.flatMap((group) =>
 
 // Direct shortcuts to consolidated sub-views so ⌘J still reaches every tool in one keystroke
 const quickJumpItems: SearchItem[] = [
-  { id: "qj-deep-ide", group: "Quick Views", label: "Deep Agent IDE & Terminal", url: "/ai", icon: Terminal },
   { id: "qj-goals", group: "Quick Views", label: "Autonomous Goals", url: "/ai/goals", icon: Zap },
   { id: "qj-sched", group: "Quick Views", label: "Scheduled Workflows", url: "/ai/scheduled-tasks", icon: Zap },
   { id: "qj-recon-inv", group: "Quick Views", label: "Recon Asset Inventory (ScopeSentry)", url: "/scopesentry/asset-information/index", icon: Eye },
@@ -101,7 +100,6 @@ const quickJumpItems: SearchItem[] = [
   { id: "qj-playbooks", group: "Quick Views", label: "Playbook Library (pgvector)", url: "/system/playbooks", icon: Brain },
   { id: "qj-tools", group: "Quick Views", label: "Custom & Built-in Tools", url: "/system/tools", icon: Wrench },
   { id: "qj-plugins", group: "Quick Views", label: "Extensions & Add-ons", url: "/ai/plugins", icon: Bot },
-  { id: "qj-ide-runtime", group: "Quick Views", label: "IDE Runtime Settings", url: "/ai/settings", icon: Settings2 },
   { id: "qj-access", group: "Quick Views", label: "Access Control (RBAC) & Audit Trail", url: "/system/access", icon: ShieldCheck },
   { id: "qj-notify", group: "Quick Views", label: "Alert Webhooks", url: "/system/notify", icon: BellRing },
   { id: "qj-channels", group: "Quick Views", label: "Interactive Bot Channels", url: "/ai/channels", icon: BellRing },

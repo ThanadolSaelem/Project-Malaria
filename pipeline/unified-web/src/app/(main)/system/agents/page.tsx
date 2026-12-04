@@ -4,7 +4,6 @@ import * as React from "react";
 import { toast } from "sonner";
 import {
   BotIcon,
-  Code2Icon,
   Loader2Icon,
   PlusIcon,
   RefreshCwIcon,
@@ -48,7 +47,7 @@ import { api } from "@/lib/api";
 import type { Agent } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-type AgentFilter = "all" | "artex_builtin" | "artex_custom" | "ide";
+type AgentFilter = "all" | "core" | "custom" | "automation";
 
 interface IdeSubagent {
   filename: string;
@@ -96,7 +95,7 @@ function CreateAgentDialog({ onCreated }: { onCreated: (key: string) => void }) 
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Create custom ARTEX agent</DialogTitle>
+          <DialogTitle>Create custom agent</DialogTitle>
           <DialogDescription>
             สร้าง Agent ใหม่แล้วตั้งค่า Prompt, Model, MCP, Skills และ Tools ในแถบด้านขวาได้ทันที
           </DialogDescription>
@@ -206,7 +205,7 @@ export default function AgentsPage() {
       if (!r.ok || !out.ok) throw new Error(out.error || `HTTP ${r.status}`);
       toast.success(
         out.live_pushed
-          ? `บันทึก IDE Subagent "${selectedIde.name}" และซิงก์เข้า container แล้ว`
+          ? `บันทึก Automation Profile "${selectedIde.name}" และอัปเดตแล้ว`
           : `บันทึกไฟล์ ${selectedIde.filename} แล้ว`,
       );
       await reload();
@@ -233,10 +232,10 @@ export default function AgentsPage() {
   const qLow = search.trim().toLowerCase();
 
   const filteredArtex = React.useMemo(() => {
-    if (filter === "ide") return [];
+    if (filter === "automation") return [];
     return agents.filter((a) => {
-      if (filter === "artex_builtin" && !a.builtin) return false;
-      if (filter === "artex_custom" && a.builtin) return false;
+      if (filter === "core" && !a.builtin) return false;
+      if (filter === "custom" && a.builtin) return false;
       if (!qLow) return true;
       return (
         a.name.toLowerCase().includes(qLow) ||
@@ -247,7 +246,7 @@ export default function AgentsPage() {
   }, [agents, filter, qLow]);
 
   const filteredIde = React.useMemo(() => {
-    if (filter === "artex_builtin" || filter === "artex_custom") return [];
+    if (filter === "core" || filter === "custom") return [];
     return ideAgents.filter((a) => {
       if (!qLow) return true;
       return (
@@ -287,9 +286,9 @@ export default function AgentsPage() {
             {(
               [
                 { id: "all", label: `All (${agents.length + ideAgents.length})` },
-                { id: "artex_builtin", label: "ARTEX Core" },
-                { id: "artex_custom", label: "Custom" },
-                { id: "ide", label: `IDE (${ideAgents.length})` },
+                { id: "core", label: "Core" },
+                { id: "custom", label: "Custom" },
+                ...(ideAgents.length > 0 ? [{ id: "automation" as const, label: `Automation (${ideAgents.length})` }] : []),
               ] as const
             ).map((f) => (
               <button
@@ -373,7 +372,7 @@ export default function AgentsPage() {
                           </Badge>
                         )}
                         <Badge variant={a.builtin ? "secondary" : "outline"} className="px-1.5 py-0 text-[10px]">
-                          {a.builtin ? "ARTEX" : "Custom"}
+                          {a.builtin ? "Core" : "Custom"}
                         </Badge>
                       </div>
                     </div>
@@ -418,8 +417,8 @@ export default function AgentsPage() {
                         {a.name}
                       </CardTitle>
                       <Badge variant="outline" className="shrink-0 gap-1 px-1.5 py-0 text-[10px]">
-                        <Code2Icon className="size-2.5" />
-                        IDE
+                        <SparklesIcon className="size-2.5" />
+                        Automation
                       </Badge>
                     </div>
                     <CardDescription className="mt-1 truncate text-xs">
@@ -451,7 +450,7 @@ export default function AgentsPage() {
                     <span>{editing.name}</span>
                     <span className="font-mono text-xs font-normal text-muted-foreground">{editing.key}</span>
                     <Badge variant={editing.builtin ? "secondary" : "outline"} className="px-1.5 py-0 text-[10px]">
-                      {editing.builtin ? "ARTEX Built-in" : "Custom"}
+                      {editing.builtin ? "Core" : "Custom"}
                     </Badge>
                   </SheetTitle>
                   {!editing.builtin && (
@@ -497,11 +496,11 @@ export default function AgentsPage() {
                   <SparklesIcon className="size-4 text-primary" />
                   <span>{selectedIde.name}</span>
                   <Badge variant="outline" className="text-[10px]">
-                    IDE Subagent
+                    Automation Profile
                   </Badge>
                 </SheetTitle>
                 <SheetDescription className="font-mono text-xs">
-                  pipeline/qwen-code/agents/{selectedIde.filename}
+                  {selectedIde.filename}
                   {selectedIde.model ? ` · model: ${selectedIde.model}` : ""}
                 </SheetDescription>
               </SheetHeader>
@@ -543,7 +542,7 @@ export default function AgentsPage() {
                     </Button>
                     <Button size="sm" disabled={savingIde} onClick={() => void saveIdeAgent()}>
                       {savingIde && <Loader2Icon className="size-3.5 animate-spin" />}
-                      <span>Save & Push to IDE</span>
+                      <span>Save Profile</span>
                     </Button>
                   </div>
                 </TabsContent>

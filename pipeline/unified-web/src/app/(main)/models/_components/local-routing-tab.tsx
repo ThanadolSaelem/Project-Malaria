@@ -229,7 +229,7 @@ export function LocalRoutingTab({
     return (
       <Card className="py-8">
         <CardContent className="flex flex-col items-center justify-center gap-3 px-4 text-center">
-          <p className="font-medium text-sm">Local Slot นี้ยังไม่ได้เปิดเส้นทางให้ ARTEX Agent ใช้งาน</p>
+          <p className="font-medium text-sm">Local Slot นี้ยังไม่ได้เปิดเส้นทางให้ Agent ใช้งาน</p>
           <p className="max-w-md text-muted-foreground text-xs leading-relaxed">
             ระบบจะเชื่อมต่อผ่าน LiteLLM Gateway (<code className="font-mono">http://litellm:4000/v1</code>) ด้วย alias{" "}
             <code className="font-mono">{slot.alias}</code> และใช้ Context Length ({slotK}K) จากแท็บ Engine &amp; Context โดยอัตโนมัติ

@@ -3,15 +3,12 @@
 import * as React from "react";
 import { toast } from "sonner";
 import {
-  CheckCircle2Icon,
-  Code2Icon,
   Loader2Icon,
   PlusIcon,
   RefreshCwIcon,
   RotateCwIcon,
   SearchIcon,
   ServerIcon,
-  ShieldCheckIcon,
   SlidersHorizontalIcon,
   Trash2Icon,
   WrenchIcon,
@@ -39,7 +36,7 @@ import type { Agent, MCPServer, MCPTool } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 type Transport = "stdio" | "http" | "sse";
-type ScopeFilter = "all" | "unified" | "artex" | "ide";
+type StatusFilter = "all" | "enabled" | "disabled";
 
 interface IdeMcpEntry {
   name: string;
@@ -108,13 +105,11 @@ export default function MCPPage() {
   const [ideServers, setIdeServers] = React.useState<Record<string, IdeMcpEntry>>({});
   const [ideApiOk, setIdeApiOk] = React.useState(true);
   const [qwenRunning, setQwenRunning] = React.useState(false);
-  const [ideSyncing, setIdeSyncing] = React.useState(false);
   const [restartingIde, setRestartingIde] = React.useState(false);
   const [ideDirty, setIdeDirty] = React.useState(false);
 
-  // IDE-Plugins-style search & filter bar
   const [search, setSearch] = React.useState("");
-  const [scopeFilter, setScopeFilter] = React.useState<ScopeFilter>("all");
+  const [statusFilter, setStatusFilter] = React.useState<StatusFilter>("all");
 
   // Right-side Sheet drawer state
   const [drawerOpen, setDrawerOpen] = React.useState(false);
@@ -213,7 +208,7 @@ export default function MCPPage() {
       setIdeDirty(!out.live?.restarted);
       return out;
     } catch (e) {
-      if (!silent) toast.error("ซิงก์ไปยัง IDE (Qwen Code) ไม่สำเร็จ: " + (e as Error).message);
+      if (!silent) toast.error("ซิงก์ไปยัง Automation Runtime ไม่สำเร็จ: " + (e as Error).message);
       return null;
     }
   }
@@ -230,7 +225,6 @@ export default function MCPPage() {
   function openServerDrawer(s: MCPServer) {
     setEditing(s);
     setSelectedIdeOnly(null);
-    const inIde = Boolean(findIdeEntry(ideServers, s.name));
     setForm({
       name: s.name,
       transport: s.transport,
@@ -240,7 +234,7 @@ export default function MCPPage() {
       env: envToText(s.env),
       insecure: s.insecure ?? false,
       timeoutSeconds: s.timeout_seconds ? String(s.timeout_seconds) : "",
-      syncToIde: inIde,
+      syncToIde: true,
     });
     setDrawerTab("access");
     setDrawerOpen(true);
@@ -328,7 +322,7 @@ export default function MCPPage() {
                 env: form.transport === "stdio" ? parsedEnv : {},
                 headers: form.transport !== "stdio" ? parsedEnv : {},
                 enabled: isEnabled,
-                ide_enabled: isEnabled && form.syncToIde,
+                ide_enabled: isEnabled,
               },
             ],
           },
@@ -336,15 +330,7 @@ export default function MCPPage() {
         );
       }
 
-      toast.success(
-        form.syncToIde && ideApiOk
-          ? liveEditing
-            ? "บันทึกการตั้งค่า MCP ทั้ง ARTEX และ IDE แล้ว"
-            : "เพิ่ม MCP Server ให้ทั้ง ARTEX และ IDE แล้ว"
-          : liveEditing
-            ? "บันทึกแล้ว"
-            : "เพิ่ม MCP Server แล้ว",
-      );
+      toast.success(liveEditing ? "บันทึกการตั้งค่า MCP เรียบร้อยแล้ว" : "เพิ่ม MCP Server เรียบร้อยแล้ว");
       if (!liveEditing) setDrawerOpen(false);
       await load();
     } catch (e) {
@@ -375,7 +361,7 @@ export default function MCPPage() {
       if (ideApiOk && findIdeEntry(ideServers, s.name)) {
         await syncIdePayload({ remove_names: [s.name] }, true);
       }
-      toast.success(`ลบ ${s.name} ออกจาก ARTEX และ IDE แล้ว`);
+      toast.success(`ลบ ${s.name} เรียบร้อยแล้ว`);
       setDrawerOpen(false);
       setEditing(null);
       await load();
@@ -389,61 +375,28 @@ export default function MCPPage() {
     try {
       await api.saveMcpServer({ ...s, enabled: nextEnabled });
       if (ideApiOk) {
-        const wasInIde = Boolean(findIdeEntry(ideServers, s.name));
-        if (wasInIde) {
-          await syncIdePayload(
-            {
-              servers: [
-                {
-                  name: s.name,
-                  transport: s.transport,
-                  url: s.url ?? "",
-                  command: s.command ?? "",
-                  args: s.args ?? [],
-                  env: s.transport === "stdio" ? (s.env ?? {}) : {},
-                  headers: s.transport !== "stdio" ? (s.env ?? {}) : {},
-                  enabled: nextEnabled,
-                  ide_enabled: nextEnabled,
-                },
-              ],
-            },
-            true,
-          );
-        }
+        await syncIdePayload(
+          {
+            servers: [
+              {
+                name: s.name,
+                transport: s.transport,
+                url: s.url ?? "",
+                command: s.command ?? "",
+                args: s.args ?? [],
+                env: s.transport === "stdio" ? (s.env ?? {}) : {},
+                headers: s.transport !== "stdio" ? (s.env ?? {}) : {},
+                enabled: nextEnabled,
+                ide_enabled: nextEnabled,
+              },
+            ],
+          },
+          true,
+        );
       }
       await load();
     } catch (e) {
       toast.error("Operation failed: " + (e as Error).message);
-    }
-  }
-
-  async function toggleIdeForServer(s: MCPServer) {
-    if (!ideApiOk) {
-      toast.error("ยังเชื่อมต่อ Control Plane (:8010) ไม่ได้");
-      return;
-    }
-    const currentlyInIde = Boolean(findIdeEntry(ideServers, s.name));
-    const nextIde = !currentlyInIde;
-    const out = await syncIdePayload({
-      servers: [
-        {
-          name: s.name,
-          transport: s.transport,
-          url: s.url ?? "",
-          command: s.command ?? "",
-          args: s.args ?? [],
-          env: s.transport === "stdio" ? (s.env ?? {}) : {},
-          headers: s.transport !== "stdio" ? (s.env ?? {}) : {},
-          enabled: s.enabled,
-          ide_enabled: nextIde,
-        },
-      ],
-    });
-    if (out) {
-      setF({ syncToIde: nextIde });
-      toast.success(
-        nextIde ? `เปิดใช้ "${s.name}" บน IDE (Qwen Code) แล้ว` : `ปิด "${s.name}" จาก IDE (Qwen Code) แล้ว`,
-      );
     }
   }
 
@@ -458,41 +411,14 @@ export default function MCPPage() {
     }
   }
 
-  async function handleSyncAllToIde() {
-    if (!ideApiOk) {
-      toast.error("ยังเชื่อมต่อ Control Plane (:8010) ไม่ได้");
-      return;
-    }
-    setIdeSyncing(true);
-    try {
-      const payloadServers = servers.map((s) => ({
-        name: s.name,
-        transport: s.transport,
-        url: s.url ?? "",
-        command: s.command ?? "",
-        args: s.args ?? [],
-        env: s.transport === "stdio" ? (s.env ?? {}) : {},
-        headers: s.transport !== "stdio" ? (s.env ?? {}) : {},
-        enabled: s.enabled,
-        ide_enabled: s.enabled,
-      }));
-      const out = await syncIdePayload({ servers: payloadServers });
-      if (out) {
-        toast.success(`ซิงก์ MCP ทั้งหมด (${Object.keys(out.ide_servers ?? {}).length} ตัว) ไปยัง IDE แล้ว`);
-      }
-    } finally {
-      setIdeSyncing(false);
-    }
-  }
-
   async function handleRestartIdeMcp() {
     setRestartingIde(true);
     try {
       const out = await syncIdePayload({ action: "restart_only", restart_qwen: true });
       if (out?.live?.restarted) {
-        toast.success("รีสตาร์ต IDE (Qwen Code) เพื่อโหลด MCP ใหม่แล้ว");
+        toast.success("รีโหลด Automation Runtime เพื่อใช้งาน MCP ใหม่แล้ว");
       } else {
-        toast.message("อัปเดต settings.json แล้ว");
+        toast.message("อัปเดตคอนฟิกเรียบร้อยแล้ว");
       }
     } finally {
       setRestartingIde(false);
@@ -511,7 +437,7 @@ export default function MCPPage() {
         env: entry.transport === "stdio" ? entry.env : entry.headers,
         insecure: false,
       });
-      toast.success(`นำเข้า "${entry.name}" เข้าสู่ ARTEX แล้ว`);
+      toast.success(`นำเข้า "${entry.name}" เรียบร้อยแล้ว`);
       setDrawerOpen(false);
       setSelectedIdeOnly(null);
       await load();
@@ -523,26 +449,26 @@ export default function MCPPage() {
   async function removeIdeOnlyServer(name: string) {
     const out = await syncIdePayload({ remove_names: [name] });
     if (out) {
-      toast.success(`นำ "${name}" ออกจาก IDE แล้ว`);
+      toast.success(`ลบ "${name}" เรียบร้อยแล้ว`);
       setDrawerOpen(false);
       setSelectedIdeOnly(null);
     }
   }
 
-  // Unified tile list combining ARTEX servers + IDE-only bridges
+  // Only surface non-protected unmanaged runtime entries (hide internal bridge)
   const ideOnlyEntries = React.useMemo(() => {
     const artexNames = new Set(servers.map((s) => s.name.trim().toLowerCase()));
-    return Object.values(ideServers).filter((e) => !artexNames.has(e.name.trim().toLowerCase()));
+    return Object.values(ideServers).filter(
+      (e) => !e.protected && !artexNames.has(e.name.trim().toLowerCase()),
+    );
   }, [ideServers, servers]);
 
   const qLow = search.trim().toLowerCase();
 
   const filteredArtex = React.useMemo(() => {
     return servers.filter((s) => {
-      const inIde = Boolean(findIdeEntry(ideServers, s.name));
-      if (scopeFilter === "unified" && !inIde) return false;
-      if (scopeFilter === "artex" && inIde) return false;
-      if (scopeFilter === "ide" && !inIde) return false;
+      if (statusFilter === "enabled" && !s.enabled) return false;
+      if (statusFilter === "disabled" && s.enabled) return false;
       if (!qLow) return true;
       return (
         s.name.toLowerCase().includes(qLow) ||
@@ -551,10 +477,10 @@ export default function MCPPage() {
         s.transport.toLowerCase().includes(qLow)
       );
     });
-  }, [servers, ideServers, scopeFilter, qLow]);
+  }, [servers, statusFilter, qLow]);
 
   const filteredIdeOnly = React.useMemo(() => {
-    if (scopeFilter === "artex" || scopeFilter === "unified") return [];
+    if (statusFilter === "disabled") return [];
     return ideOnlyEntries.filter((e) => {
       if (!qLow) return true;
       return (
@@ -563,7 +489,7 @@ export default function MCPPage() {
         (e.command || "").toLowerCase().includes(qLow)
       );
     });
-  }, [ideOnlyEntries, scopeFilter, qLow]);
+  }, [ideOnlyEntries, statusFilter, qLow]);
 
   function renderConfigForm() {
     return (
@@ -657,10 +583,6 @@ export default function MCPPage() {
             onChange={(e) => setF({ env: e.target.value })}
           />
         </div>
-        <label className="flex items-center gap-2.5 rounded-lg border bg-muted/30 p-3 text-xs">
-          <Checkbox checked={form.syncToIde} onCheckedChange={(v) => setF({ syncToIde: v === true })} />
-          <span>เปิดใช้งานบน IDE (Qwen Code) ร่วมด้วยอัตโนมัติ</span>
-        </label>
       </div>
     );
   }
@@ -693,18 +615,17 @@ export default function MCPPage() {
             {(
               [
                 { id: "all", label: `All (${servers.length + ideOnlyEntries.length})` },
-                { id: "unified", label: "ARTEX + IDE" },
-                { id: "artex", label: "ARTEX Only" },
-                { id: "ide", label: "IDE" },
+                { id: "enabled", label: `Enabled (${servers.filter((s) => s.enabled).length + ideOnlyEntries.length})` },
+                { id: "disabled", label: `Disabled (${servers.filter((s) => !s.enabled).length})` },
               ] as const
             ).map((f) => (
               <button
                 key={f.id}
                 type="button"
-                onClick={() => setScopeFilter(f.id)}
+                onClick={() => setStatusFilter(f.id)}
                 className={cn(
                   "rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors",
-                  scopeFilter === f.id
+                  statusFilter === f.id
                     ? "bg-background text-foreground shadow-xs"
                     : "text-muted-foreground hover:text-foreground",
                 )}
@@ -720,28 +641,17 @@ export default function MCPPage() {
             <PlusIcon className="size-3.5" />
             <span>Add MCP</span>
           </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={!ideApiOk || ideSyncing}
-            onClick={() => void handleSyncAllToIde()}
-            title="ซิงก์ MCP ที่เปิดใช้งานทั้งหมดไปยัง IDE (Qwen Code)"
-          >
-            {ideSyncing ? <Loader2Icon className="size-3.5 animate-spin" /> : <Code2Icon className="size-3.5" />}
-            <span>Sync IDE</span>
-          </Button>
-          {qwenRunning && (
+          {qwenRunning && ideDirty && (
             <Button
               type="button"
               size="sm"
-              variant={ideDirty ? "default" : "outline"}
+              variant="outline"
               disabled={restartingIde}
               onClick={() => void handleRestartIdeMcp()}
-              title="รีสตาร์ต qwen-code เพื่อให้ IDE โหลด MCP ที่เปลี่ยนใหม่ทันที"
+              title="รีโหลด Automation Runtime เพื่อใช้งาน MCP ที่แก้ไขใหม่ทันที"
             >
               {restartingIde ? <Loader2Icon className="size-3.5 animate-spin" /> : <RotateCwIcon className="size-3.5" />}
-              <span>{ideDirty ? "Reload IDE" : "Reload"}</span>
+              <span>Apply to Automation</span>
             </Button>
           )}
           <Button type="button" size="icon-sm" variant="ghost" onClick={() => void load()} title="Refresh">
@@ -762,7 +672,6 @@ export default function MCPPage() {
       ) : (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {filteredArtex.map((s) => {
-            const inIde = Boolean(findIdeEntry(ideServers, s.name));
             const visCount = (visibility[s.id] ?? []).length;
             const subtitle =
               s.url ||
@@ -818,11 +727,6 @@ export default function MCPPage() {
                           {s.name}
                         </CardTitle>
                         <div className="flex shrink-0 items-center gap-1">
-                          {inIde && (
-                            <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-                              IDE
-                            </Badge>
-                          )}
                           {statusBadge}
                         </div>
                       </div>
@@ -860,7 +764,7 @@ export default function MCPPage() {
               <CardHeader className="block px-4 py-0">
                 <div className="flex items-start gap-3">
                   <div className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
-                    {entry.protected ? <ShieldCheckIcon className="size-5" /> : <Code2Icon className="size-5" />}
+                    <ServerIcon className="size-5" />
                   </div>
                   <div className="min-w-0 flex-1">
                     <div className="flex min-w-0 items-center justify-between gap-2">
@@ -868,7 +772,7 @@ export default function MCPPage() {
                         {entry.name}
                       </CardTitle>
                       <Badge variant="outline" className="shrink-0 text-[10px]">
-                        {entry.protected ? "IDE Bridge" : "IDE Only"}
+                        Unmanaged
                       </Badge>
                     </div>
                     <CardDescription className="mt-1 truncate font-mono text-[11px]">
@@ -877,7 +781,7 @@ export default function MCPPage() {
                     <div className="mt-1.5 flex items-center gap-2 text-[10px] text-muted-foreground">
                       <span className="uppercase">{entry.transport}</span>
                       <span>·</span>
-                      <span>{entry.protected ? "Built-in IDE → ARTEX" : "Click to import or remove"}</span>
+                      <span>Click to import or remove</span>
                     </div>
                   </div>
                 </div>
@@ -894,20 +798,14 @@ export default function MCPPage() {
             <>
               <SheetHeader className="border-b px-5 py-4">
                 <SheetTitle className="flex items-center gap-2">
-                  {selectedIdeOnly.protected ? (
-                    <ShieldCheckIcon className="size-4 text-primary" />
-                  ) : (
-                    <Code2Icon className="size-4" />
-                  )}
+                  <ServerIcon className="size-4 text-primary" />
                   <span>{selectedIdeOnly.name}</span>
                   <Badge variant="outline" className="uppercase text-[10px]">
                     {selectedIdeOnly.transport}
                   </Badge>
                 </SheetTitle>
                 <SheetDescription>
-                  {selectedIdeOnly.protected
-                    ? "Built-in IDE → ARTEX MCP Bridge (จัดการอัตโนมัติเพื่อให้ IDE ควบคุมภารกิจ ARTEX ได้)"
-                    : "เซิร์ฟเวอร์นี้มีอยู่ใน IDE (Qwen Code) แต่ยังไม่ได้ลงทะเบียนใน ARTEX"}
+                  เซิร์ฟเวอร์นี้พบใน Automation Runtime แต่ยังไม่ได้นำเข้าสู่รายการหลัก
                 </SheetDescription>
               </SheetHeader>
               <div className="flex flex-1 flex-col gap-4 overflow-y-auto p-5 text-sm">
@@ -917,23 +815,21 @@ export default function MCPPage() {
                     {selectedIdeOnly.url || `${selectedIdeOnly.command} ${selectedIdeOnly.args.join(" ")}`.trim()}
                   </code>
                 </div>
-                {!selectedIdeOnly.protected && (
-                  <div className="flex flex-wrap gap-2 pt-2">
-                    <Button type="button" size="sm" onClick={() => void importIdeServerToArtex(selectedIdeOnly)}>
-                      <PlusIcon className="size-3.5" />
-                      <span>Import into ARTEX (Unified)</span>
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="destructive"
-                      onClick={() => void removeIdeOnlyServer(selectedIdeOnly.name)}
-                    >
-                      <Trash2Icon className="size-3.5" />
-                      <span>Remove from IDE</span>
-                    </Button>
-                  </div>
-                )}
+                <div className="flex flex-wrap gap-2 pt-2">
+                  <Button type="button" size="sm" onClick={() => void importIdeServerToArtex(selectedIdeOnly)}>
+                    <PlusIcon className="size-3.5" />
+                    <span>Import MCP Server</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="destructive"
+                    onClick={() => void removeIdeOnlyServer(selectedIdeOnly.name)}
+                  >
+                    <Trash2Icon className="size-3.5" />
+                    <span>Remove</span>
+                  </Button>
+                </div>
               </div>
             </>
           ) : liveEditing ? (
@@ -971,13 +867,13 @@ export default function MCPPage() {
                 </TabsList>
 
                 <TabsContent value="access" className="min-h-0 flex-1 space-y-4 overflow-y-auto py-4">
-                  {/* Master Switches */}
-                  <div className="space-y-3 rounded-lg border p-3.5">
+                  {/* Master Switch */}
+                  <div className="rounded-lg border p-3.5">
                     <div className="flex items-center justify-between gap-3">
                       <div>
-                        <div className="text-sm font-medium">ARTEX Pentest Agents</div>
+                        <div className="text-sm font-medium">Enable MCP Server</div>
                         <div className="text-xs text-muted-foreground">
-                          เปิดใช้งาน MCP Server นี้ในฝั่ง ARTEX Engine
+                          เปิด/ปิดการใช้งาน MCP Server นี้ทั้งระบบ (ซิงก์อัตโนมัติทุก Agent และ Automation Runtime)
                         </div>
                       </div>
                       <Switch
@@ -985,30 +881,12 @@ export default function MCPPage() {
                         onCheckedChange={() => void toggleEnabled(liveEditing)}
                       />
                     </div>
-                    <div className="border-t pt-3 flex items-center justify-between gap-3">
-                      <div>
-                        <div className="flex items-center gap-1.5 text-sm font-medium">
-                          <span>IDE (Qwen Code)</span>
-                          {Boolean(findIdeEntry(ideServers, liveEditing.name)) && (
-                            <CheckCircle2Icon className="size-3.5 text-emerald-500" />
-                          )}
-                        </div>
-                        <div className="text-xs text-muted-foreground">
-                          ซิงก์ลง <code>qwen-code/settings.json</code> เพื่อใช้ใน IDE ร่วมกัน
-                        </div>
-                      </div>
-                      <Switch
-                        checked={Boolean(findIdeEntry(ideServers, liveEditing.name))}
-                        disabled={!ideApiOk}
-                        onCheckedChange={() => void toggleIdeForServer(liveEditing)}
-                      />
-                    </div>
                   </div>
 
-                  {/* ARTEX Agent Visibility */}
+                  {/* Agent Visibility */}
                   <div className="space-y-2.5 rounded-lg border p-3.5">
                     <div>
-                      <div className="text-sm font-medium">ARTEX Agent Visibility</div>
+                      <div className="text-sm font-medium">Agent Visibility</div>
                       <div className="text-xs text-muted-foreground">
                         เลือก Agent ที่อนุญาตให้เห็นและเรียกใช้ Tool จาก MCP Server นี้
                       </div>
@@ -1039,7 +917,7 @@ export default function MCPPage() {
 
                   {/* Danger Zone */}
                   <div className="flex items-center justify-between rounded-lg border border-destructive/30 p-3">
-                    <div className="text-xs text-muted-foreground">ลบเซิร์ฟเวอร์นี้ออกจากทั้ง ARTEX และ IDE</div>
+                    <div className="text-xs text-muted-foreground">ลบเซิร์ฟเวอร์นี้ออกจากระบบ</div>
                     <Button
                       type="button"
                       size="sm"
@@ -1094,9 +972,9 @@ export default function MCPPage() {
           ) : (
             <>
               <SheetHeader className="border-b px-5 py-4">
-                <SheetTitle>Add Unified MCP Server</SheetTitle>
+                <SheetTitle>Add MCP Server</SheetTitle>
                 <SheetDescription>
-                  ตั้งค่าครั้งเดียว ซิงก์ใช้งานได้ทั้ง ARTEX Agents และ IDE (Qwen Code)
+                  เพิ่มเซิร์ฟเวอร์ MCP ครั้งเดียว ใช้งานได้ทันทีทั้ง Agent Chat, Pentest Missions และ Automation
                 </SheetDescription>
               </SheetHeader>
               <div className="min-h-0 flex-1 overflow-y-auto px-5">

@@ -491,12 +491,56 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// them: norma builds the request body internally and decodes the SSE response
 	// before either reaches the recorder.
 	capt := llmrec.CaptureFrom(req.Context())
-	capt.SetRequest(requestBodySnapshot(req))
+	rawSnap := requestBodySnapshot(req)
+
+	var fallbackBody []byte
+	usedMultimodal := false
+	if req.Method == http.MethodPost && strings.Contains(rawSnap, ImageMarkerPrefix) {
+		urlPath := ""
+		if req.URL != nil {
+			urlPath = req.URL.Path
+		}
+		if wireBody, fbBody, logBody, changed := transformMultimodalRequest(urlPath, []byte(rawSnap)); changed {
+			usedMultimodal = true
+			fallbackBody = fbBody
+			req = cloneRequestWithBody(req, wireBody)
+			if len(logBody) > 0 {
+				capt.SetRequest(string(logBody))
+			} else {
+				capt.SetRequest(rawSnap)
+			}
+		} else {
+			capt.SetRequest(rawSnap)
+		}
+	} else {
+		capt.SetRequest(rawSnap)
+	}
 
 	resp, err := t.base.RoundTrip(req)
 	if err != nil || resp == nil {
 		return resp, err
 	}
+
+	// Automatic graceful fallback: if the backing model is text-only (no mmproj/vision)
+	// and rejects native image_url/image content blocks with 400/422, retry once with
+	// the clean text-only body so the agent can seamlessly fall back to vision_read_image.
+	if usedMultimodal && len(fallbackBody) > 0 && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) {
+		errBody, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr == nil && isUnsupportedImageError(string(errBody)) {
+			log.Printf("[multimodal] endpoint rejected native image input (HTTP %d); retrying with text-only fallback", resp.StatusCode)
+			retryReq := cloneRequestWithBody(req, fallbackBody)
+			capt.SetRequest(string(fallbackBody))
+			resp, err = t.base.RoundTrip(retryReq)
+			if err != nil || resp == nil {
+				return resp, err
+			}
+		} else {
+			resp.Body = io.NopCloser(bytes.NewReader(errBody))
+			resp.ContentLength = int64(len(errBody))
+		}
+	}
+
 	// Tee rather than read: a 200 is an SSE stream that must keep streaming. The
 	// 429 branch below reads through this wrapper, so its body lands in the
 	// capture before being replaced.
@@ -536,6 +580,17 @@ func requestBodySnapshot(req *http.Request) string {
 		return ""
 	}
 	return string(b)
+}
+
+func cloneRequestWithBody(req *http.Request, body []byte) *http.Request {
+	cloned := req.Clone(req.Context())
+	payload := append([]byte(nil), body...)
+	cloned.Body = io.NopCloser(bytes.NewReader(payload))
+	cloned.ContentLength = int64(len(payload))
+	cloned.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(payload)), nil
+	}
+	return cloned
 }
 
 func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Client, error) {

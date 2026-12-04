@@ -283,6 +283,9 @@ CREATE INDEX IF NOT EXISTS idx_project_doc_chunks_doc ON project_doc_chunks (doc
 CREATE INDEX IF NOT EXISTS idx_project_doc_chunks_hnsw
     ON project_doc_chunks USING hnsw (embedding vector_cosine_ops);
 `)
+	if cfg := GetNeuralEmbeddingConfig(); cfg.Enabled {
+		_ = d.ensureNeuralVectorColumn("project_doc_chunks", "idx_project_doc_chunks_neural_hnsw", cfg.Dim)
+	}
 
 	d.seedSystemRBACRoles()
 	return nil
@@ -728,12 +731,23 @@ RETURNING id, task_id, title, filename, doc_kind, content, inject_system_prompt,
 		doc.ContentPreview = doc.ContentPreview[:260] + "…"
 	}
 
-	// Embed chunks into pgvector for 2-Tier semantic retrieval
+	// Dual-column pgvector embed: always store 256-dim hash + batch neural 1024-dim when online
+	chunkTexts := make([]string, len(chunks))
 	for i, ch := range chunks {
-		vec := ComputePlaybookEmbedding256(doc.Title + " " + doc.DocKind + "\n" + ch)
+		chunkTexts[i] = doc.Title + " " + doc.DocKind + "\n" + ch
+	}
+	neuralVecs, neuralModel, nErr := ComputeNeuralDocumentsBatch(chunkTexts)
+	for i, ch := range chunks {
+		vec := ComputePlaybookEmbedding256(chunkTexts[i])
+		var nArg any
+		nMod := ""
+		if nErr == nil && i < len(neuralVecs) && neuralVecs[i] != "" {
+			nArg = neuralVecs[i]
+			nMod = neuralModel
+		}
 		_, _ = d.Exec(`
-INSERT INTO project_doc_chunks (doc_id, task_id, chunk_index, content, embedding)
-VALUES ($1, $2, $3, $4, $5::vector)`, doc.ID, tidNull, i, ch, vec)
+INSERT INTO project_doc_chunks (doc_id, task_id, chunk_index, content, embedding, neural_embedding, neural_model)
+VALUES ($1, $2, $3, $4, $5::vector, $6::vector, $7)`, doc.ID, tidNull, i, ch, vec, nArg, nMod)
 	}
 	return &doc, nil
 }
@@ -791,10 +805,38 @@ func (d *DB) SearchProjectKnowledge(query string, taskID int64, limit int) ([]Kn
 		return []KnowledgeSearchHit{}, nil
 	}
 	vec := ComputePlaybookEmbedding256(q)
+	nVec, _, hasNeural := ComputeNeuralQueryEmbedding(q)
 	var rows *sql.Rows
 	var err error
-	if taskID > 0 {
-		rows, err = d.Query(`
+	if hasNeural {
+		if taskID > 0 {
+			rows, err = d.Query(`
+SELECT c.id, c.doc_id, c.task_id, d.title, d.doc_kind, c.chunk_index, c.content,
+       CASE
+           WHEN c.neural_embedding IS NOT NULL THEN GREATEST(0, 1.0 - (c.neural_embedding <=> $4::vector))
+           ELSE GREATEST(0, 1.0 - (c.embedding <=> $1::vector))
+       END AS sim
+FROM project_doc_chunks c
+JOIN project_docs d ON d.id = c.doc_id
+WHERE c.task_id = $2 OR c.task_id IS NULL
+ORDER BY (c.task_id = $2) DESC, sim DESC
+LIMIT $3`, vec, taskID, limit, nVec)
+		} else {
+			rows, err = d.Query(`
+SELECT c.id, c.doc_id, c.task_id, d.title, d.doc_kind, c.chunk_index, c.content,
+       CASE
+           WHEN c.neural_embedding IS NOT NULL THEN GREATEST(0, 1.0 - (c.neural_embedding <=> $3::vector))
+           ELSE GREATEST(0, 1.0 - (c.embedding <=> $1::vector))
+       END AS sim
+FROM project_doc_chunks c
+JOIN project_docs d ON d.id = c.doc_id
+ORDER BY sim DESC
+LIMIT $2`, vec, limit, nVec)
+		}
+	}
+	if !hasNeural || err != nil {
+		if taskID > 0 {
+			rows, err = d.Query(`
 SELECT c.id, c.doc_id, c.task_id, d.title, d.doc_kind, c.chunk_index, c.content,
        GREATEST(0, 1.0 - (c.embedding <=> $1::vector)) AS sim
 FROM project_doc_chunks c
@@ -802,14 +844,15 @@ JOIN project_docs d ON d.id = c.doc_id
 WHERE c.task_id = $2 OR c.task_id IS NULL
 ORDER BY (c.task_id = $2) DESC, c.embedding <=> $1::vector ASC
 LIMIT $3`, vec, taskID, limit)
-	} else {
-		rows, err = d.Query(`
+		} else {
+			rows, err = d.Query(`
 SELECT c.id, c.doc_id, c.task_id, d.title, d.doc_kind, c.chunk_index, c.content,
        GREATEST(0, 1.0 - (c.embedding <=> $1::vector)) AS sim
 FROM project_doc_chunks c
 JOIN project_docs d ON d.id = c.doc_id
 ORDER BY c.embedding <=> $1::vector ASC
 LIMIT $2`, vec, limit)
+		}
 	}
 	if err != nil {
 		return nil, err

@@ -53,6 +53,7 @@ import { api } from "@/lib/api";
 import { cn, copyText } from "@/lib/utils";
 
 type PlaybookItem = Awaited<ReturnType<typeof api.enterpriseListPlaybooks>>["playbooks"][number];
+type EmbeddingStatus = NonNullable<Awaited<ReturnType<typeof api.enterpriseListPlaybooks>>["embedding_status"]>;
 
 type SourceFilter = "all" | "crystallized_technique" | "manual" | "auto";
 
@@ -102,8 +103,10 @@ function sourceBadgeLabel(kind?: string) {
 export default function PlaybooksPage() {
   const [playbooks, setPlaybooks] = React.useState<PlaybookItem[]>([]);
   const [totalStore, setTotalStore] = React.useState(0);
+  const [embedStatus, setEmbedStatus] = React.useState<EmbeddingStatus | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [syncing, setSyncing] = React.useState(false);
+  const [reembedding, setReembedding] = React.useState(false);
   const [exporting, setExporting] = React.useState(false);
   const [importing, setImporting] = React.useState(false);
   const importInputRef = React.useRef<HTMLInputElement>(null);
@@ -136,6 +139,7 @@ export default function PlaybooksPage() {
       const items = res.playbooks ?? [];
       setPlaybooks(items);
       setTotalStore(res.total_store ?? items.length);
+      if (res.embedding_status) setEmbedStatus(res.embedding_status);
       setSelectedId((prev) => {
         if (prev != null && items.some((p) => p.id === prev)) return prev;
         return items[0]?.id ?? null;
@@ -251,6 +255,22 @@ export default function PlaybooksPage() {
     }
   }
 
+  async function handleReembed() {
+    setReembedding(true);
+    try {
+      const res = await api.enterpriseReembedPlaybooks(true);
+      if (res.embedding_status) setEmbedStatus(res.embedding_status);
+      toast.success(
+        `Re-embed Neural ${res.embedding_status?.dim ?? 1024}-dim สำเร็จ (${res.playbooks_updated} playbooks, ${res.doc_chunks_updated} chunks · ${res.elapsed_ms}ms)`,
+      );
+      await loadPlaybooks(activeQuery);
+    } catch (err) {
+      toast.error("Re-embed ไม่สำเร็จ (ตรวจสอบว่าสล็อต Embedding :8095 เปิดอยู่): " + (err as Error).message);
+    } finally {
+      setReembedding(false);
+    }
+  }
+
   async function handleExportJson() {
     setExporting(true);
     try {
@@ -340,12 +360,32 @@ export default function PlaybooksPage() {
             <BrainCircuitIcon className="size-4" />
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-sm font-semibold tracking-tight">Playbook Library</h1>
               <Badge variant="secondary" className="font-mono text-[11px]">
                 <DatabaseIcon className="mr-1 size-3" />
                 {totalStore} Playbooks
               </Badge>
+              {embedStatus && (
+                <Badge
+                  variant="outline"
+                  className={cn(
+                    "font-mono text-[11px]",
+                    embedStatus.online
+                      ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                      : "border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400",
+                  )}
+                  title={
+                    embedStatus.online
+                      ? `Dual-column Neural RAG (${embedStatus.model} · ${embedStatus.dim}-dim · ${embedStatus.url})`
+                      : `Embedding server offline — ใช้งานโหมด 256-dim Hash Fallback อัตโนมัติ (${embedStatus.last_error || embedStatus.url})`
+                  }
+                >
+                  {embedStatus.online
+                    ? `Neural ${embedStatus.dim}d · ${embedStatus.playbooks_neural}/${embedStatus.playbooks_total}`
+                    : "Hash 256d Fallback"}
+                </Badge>
+              )}
             </div>
             <p className="text-xs text-muted-foreground">
               คลังเทคนิค pgvector กลางสำหรับทุกภารกิจ (ดึงใช้อัตโนมัติเมื่อ Tech Stack ตรงกัน)
@@ -386,6 +426,17 @@ export default function PlaybooksPage() {
           >
             {importing ? <Loader2Icon className="size-3.5 animate-spin" /> : <UploadIcon className="size-3.5" />}
             <span>Import JSON</span>
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={reembedding}
+            onClick={() => void handleReembed()}
+            title="Re-embed Playbooks & Project Knowledge Chunks ด้วย Qwen3-Embedding 1024-dim"
+          >
+            {reembedding ? <Loader2Icon className="size-3.5 animate-spin" /> : <BrainCircuitIcon className="size-3.5" />}
+            <span>Re-embed</span>
           </Button>
           <Button type="button" size="sm" variant="outline" disabled={syncing} onClick={() => void handleSync()}>
             {syncing ? <Loader2Icon className="size-3.5 animate-spin" /> : <SparklesIcon className="size-3.5" />}
@@ -524,7 +575,18 @@ export default function PlaybooksPage() {
                 <PlusIcon className="size-3.5" />
                 <span>New Playbook</span>
               </Button>
-              <Button type="button" size="sm" variant="outline" disabled={syncing} onClick={() => void handleSync()}>
+              <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={reembedding}
+            onClick={() => void handleReembed()}
+            title="Re-embed Playbooks & Project Knowledge Chunks ด้วย Qwen3-Embedding 1024-dim"
+          >
+            {reembedding ? <Loader2Icon className="size-3.5 animate-spin" /> : <BrainCircuitIcon className="size-3.5" />}
+            <span>Re-embed</span>
+          </Button>
+          <Button type="button" size="sm" variant="outline" disabled={syncing} onClick={() => void handleSync()}>
                 <SparklesIcon className="size-3.5" />
                 <span>Sync from Findings</span>
               </Button>

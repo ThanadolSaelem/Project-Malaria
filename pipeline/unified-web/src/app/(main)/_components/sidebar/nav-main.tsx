@@ -104,13 +104,6 @@ export function NavMain({ items }: NavMainProps) {
 
     if (item.matchUrls?.length) {
       return item.matchUrls.some((u) => {
-        if (u === "/ai") {
-          return (
-            path === "/ai" ||
-            path.startsWith("/ai/s/") ||
-            path.startsWith("/ai/session")
-          );
-        }
         if (u === "/system/intercept") {
           return path === "/system/intercept";
         }

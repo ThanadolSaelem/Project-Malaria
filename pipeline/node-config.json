@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "updated_at": "2026-12-04T08:58:00.815746+07:00",
+  "updated_at": "2026-12-04T13:39:33.023598+07:00",
   "harnesses": {
     "qwen-code": {
       "enabled": true,
@@ -454,5 +454,92 @@
       "auto"
     ],
     "auto_fallback": true
-  }
+  },
+  "ide_mcp_servers": {
+    "ScopeSentry": {
+      "enabled": true,
+      "transport": "http",
+      "url": "http://scope-sentry:8082/mcp",
+      "command": "",
+      "args": [],
+      "env": {},
+      "headers": {
+        "X-API-Key": "ssk_project_malaria_scopesentry_mcp_key_2026"
+      }
+    },
+    "browser": {
+      "enabled": true,
+      "transport": "stdio",
+      "url": "",
+      "command": "npx",
+      "args": [
+        "@playwright/mcp",
+        "--headless",
+        "--no-sandbox",
+        "--executable-path",
+        "/usr/bin/chromium",
+        "--proxy-server",
+        "http://127.0.0.1:8788"
+      ],
+      "env": {
+        "NODE_EXTRA_CA_CERTS": "/app/data/traffic/_ca/mitmproxy-ca-cert.pem"
+      },
+      "headers": {}
+    },
+    "hexstrike": {
+      "enabled": true,
+      "transport": "http",
+      "url": "http://hexstrike-mcp:8001/mcp",
+      "command": "",
+      "args": [],
+      "env": {},
+      "headers": {}
+    },
+    "rea": {
+      "enabled": true,
+      "transport": "http",
+      "url": "http://rea-mcp:8007/mcp",
+      "command": "",
+      "args": [],
+      "env": {},
+      "headers": {}
+    },
+    "memory": {
+      "enabled": true,
+      "transport": "http",
+      "url": "http://memory-mcp:8002/mcp",
+      "command": "",
+      "args": [],
+      "env": {},
+      "headers": {}
+    },
+    "cve": {
+      "enabled": true,
+      "transport": "http",
+      "url": "http://cve-mcp:8009/mcp",
+      "command": "",
+      "args": [],
+      "env": {},
+      "headers": {}
+    },
+    "search": {
+      "enabled": true,
+      "transport": "http",
+      "url": "http://search-mcp:8004/mcp",
+      "command": "",
+      "args": [],
+      "env": {},
+      "headers": {}
+    },
+    "specialist": {
+      "enabled": true,
+      "transport": "http",
+      "url": "http://specialist-mcp:8003/mcp",
+      "command": "",
+      "args": [],
+      "env": {},
+      "headers": {}
+    }
+  },
+  "ide_mcp_disabled": []
 }

@@ -574,7 +574,7 @@ export function AddModelPanel({
               <div className="grid gap-2">
                 <div className="flex items-center justify-between gap-4 rounded-xl border bg-card/50 p-3">
                   <div className="grid gap-0.5">
-                    <Label className="text-sm">เปิดเส้นทางให้ ARTEX Agent และ Failover Pool ทันที</Label>
+                    <Label className="text-sm">เปิดเส้นทางให้ Agent และ Failover Pool ทันที</Label>
                     <p className="text-muted-foreground text-xs">
                       สร้าง Agent Route เชื่อมผ่าน LiteLLM (:4000) และล็อก Auto-Compression Window ที่ {slotCtxToProfileK(ctxSize)}K อัตโนมัติ
                     </p>

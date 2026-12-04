@@ -2,7 +2,6 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 
 import {
   ArrowUpIcon,
@@ -30,7 +29,6 @@ import {
   ShieldCheckIcon,
   SlidersHorizontalIcon,
   Square,
-  TerminalIcon,
   Trash2Icon,
   UploadIcon,
   XIcon,
@@ -69,6 +67,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { useSideQuestions } from "@/hooks/use-side-questions";
+import { useSmartPoll } from "@/hooks/use-smart-poll";
 import { mergeActivities } from "@/lib/activity-merge";
 import { api } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
@@ -396,7 +395,7 @@ function Composer({
               variant="ghost"
               onClick={() => fileInputRef.current?.click()}
               disabled={disabled || uploading}
-              title="แนบไฟล์ (Upload files)"
+              title="แนบไฟล์หรือรูปภาพ (Upload files & images — Native Multimodal)"
             >
               {uploading ? <Loader2Icon className="size-4 animate-spin" /> : <PaperclipIcon className="size-4" />}
             </Button>
@@ -425,7 +424,7 @@ function Composer({
               variant="ghost"
               onClick={() => folderInputRef.current?.click()}
               disabled={disabled || uploading}
-              title="อัปโหลดทั้งโฟลเดอร์เข้า Shared /workspace (แชร์กับ Deep Agent IDE อัตโนมัติ)"
+              title="อัปโหลดทั้งโฟลเดอร์เข้า Shared /workspace"
             >
               <FolderUpIcon className="size-4" />
             </Button>
@@ -444,7 +443,7 @@ function Composer({
                 size="icon"
                 variant="ghost"
                 disabled={disabled || uploading}
-                title="เลือกโฟลเดอร์จาก Shared /workspace (ใช้โฟลเดอร์เดียวกับ Deep Agent IDE)"
+                title="เลือกโฟลเดอร์จาก Shared /workspace"
               >
                 <FolderOpenIcon className="size-4" />
               </Button>
@@ -935,7 +934,7 @@ function DraftChat({
       const folderLabel = wsPath.split("/").filter(Boolean).pop() || "workspace";
       const c = await api.createConversation(agentKey, `Workspace: ${folderLabel}`, llmProfileId);
       const r = await api.attachChatWorkspace(wsPath, c.id);
-      toast.success(`เชื่อมโฟลเดอร์ ${wsPath} ร่วมกับ Deep Agent IDE แล้ว`);
+      toast.success(`เชื่อมโฟลเดอร์ ${wsPath} เข้าสู่ Shared /workspace แล้ว`);
       onStarted(c, { input, attachments: [r.attachment] });
     } catch (e) {
       toast.error("Attach workspace failed: " + (e as Error).message);
@@ -1010,9 +1009,16 @@ function PipelineMissionStrip({
   running: boolean;
   messageCount: number;
 }) {
-  const router = useRouter();
   const [links, setLinks] = React.useState<ConversationLink[]>([]);
   const [syncing, setSyncing] = React.useState(false);
+  const [liveSummary, setLiveSummary] = React.useState<{
+    task_id: number;
+    summary: string;
+    source: string;
+    model?: string;
+    active_workers: number;
+  } | null>(null);
+  const [loadingSummary, setLoadingSummary] = React.useState(false);
 
   const loadLinks = React.useCallback(
     async (liveSS = false) => {
@@ -1034,6 +1040,55 @@ function PipelineMissionStrip({
     void loadLinks(false);
   }, [messageCount, running, loadLinks]);
 
+  const activeTask = React.useMemo(
+    () => links.find((l) => l.task_id && l.task_status === "running") ?? null,
+    [links],
+  );
+  const activeTaskId = activeTask?.task_id ?? 0;
+
+  const loadLiveSummary = React.useCallback(async () => {
+    if (!activeTaskId) {
+      setLiveSummary(null);
+      return;
+    }
+    setLoadingSummary(true);
+    try {
+      const r = await fetch(
+        `/model-studio-api/task/live-summary?task_id=${encodeURIComponent(String(activeTaskId))}&conv_id=${encodeURIComponent(String(convId))}`,
+        { cache: "no-store" },
+      );
+      if (!r.ok) return;
+      const data = (await r.json()) as {
+        ok?: boolean;
+        task_id?: number;
+        summary?: string;
+        source?: string;
+        model?: string;
+        active_workers?: number;
+      };
+      if (data.ok && data.summary) {
+        setLiveSummary({
+          task_id: data.task_id ?? activeTaskId,
+          summary: data.summary,
+          source: data.source ?? "llm",
+          model: data.model,
+          active_workers: data.active_workers ?? 0,
+        });
+      }
+    } catch {
+      /* best-effort summary */
+    } finally {
+      setLoadingSummary(false);
+    }
+  }, [activeTaskId, convId]);
+
+  React.useEffect(() => {
+    setLiveSummary(null);
+    if (activeTaskId > 0) void loadLiveSummary();
+  }, [activeTaskId, loadLiveSummary]);
+
+  useSmartPoll(loadLiveSummary, 15000, { enabled: activeTaskId > 0 });
+
   const hasActiveMission = React.useMemo(
     () =>
       running ||
@@ -1046,11 +1101,7 @@ function PipelineMissionStrip({
     [running, links],
   );
 
-  React.useEffect(() => {
-    if (!hasActiveMission) return;
-    const t = setInterval(() => void loadLinks(true), 4500);
-    return () => clearInterval(t);
-  }, [hasActiveMission, loadLinks]);
+  useSmartPoll(() => loadLinks(true), 4500, { enabled: hasActiveMission });
 
   async function handleSync() {
     if (syncing) return;
@@ -1106,11 +1157,16 @@ function PipelineMissionStrip({
               <>
                 <Link
                   href={`/function/tasks/detail?id=${l.task_id}`}
-                  className="bg-background hover:bg-accent inline-flex items-center gap-1 rounded-md border px-2 py-0.5 transition-colors"
-                  title={l.task_description || `Open ARTEX Task #${l.task_id} & Graph`}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 transition-colors",
+                    l.task_status === "running"
+                      ? "border-violet-500/50 bg-violet-500/10 text-violet-700 hover:bg-violet-500/20 dark:text-violet-300"
+                      : "bg-background hover:bg-accent",
+                  )}
+                  title={l.task_description || `Open Mission Control (Main Agent + Planner + Workers) for Task #${l.task_id}`}
                 >
                   <NetworkIcon className="size-3 text-violet-500" />
-                  <span className="font-medium">Task #{l.task_id}</span>
+                  <span className="font-medium">Mission Control · Task #{l.task_id}</span>
                   {l.task_status && (
                     <Badge
                       variant={l.task_status === "running" ? "default" : "secondary"}
@@ -1142,25 +1198,6 @@ function PipelineMissionStrip({
                   <FileTextIcon className="size-3" />
                   <span>Report</span>
                 </Link>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void api
-                      .setSharedContext({
-                        task_id: l.task_id ?? 0,
-                        conversation_id: convId,
-                        target: l.target ?? "",
-                        source: "chat",
-                      })
-                      .catch(() => { })
-                      .finally(() => router.push("/ai"));
-                  }}
-                  className="bg-background hover:bg-accent inline-flex items-center gap-1 rounded-md border px-2 py-0.5 transition-colors"
-                  title={`Switch to Deep Agent IDE (/ai) on Task #${l.task_id}`}
-                >
-                  <TerminalIcon className="size-3 text-emerald-500" />
-                  <span>Deep Agent</span>
-                </button>
               </>
             ) : null}
           </React.Fragment>
@@ -1173,11 +1210,51 @@ function PipelineMissionStrip({
         className="h-6 gap-1 px-2 text-[11px]"
         onClick={() => void handleSync()}
         disabled={syncing}
-        title="Sync ScopeSentry discoveries into ARTEX Assets, Tasks & Findings"
+        title="Sync ScopeSentry discoveries into Assets, Tasks & Findings"
       >
         <RefreshCwIcon className={cn("size-3", syncing && "animate-spin")} />
         {syncing ? "Syncing…" : "Sync Pipeline"}
       </Button>
+      {activeTask && (
+        <div className="flex w-full flex-wrap items-center justify-between gap-2 rounded-md border border-violet-500/30 bg-violet-500/5 px-2.5 py-1.5 text-[11px]">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-violet-500" />
+            <strong className="shrink-0 text-foreground">Task #{activeTask.task_id}</strong>
+            {liveSummary && liveSummary.active_workers > 0 && (
+              <Badge variant="secondary" className="h-4 shrink-0 px-1.5 py-0 text-[10px] tabular-nums">
+                {liveSummary.active_workers} workers
+              </Badge>
+            )}
+            <span className="min-w-0 flex-1 truncate text-muted-foreground" title={liveSummary?.summary || activeTask.task_description || ""}>
+              {liveSummary?.summary ? (
+                liveSummary.summary
+              ) : loadingSummary ? (
+                <span className="inline-flex items-center gap-1">
+                  <Loader2Icon className="size-3 animate-spin" />
+                  กำลังสรุปสถานะงานล่าสุด…
+                </span>
+              ) : (
+                activeTask.task_description || "กำลังดำเนินการภารกิจใน Mission Control"
+              )}
+            </span>
+            {liveSummary && (
+              <span
+                className="hidden shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground sm:inline"
+                title={liveSummary.source === "llm" && liveSummary.model ? `สรุปโดยโมเดล ${liveSummary.model}` : "Fallback จากคำสั่งล่าสุดของผู้ใช้"}
+              >
+                {liveSummary.source === "llm" ? "AI สรุป" : "คำสั่งล่าสุด"}
+              </span>
+            )}
+          </div>
+          <Link
+            href={`/function/tasks/detail?id=${activeTask.task_id}`}
+            className="inline-flex shrink-0 items-center gap-1 rounded-md bg-violet-600 px-2 py-0.5 font-medium text-white hover:bg-violet-700"
+          >
+            <NetworkIcon className="size-3" />
+            <span>เปิด Mission Control</span>
+          </Link>
+        </div>
+      )}
     </div>
   );
 }
@@ -1450,7 +1527,7 @@ function ChatView({
     try {
       const r = await api.attachChatWorkspace(wsPath, conv.id);
       setAttachments((prev) => (prev.some((x) => x.path === r.attachment.path) ? prev : [...prev, r.attachment]));
-      toast.success(`แนบโฟลเดอร์ ${wsPath} (แชร์กับ Deep Agent IDE) แล้ว`);
+      toast.success(`แนบโฟลเดอร์ ${wsPath} จาก Shared /workspace แล้ว`);
     } catch (e) {
       toast.error("Attach workspace failed: " + (e as Error).message);
     } finally {

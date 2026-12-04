@@ -409,7 +409,7 @@ export function AgentProfilePanel({
           </div>
           <p className="mt-1 truncate font-mono text-muted-foreground text-xs">
             {isNew
-              ? "เชื่อมต่อโมเดลภายนอก (Claude, OpenAI, Gemini, OpenRouter, Ollama) สำหรับ ARTEX Agents"
+              ? "เชื่อมต่อโมเดลภายนอก (Claude, OpenAI, Gemini, OpenRouter, Ollama) สำหรับ Pentest Agents"
               : `${profile.model}${profile.base_url ? ` · ${profile.base_url}` : ""}`}
           </p>
         </div>

@@ -964,6 +964,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/enterprise/playbooks", s.enterpriseSavePlaybook)
 	mux.HandleFunc("POST /api/enterprise/playbooks/import", s.enterpriseImportPlaybooks)
 	mux.HandleFunc("POST /api/enterprise/playbooks/sync", s.enterpriseSyncPlaybooks)
+	mux.HandleFunc("POST /api/enterprise/playbooks/reembed", s.enterpriseReembedPlaybooks)
 	mux.HandleFunc("DELETE /api/enterprise/playbooks/{id}", s.enterpriseDeletePlaybook)
 	// AntiFox-merged Enterprise Delivery: RBAC, Audit Trail, Project Docs 2-Tier RAG, Kill-Chain Enrich, Egress Proxy
 	mux.HandleFunc("GET /api/auth/me", s.authMe)

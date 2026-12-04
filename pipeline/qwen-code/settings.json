@@ -14,7 +14,7 @@
           "modalities": {
             "image": true
           },
-          "contextWindowSize": 131072
+          "contextWindowSize": 87381
         }
       },
       {
@@ -108,32 +108,32 @@
   },
   "mcpServers": {
     "hexstrike": {
-      "httpUrl": "http://hexstrike-mcp:8001/mcp",
-      "trust": true
+      "trust": true,
+      "httpUrl": "http://hexstrike-mcp:8001/mcp"
     },
     "rea": {
-      "httpUrl": "http://rea-mcp:8007/mcp",
-      "trust": true
+      "trust": true,
+      "httpUrl": "http://rea-mcp:8007/mcp"
     },
     "memory": {
-      "httpUrl": "http://memory-mcp:8002/mcp",
-      "trust": true
+      "trust": true,
+      "httpUrl": "http://memory-mcp:8002/mcp"
     },
     "cve": {
-      "httpUrl": "http://cve-mcp:8009/mcp",
-      "trust": true
+      "trust": true,
+      "httpUrl": "http://cve-mcp:8009/mcp"
     },
     "search": {
-      "httpUrl": "http://search-mcp:8004/mcp",
-      "trust": true
+      "trust": true,
+      "httpUrl": "http://search-mcp:8004/mcp"
     },
     "specialist": {
-      "httpUrl": "http://specialist-mcp:8003/mcp",
-      "trust": true
+      "trust": true,
+      "httpUrl": "http://specialist-mcp:8003/mcp"
     },
     "scopesentry": {
-      "httpUrl": "http://scope-sentry:8082/mcp",
       "trust": true,
+      "httpUrl": "http://scope-sentry:8082/mcp",
       "headers": {
         "X-API-Key": "ssk_project_malaria_scopesentry_mcp_key_2026"
       }
@@ -143,6 +143,22 @@
       "trust": true,
       "headers": {
         "X-API-Key": "ak_project_malaria_artex_mcp_key_2026"
+      }
+    },
+    "browser": {
+      "trust": true,
+      "command": "npx",
+      "args": [
+        "@playwright/mcp",
+        "--headless",
+        "--no-sandbox",
+        "--executable-path",
+        "/usr/bin/chromium",
+        "--proxy-server",
+        "http://127.0.0.1:8788"
+      ],
+      "env": {
+        "NODE_EXTRA_CA_CERTS": "/app/data/traffic/_ca/mitmproxy-ca-cert.pem"
       }
     }
   },

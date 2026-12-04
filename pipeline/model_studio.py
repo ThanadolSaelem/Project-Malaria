@@ -332,6 +332,43 @@ def _default_slots() -> list[dict[str, Any]]:
             "extra_args": "",
             "presets": {},
         },
+        {
+            "id": "embedding",
+            "node_config_key": "embedding",
+            "label": "Embedding (Qwen3-0.6B · RAG)",
+            "role": "embedding",
+            "port": 8095,
+            "alias": "embedding",
+            "target_alias": "embedding",
+            "aliases": ["embedding", "qwen3-embedding", "qwen3-embedding-0.6b"],
+            "log_file": "llama-embedding.log",
+            "enabled": True,
+            "binary": default_bin,
+            "model_path": _default_path_if_exists(Path.home() / "Downloads" / "model" / "Qwen3-Embedding-0.6B-Q8_0.gguf"),
+            "mmproj_enabled": False,
+            "mmproj_path": "",
+            "ctx_size": 8192,
+            "gpu_layers": 99,
+            "kv_cache_type": "f16",
+            "speculative_mode": "off",
+            "draft_model_path": "",
+            "draft_n_max": 0,
+            "parallel_slots": 2,
+            "batch_size": 2048,
+            "ubatch_size": 2048,
+            "threads": 4,
+            "threads_batch": 4,
+            "reasoning_effort": "",
+            "reasoning_preserve": False,
+            "reasoning_budget": -1,
+            "ctx_checkpoints": 0,
+            "context_shift": False,
+            "flash_attn": True,
+            "sandbox": False,
+            "n_predict": -1,
+            "extra_args": "--pooling last",
+            "presets": {},
+        },
     ]
 
 
@@ -930,12 +967,58 @@ def build_slot_argv(slot: dict[str, Any], include_sandbox: bool = True) -> list[
         "-m", str(slot.get("model_path") or ""),
     ]
 
+    model_low = str(slot.get("model_path") or "").lower()
+    alias_low = str(slot.get("target_alias") or slot.get("alias") or slot.get("id") or "").lower()
+    role_low = str(slot.get("role") or "").lower()
+    is_embedding = (
+        role_low == "embedding"
+        or "embedding" in model_low
+        or "bge-" in model_low
+        or "nomic-embed" in model_low
+        or alias_low == "embedding"
+    )
+    if is_embedding:
+        extra = str(slot.get("extra_args") or "").strip()
+        extra_tokens: list[str] = []
+        if extra:
+            try:
+                extra_tokens = shlex.split(extra)
+            except ValueError:
+                extra_tokens = []
+        existing_flags = {tok.split("=", 1)[0] for tok in extra_tokens}
+        bs = max(512, int(slot.get("batch_size") or 2048))
+        ubs = max(512, int(slot.get("ubatch_size") or bs))
+        argv.extend([
+            "--host", "0.0.0.0",
+            "--port", str(int(slot.get("port") or 8095)),
+            "--alias", str(slot.get("target_alias") or slot.get("alias") or slot.get("id") or "embedding"),
+            "-ngl", str(int(slot.get("gpu_layers") if slot.get("gpu_layers") is not None else 99)),
+            "-fa", "on" if slot.get("flash_attn", True) else "off",
+            "-c", str(max(2048, int(slot.get("ctx_size") or 8192))),
+            "-np", str(max(1, int(slot.get("parallel_slots") or 2))),
+            "-b", str(bs),
+            "-ub", str(ubs),
+            "-t", str(max(1, int(slot.get("threads") or 4))),
+            "-tb", str(max(1, int(slot.get("threads_batch") or 4))),
+            "--embedding",
+        ])
+        if "--embd-normalize" not in existing_flags:
+            argv.extend(["--embd-normalize", "2"])
+        if "--pooling" not in existing_flags:
+            if "qwen3-embedding" in model_low or "qwen" in model_low:
+                argv.extend(["--pooling", "last"])
+            elif "bge-" in model_low:
+                argv.extend(["--pooling", "cls"])
+        if extra_tokens:
+            argv.extend(extra_tokens)
+        if include_sandbox and slot.get("sandbox") and SANDBOX_PROFILE.is_file() and shutil.which("sandbox-exec"):
+            argv = ["sandbox-exec", "-f", str(SANDBOX_PROFILE)] + argv
+        return argv
+
     if slot.get("mmproj_enabled") and slot.get("mmproj_path"):
         argv.extend(["--mmproj", str(slot["mmproj_path"])])
 
     spec_mode = str(slot.get("speculative_mode") or "auto")
-    model_low = str(slot.get("model_path") or "").lower()
-    alias_low = str(slot.get("target_alias") or slot.get("alias") or slot.get("id") or "").lower()
     is_inkling = "inkling" in model_low or "inkling" in alias_low
 
     if spec_mode == "dspark" and slot.get("draft_model_path"):

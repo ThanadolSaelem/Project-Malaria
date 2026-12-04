@@ -673,7 +673,7 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
           <div>
             <CardTitle className="text-sm">Reusable Auth, OpenAPI / Postman & TestPolicy Bundles</CardTitle>
             <CardDescription className="text-xs">
-              บันทึกข้อมูล Login / API Key / OpenAPI / Postman และ Exclude Paths ครั้งเดียว ใช้ซ้ำได้ทั้งใน Graph Chat (`/chat`), ARTEX Workers และ Deep Agent IDE (`/ai`)
+              บันทึกข้อมูล Login / API Key / OpenAPI / Postman และ Exclude Paths ครั้งเดียว ใช้ซ้ำได้ทั้งใน Agent Chat (`/chat`) และ Pentest Missions (Workers)
             </CardDescription>
           </div>
           <Button size="sm" variant="outline" onClick={() => setShowNewBundle((v) => !v)}>

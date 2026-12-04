@@ -1139,6 +1139,19 @@ export const api = {
     return get<{
       ok: boolean;
       total_store: number;
+      embedding_status?: {
+        enabled: boolean;
+        online: boolean;
+        mode: string;
+        url: string;
+        model: string;
+        dim: number;
+        playbooks_total: number;
+        playbooks_neural: number;
+        doc_chunks_total: number;
+        doc_chunks_neural: number;
+        last_error?: string;
+      };
       playbooks: {
         id: number;
         fingerprint: string;
@@ -1170,6 +1183,26 @@ export const api = {
   }) => post<{ ok: boolean; total_store: number }>("/enterprise/playbooks", body),
   enterpriseSyncPlaybooks: (task_id = 0) =>
     post<{ ok: boolean; synced: number; total_store: number }>("/enterprise/playbooks/sync", { task_id }),
+  enterpriseReembedPlaybooks: (force = false) =>
+    post<{
+      ok: boolean;
+      playbooks_updated: number;
+      doc_chunks_updated: number;
+      elapsed_ms: number;
+      embedding_status?: {
+        enabled: boolean;
+        online: boolean;
+        mode: string;
+        url: string;
+        model: string;
+        dim: number;
+        playbooks_total: number;
+        playbooks_neural: number;
+        doc_chunks_total: number;
+        doc_chunks_neural: number;
+        last_error?: string;
+      };
+    }>("/enterprise/playbooks/reembed", { force }),
   enterpriseExportPlaybooks: () =>
     get<{
       ok: boolean;

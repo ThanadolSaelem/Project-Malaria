@@ -438,9 +438,10 @@ func (s *Server) enterpriseListPlaybooks(w http.ResponseWriter, r *http.Request)
 		items, _ := s.buildPlaybookBriefingForTask(tid, "")
 		if len(items) > 0 {
 			writeJSON(w, 200, map[string]any{
-				"ok":          true,
-				"total_store": s.m.pg.CountSemanticPlaybooks(),
-				"playbooks":   items,
+				"ok":               true,
+				"total_store":      s.m.pg.CountSemanticPlaybooks(),
+				"playbooks":        items,
+				"embedding_status": s.m.pg.GetNeuralEmbeddingStatus(),
 			})
 			return
 		}
@@ -451,9 +452,10 @@ func (s *Server) enterpriseListPlaybooks(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, 200, map[string]any{
-		"ok":          true,
-		"total_store": s.m.pg.CountSemanticPlaybooks(),
-		"playbooks":   items,
+		"ok":               true,
+		"total_store":      s.m.pg.CountSemanticPlaybooks(),
+		"playbooks":        items,
+		"embedding_status": s.m.pg.GetNeuralEmbeddingStatus(),
 	})
 }
 
@@ -518,9 +520,32 @@ func (s *Server) enterpriseSyncPlaybooks(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, 200, map[string]any{
-		"ok":          true,
-		"synced":      synced,
-		"total_store": s.m.pg.CountSemanticPlaybooks(),
+		"ok":               true,
+		"synced":           synced,
+		"total_store":      s.m.pg.CountSemanticPlaybooks(),
+		"embedding_status": s.m.pg.GetNeuralEmbeddingStatus(),
+	})
+}
+
+func (s *Server) enterpriseReembedPlaybooks(w http.ResponseWriter, r *http.Request) {
+	if s.pg(w) == nil {
+		return
+	}
+	var req struct {
+		Force bool `json:"force"`
+	}
+	_ = decode(r, &req)
+	res, err := s.m.pg.ReembedAllNeural(req.Force)
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":                true,
+		"playbooks_updated": res.PlaybooksUpdated,
+		"doc_chunks_updated": res.DocChunksUpdated,
+		"elapsed_ms":        res.ElapsedMs,
+		"embedding_status":  res.Status,
 	})
 }
 

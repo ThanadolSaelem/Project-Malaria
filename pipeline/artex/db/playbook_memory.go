@@ -232,8 +232,19 @@ CREATE INDEX IF NOT EXISTS idx_semantic_playbooks_trgm
 	if err != nil {
 		return err
 	}
+	// Dual-column neural pgvector (default 1024-dim, configurable via ARTEX_EMBED_DIM)
+	if cfg := GetNeuralEmbeddingConfig(); cfg.Enabled {
+		_ = d.ensureNeuralVectorColumn("semantic_playbooks", "idx_semantic_playbooks_neural_hnsw", cfg.Dim)
+	}
 	// Best-effort initial backfill from existing findings, RSI lessons, and confirmed facts
 	_, _ = d.SyncPlaybooksFromHistory(0)
+	// Non-blocking background neural backfill for any rows missing neural_embedding
+	go func() {
+		time.Sleep(2 * time.Second)
+		if cfg := GetNeuralEmbeddingConfig(); cfg.Enabled {
+			_, _ = d.ReembedAllNeural(false)
+		}
+	}()
 	return nil
 }
 
@@ -270,35 +281,44 @@ func (d *DB) UpsertSemanticPlaybook(in SemanticPlaybook) (*SemanticPlaybook, err
 	if fp == "" {
 		fp = computePlaybookFingerprint(kind, title, body)
 	}
-	emb := ComputePlaybookEmbedding256(title + "\n" + in.VulnClass + "\n" + strings.Join(mergedTags, " ") + "\n" + body)
+	docText := title + "\n" + in.VulnClass + "\n" + strings.Join(mergedTags, " ") + "\n" + body
+	emb := ComputePlaybookEmbedding256(docText)
+	var neuralArg any
+	neuralModel := ""
+	if nVec, nModel, ok := ComputeNeuralDocumentEmbedding(docText); ok {
+		neuralArg = nVec
+		neuralModel = nModel
+	}
 
 	var out SemanticPlaybook
 	var srcTask sql.NullInt64
 	var rawTags string
 	err := d.QueryRow(`
 INSERT INTO semantic_playbooks (
-    fingerprint, title, tech_tags, vuln_class, tactic, playbook_text, source_kind, source_task_id, skill_slug, embedding, updated_at
-) VALUES ($1, $2, $3::text[], $4, $5, $6, $7, $8, $9, $10::vector, now())
+    fingerprint, title, tech_tags, vuln_class, tactic, playbook_text, source_kind, source_task_id, skill_slug, embedding, neural_embedding, neural_model, updated_at
+) VALUES ($1, $2, $3::text[], $4, $5, $6, $7, $8, $9, $10::vector, $11::vector, $12, now())
 ON CONFLICT (fingerprint) DO UPDATE SET
-    title          = EXCLUDED.title,
-    tech_tags      = EXCLUDED.tech_tags,
-    vuln_class     = CASE WHEN EXCLUDED.vuln_class <> '' THEN EXCLUDED.vuln_class ELSE semantic_playbooks.vuln_class END,
-    tactic         = CASE WHEN EXCLUDED.tactic <> '' THEN EXCLUDED.tactic ELSE semantic_playbooks.tactic END,
-    playbook_text  = EXCLUDED.playbook_text,
-    source_kind    = CASE WHEN EXCLUDED.source_kind = 'crystallized_technique' THEN EXCLUDED.source_kind ELSE semantic_playbooks.source_kind END,
-    skill_slug     = CASE WHEN EXCLUDED.skill_slug <> '' THEN EXCLUDED.skill_slug ELSE semantic_playbooks.skill_slug END,
-    success_count  = CASE
-                        WHEN EXCLUDED.source_kind = 'crystallized_technique'
-                         AND EXCLUDED.source_task_id IS NOT NULL
-                         AND (semantic_playbooks.source_task_id IS NULL OR semantic_playbooks.source_task_id <> EXCLUDED.source_task_id)
-                        THEN semantic_playbooks.success_count + 1
-                        ELSE semantic_playbooks.success_count
-                     END,
-    source_task_id = COALESCE(EXCLUDED.source_task_id, semantic_playbooks.source_task_id),
-    embedding      = EXCLUDED.embedding,
-    updated_at     = now()
+    title            = EXCLUDED.title,
+    tech_tags        = EXCLUDED.tech_tags,
+    vuln_class       = CASE WHEN EXCLUDED.vuln_class <> '' THEN EXCLUDED.vuln_class ELSE semantic_playbooks.vuln_class END,
+    tactic           = CASE WHEN EXCLUDED.tactic <> '' THEN EXCLUDED.tactic ELSE semantic_playbooks.tactic END,
+    playbook_text    = EXCLUDED.playbook_text,
+    source_kind      = CASE WHEN EXCLUDED.source_kind = 'crystallized_technique' THEN EXCLUDED.source_kind ELSE semantic_playbooks.source_kind END,
+    skill_slug       = CASE WHEN EXCLUDED.skill_slug <> '' THEN EXCLUDED.skill_slug ELSE semantic_playbooks.skill_slug END,
+    success_count    = CASE
+                           WHEN EXCLUDED.source_kind = 'crystallized_technique'
+                            AND EXCLUDED.source_task_id IS NOT NULL
+                            AND (semantic_playbooks.source_task_id IS NULL OR semantic_playbooks.source_task_id <> EXCLUDED.source_task_id)
+                           THEN semantic_playbooks.success_count + 1
+                           ELSE semantic_playbooks.success_count
+                        END,
+    source_task_id   = COALESCE(EXCLUDED.source_task_id, semantic_playbooks.source_task_id),
+    embedding        = EXCLUDED.embedding,
+    neural_embedding = COALESCE(EXCLUDED.neural_embedding, semantic_playbooks.neural_embedding),
+    neural_model     = CASE WHEN EXCLUDED.neural_embedding IS NOT NULL THEN EXCLUDED.neural_model ELSE semantic_playbooks.neural_model END,
+    updated_at       = now()
 RETURNING id, fingerprint, title, array_to_json(tech_tags)::text, vuln_class, tactic, playbook_text, source_kind, source_task_id, success_count, hit_count, skill_slug, created_at, updated_at
-`, fp, title, mergedTags, strings.TrimSpace(in.VulnClass), strings.TrimSpace(in.Tactic), body, kind, in.SourceTaskID, strings.TrimSpace(in.SkillSlug), emb).Scan(
+`, fp, title, mergedTags, strings.TrimSpace(in.VulnClass), strings.TrimSpace(in.Tactic), body, kind, in.SourceTaskID, strings.TrimSpace(in.SkillSlug), emb, neuralArg, neuralModel).Scan(
 		&out.ID, &out.Fingerprint, &out.Title, &rawTags, &out.VulnClass, &out.Tactic,
 		&out.PlaybookText, &out.SourceKind, &srcTask, &out.SuccessCount, &out.HitCount, &out.SkillSlug, &out.CreatedAt, &out.UpdatedAt,
 	)
@@ -354,6 +374,37 @@ LIMIT $1`, limit)
 		}
 	}
 	emb := ComputePlaybookEmbedding256(q + " " + strings.Join(tags, " "))
+
+	// Dual-column hybrid retrieval: prefer 1024-dim neural cosine similarity when the
+	// local Qwen3-Embedding server (:8095) is online, and fall back transparently to
+	// the 256-dim deterministic hash column + pg_trgm when offline or unindexed.
+	if nVec, _, hasNeural := ComputeNeuralQueryEmbedding(q); hasNeural {
+		rows, err := d.Query(`
+SELECT
+    id, fingerprint, title, array_to_json(tech_tags)::text, vuln_class, tactic, playbook_text, source_kind, source_task_id, success_count, hit_count, skill_slug,
+    LEAST(0.99, GREATEST(0.0,
+        CASE
+            WHEN neural_embedding IS NOT NULL THEN
+                (1.0 - (neural_embedding <=> $5::vector)) * 0.72 +
+                similarity(title || ' ' || playbook_text, $2) * 0.12
+            ELSE
+                (1.0 - (embedding <=> $1::vector)) * 0.62 +
+                similarity(title || ' ' || playbook_text, $2) * 0.20
+        END +
+        CASE WHEN cardinality($3::text[]) > 0 AND tech_tags && $3::text[] THEN 0.12 ELSE 0.0 END +
+        CASE WHEN source_kind = 'crystallized_technique' THEN 0.08 ELSE 0.0 END +
+        LEAST(0.08, LN(1.0 + GREATEST(0, success_count)) * 0.04)
+    )) AS hybrid_score,
+    created_at, updated_at
+FROM semantic_playbooks
+ORDER BY hybrid_score DESC, success_count DESC, updated_at DESC
+LIMIT $4
+`, emb, q, tags, limit, nVec)
+		if err == nil {
+			defer rows.Close()
+			return scanPlaybookRows(rows)
+		}
+	}
 
 	rows, err := d.Query(`
 SELECT

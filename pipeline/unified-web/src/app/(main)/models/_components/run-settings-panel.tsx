@@ -468,7 +468,7 @@ export function RunSettingsPanel({
             <Badge
               variant="outline"
               className="gap-1 border-foreground/30 font-mono text-xs"
-              title="ความเร็วใช้งานจริงต่อรอบ (End-to-End = tokens / [prefill + decode]) ซึ่งเป็นค่าเดียวกับที่แสดงใน Deep Agent IDE"
+              title="ความเร็วใช้งานจริงต่อรอบ (End-to-End = tokens / [prefill + decode]) ซึ่งเป็นค่าเดียวกับที่แสดงใน Agent Chat"
             >
               E2E {slot.live.timings.last_e2e_tok_s} tok/s
             </Badge>
@@ -1517,7 +1517,7 @@ export function RunSettingsPanel({
                 <span>มีการแก้ไขที่ยังไม่บันทึก — กด Save หรือ Reload Model เพื่อใช้งานจริง</span>
               ) : (
                 <span className="flex items-center gap-1 text-foreground">
-                  <CheckCircle2Icon className="size-3.5" /> ซิงก์กับ llama.studio.env, LiteLLM และ Qwen Code แล้ว
+                  <CheckCircle2Icon className="size-3.5" /> ซิงก์กับ llama.studio.env และ LiteLLM เรียบร้อยแล้ว
                 </span>
               )}
             </div>

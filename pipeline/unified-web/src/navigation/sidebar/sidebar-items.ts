@@ -63,7 +63,7 @@ export const sidebarItems: NavGroup[] = [
         title: "AI Pentest Studio",
         url: "/chat",
         icon: Sparkles,
-        matchUrls: ["/chat", "/ai"],
+        matchUrls: ["/chat"],
       },
       {
         id: "tasks",
@@ -89,11 +89,9 @@ export const sidebarItems: NavGroup[] = [
       {
         id: "monitor-logs",
         title: "Monitor & Logs",
-        url: "/observer",
+        url: "/function/traffic",
         icon: Activity,
         matchUrls: [
-          "/observer",
-          "/ai/live",
           "/function/traffic",
           "/function/commands",
           "/function/llm-records",
@@ -132,7 +130,7 @@ export const sidebarItems: NavGroup[] = [
         title: "System & Admin",
         url: "/system/settings",
         icon: Settings2,
-        matchUrls: ["/system/settings", "/ai/settings", "/system/access", "/system/notify", "/ai/channels", "/system/logs"],
+        matchUrls: ["/system/settings", "/system/access", "/system/notify", "/ai/channels", "/system/logs"],
       },
     ],
   },

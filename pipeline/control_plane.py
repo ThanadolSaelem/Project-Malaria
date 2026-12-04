@@ -819,6 +819,222 @@ def _call_llm_quick(model: str, system_prompt: str, user_prompt: str, max_tokens
     return None
 
 
+_TASK_LIVE_SUMMARY_CACHE: dict[int, dict] = {}
+_TASK_LIVE_SUMMARY_LOCK = threading.Lock()
+
+
+def _clean_user_prompt_preview(raw: str, max_len: int = 140) -> str:
+    txt = (raw or "").strip()
+    if not txt:
+        return ""
+    # Strip appended attachment manifest if present
+    idx = txt.find("[User-uploaded")
+    if idx > 0:
+        txt = txt[:idx].strip()
+    txt = re.sub(r"\s+", " ", txt).strip()
+    if len(txt) > max_len:
+        txt = txt[: max_len - 1].rstrip() + "…"
+    return txt
+
+
+def _pick_idle_summary_endpoint() -> tuple[str, str] | None:
+    """Pick the best listening local LLM for fast 1-line summarization without blocking busy slots."""
+    try:
+        studio = model_studio.load_studio_config()
+        slots = studio.get("slots") or []
+    except Exception:
+        slots = []
+
+    candidates: list[tuple[int, int, str]] = []  # (priority, port, alias)
+    for sl in slots:
+        role = str(sl.get("role") or "").lower()
+        alias = str(sl.get("target_alias") or sl.get("alias") or sl.get("id") or "model")
+        port = int(sl.get("port") or 0)
+        if port <= 0 or role in ("embedding", "vision") or "embedding" in alias.lower():
+            continue
+        if not model_studio._listening_pids(port):
+            continue
+        prio = 0 if (role == "summarizer" or port == 8092) else (1 if port == 8090 else 2)
+        candidates.append((prio, port, alias))
+    candidates.sort(key=lambda x: x[0])
+
+    for prio, port, alias in candidates:
+        # Dedicated summarizer (:8092) is always preferred; for larger models check /slots so we
+        # never queue behind an active pentest generation.
+        if prio > 0:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/slots", timeout=1.2) as r:
+                    sl_info = json.loads(r.read())
+                if isinstance(sl_info, list) and sl_info and not any(not bool(s.get("is_processing")) for s in sl_info):
+                    continue
+            except Exception:
+                pass
+        return (f"http://127.0.0.1:{port}/v1/chat/completions", alias)
+    return None
+
+
+def _summarize_task_with_llm(context_text: str) -> tuple[str, str]:
+    """Ask the fastest idle local model to summarize current task work in 1 concise Thai sentence."""
+    picked = _pick_idle_summary_endpoint()
+    if not picked:
+        return ("", "")
+    url, alias = picked
+    body = {
+        "model": alias,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "คุณคือผู้ช่วยสรุปสถานะงาน Pentest แบบเรียลไทม์ "
+                    "ตอบกลับเป็นภาษาไทยกระชับเพียง 1 ประโยค (ไม่เกิน 140 ตัวอักษร) "
+                    "ระบุให้ชัดว่าตอนนี้ระบบกำลังตรวจสอบ/ทดสอบเรื่องอะไรอยู่ "
+                    "ห้ามใส่ Markdown, ห้ามใส่หัวข้อนำหน้า, ห้ามใส่เครื่องหมายคำพูดครอบ"
+                ),
+            },
+            {"role": "user", "content": context_text},
+        ],
+        "temperature": 0.1,
+        "max_tokens": 110,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    try:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": "Bearer sk-local"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5.5) as r:
+            d = json.loads(r.read())
+        msg = (d.get("choices") or [{}])[0].get("message") or {}
+        text = str(msg.get("content") or "").strip()
+        text = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE).strip()
+        text = re.sub(r"^[\-\*•\s\"'“”]+|[\"'“”\s]+$", "", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        if len(text) > 180:
+            text = text[:179].rstrip() + "…"
+        if len(text) >= 8:
+            return (text, alias)
+    except Exception:
+        pass
+    return ("", "")
+
+
+def get_task_live_summary(task_id: int, conv_id: int = 0) -> dict:
+    """Return a dynamic 1-line live work summary for a running Task (LLM primary, latest user prompt fallback)."""
+    tid = max(0, int(task_id or 0))
+    cid = max(0, int(conv_id or 0))
+    if tid <= 0:
+        return {"ok": False, "error": "missing task_id"}
+
+    sql = f"""
+WITH t AS (
+    SELECT id, name, description, goal, status, exploration_id
+    FROM tasks WHERE id = {tid} LIMIT 1
+)
+SELECT
+    t.id AS task_id,
+    coalesce(t.name, '') AS task_name,
+    coalesce(t.description, '') AS task_desc,
+    coalesce(t.goal, '') AS task_goal,
+    coalesce(t.status, '') AS task_status,
+    coalesce((SELECT max(id) FROM activity a WHERE a.exploration_id = t.exploration_id), 0) AS latest_act_id,
+    coalesce((
+        SELECT json_agg(x.intent) FROM (
+            SELECT left(coalesce(n.payload->>'summary', n.payload->>'intent', n.payload->>'title', n.payload::text), 140) AS intent
+            FROM exploration_nodes n
+            WHERE n.exploration_id = t.exploration_id AND n.kind = 'intent' AND n.state = 'running'
+            ORDER BY n.id DESC LIMIT 4
+        ) x
+    ), '[]'::json) AS running_intents,
+    coalesce((
+        SELECT json_agg(json_build_object('worker', y.worker, 'kind', y.kind, 'tool', y.tool, 'summary', y.summary)) FROM (
+            SELECT worker, kind, coalesce(tool, '') AS tool, left(coalesce(summary, ''), 160) AS summary
+            FROM activity a
+            WHERE a.exploration_id = t.exploration_id AND a.kind IN ('text', 'tool_use') AND length(coalesce(a.summary, '')) > 3
+            ORDER BY a.id DESC LIMIT 6
+        ) y
+    ), '[]'::json) AS recent_actions,
+    coalesce((
+        SELECT a.summary FROM activity a
+        WHERE a.exploration_id = t.exploration_id AND a.kind = 'user' AND length(trim(coalesce(a.summary, ''))) > 0
+        ORDER BY a.id DESC LIMIT 1
+    ), '') AS task_user_prompt,
+    coalesce((
+        SELECT ca.summary FROM conversation_activities ca
+        WHERE {cid} > 0 AND ca.conversation_id = {cid} AND ca.kind = 'user' AND length(trim(coalesce(ca.summary, ''))) > 0
+        ORDER BY ca.id DESC LIMIT 1
+    ), '') AS conv_user_prompt
+FROM t
+"""
+    rows = pentagi_observability._psql_json(sql, timeout=5)
+    if not rows:
+        return {"ok": False, "error": f"task {tid} not found"}
+    row = rows[0]
+    latest_act_id = int(row.get("latest_act_id") or 0)
+    running_intents = row.get("running_intents") or []
+    recent_actions = row.get("recent_actions") or []
+    latest_prompt = _clean_user_prompt_preview(row.get("task_user_prompt") or row.get("conv_user_prompt") or "")
+    fallback_goal = _clean_user_prompt_preview(row.get("task_goal") or row.get("task_desc") or row.get("task_name") or "")
+
+    now = time.time()
+    with _TASK_LIVE_SUMMARY_LOCK:
+        cached = _TASK_LIVE_SUMMARY_CACHE.get(tid)
+        if cached:
+            age = now - float(cached.get("_ts", 0))
+            if (cached.get("latest_act_id") == latest_act_id and age < 60.0) or (age < 20.0 and cached.get("source") == "llm"):
+                out = {k: v for k, v in cached.items() if not k.startswith("_")}
+                out["cached"] = True
+                return out
+
+    # Build concise evidence snapshot for the summarizer LLM
+    ctx_lines = [f"Task #{tid}: {row.get('task_name') or row.get('task_desc')}"]
+    if running_intents:
+        ctx_lines.append("Active Workers:")
+        for intent in running_intents[:4]:
+            ctx_lines.append(f"- {intent}")
+    if recent_actions:
+        ctx_lines.append("Recent Actions:")
+        for act in recent_actions[:5]:
+            w = act.get("worker") or ""
+            t = act.get("tool") or act.get("kind") or ""
+            s = act.get("summary") or ""
+            ctx_lines.append(f"- [{w}/{t}] {s}")
+    if latest_prompt:
+        ctx_lines.append(f"Latest User Prompt: {latest_prompt}")
+
+    llm_summary, llm_model = _summarize_task_with_llm("\n".join(ctx_lines))
+    if llm_summary:
+        summary = llm_summary
+        source = "llm"
+    elif latest_prompt:
+        summary = f"คำสั่งล่าสุด: {latest_prompt}"
+        source = "user_prompt"
+    elif running_intents:
+        summary = _clean_user_prompt_preview(str(running_intents[0]), 150)
+        source = "intent_fallback"
+    else:
+        summary = fallback_goal or f"กำลังดำเนินการภารกิจ #{tid}"
+        source = "task_goal"
+
+    result = {
+        "ok": True,
+        "task_id": tid,
+        "task_status": row.get("task_status") or "",
+        "summary": summary,
+        "source": source,
+        "model": llm_model,
+        "active_workers": len(running_intents),
+        "latest_user_prompt": latest_prompt,
+        "latest_act_id": latest_act_id,
+        "updated_at": datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(),
+        "cached": False,
+    }
+    with _TASK_LIVE_SUMMARY_LOCK:
+        _TASK_LIVE_SUMMARY_CACHE[tid] = {**result, "_ts": now}
+    return result
+
+
 def _load_relay_state() -> dict:
     with _LOCK:
         try:
@@ -2761,6 +2977,14 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(raw_bytes)))
             self.end_headers()
             self.wfile.write(raw_bytes)
+            return
+
+        if path == "/api/model-studio/task/live-summary":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            raw_cid = (qs.get("conv_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            cid = int(raw_cid) if raw_cid.isdigit() else 0
+            self._send_json(get_task_live_summary(tid, cid))
             return
 
         if path == "/api/model-studio/observability/searches":

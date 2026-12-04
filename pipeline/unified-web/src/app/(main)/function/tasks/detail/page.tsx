@@ -5,7 +5,7 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 
-import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, Loader2Icon, MessageSquareIcon, PauseIcon, PlayIcon, TerminalIcon } from "lucide-react";
+import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, Loader2Icon, PauseIcon, PlayIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
@@ -353,7 +353,6 @@ function TaskDetailInner() {
   const [fileCount, setFileCount] = React.useState<number>(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
-  const [switchingChat, setSwitchingChat] = React.useState(false);
 
   React.useEffect(() => {
     api
@@ -553,41 +552,6 @@ function TaskDetailInner() {
             {task.id}
           </code>
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={switchingChat}
-            onClick={() => {
-              setSwitchingChat(true);
-              void api
-                .ensureTaskChat(task.id)
-                .then((res) => router.push(`/chat?c=${res.conversation_id}`))
-                .catch((e) => toast.error("Failed to open Graph Chat: " + (e as Error).message))
-                .finally(() => setSwitchingChat(false));
-            }}
-            title="Switch to Graph Chat (/chat) linked to this task"
-          >
-            <MessageSquareIcon data-icon="inline-start" />
-            <span className="hidden md:inline">Graph Chat</span>
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => {
-              void api
-                .setSharedContext({
-                  task_id: Number(task.id),
-                  target: task.name || task.description,
-                  source: "task_detail",
-                })
-                .catch(() => { })
-                .finally(() => router.push("/ai"));
-            }}
-            title="Switch to Deep Agent IDE (/ai) sharing this task"
-          >
-            <TerminalIcon data-icon="inline-start" />
-            <span className="hidden md:inline">Deep Agent IDE</span>
-          </Button>
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
           <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
           {canArchive ? (
