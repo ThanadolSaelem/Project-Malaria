@@ -28,6 +28,7 @@ import {
 import { toast } from "sonner";
 
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
+import { useSmartPoll } from "@/hooks/use-smart-poll";
 import { MentionTextarea } from "@/components/mention-textarea";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
@@ -780,94 +781,64 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   );
 
   // ── task token total (whole task, all agents) ───────────────────────────────────
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .tokenStats(taskId)
-        .then((r) => {
-          if (!alive) return;
-          setTaskTokens(r.total);
-          setSessionTokens(Object.fromEntries(r.sessions.map((item) => [item.session, item])));
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
+  const pollTokenStats = React.useCallback(async () => {
+    try {
+      const r = await api.tokenStats(taskId);
+      setTaskTokens(r.total);
+      setSessionTokens(Object.fromEntries(r.sessions.map((item) => [item.session, item])));
+    } catch {
+      // Polling is best-effort.
+    }
   }, [taskId]);
-
   React.useEffect(() => {
-    let alive = true;
+    void pollTokenStats();
+  }, [pollTokenStats]);
+  useSmartPoll(pollTokenStats, 6000);
+
+  const pollChatStatus = React.useCallback(async () => {
+    const request = ++chatStatusRequestRef.current;
+    try {
+      const { running } = await api.chatStatus(taskId);
+      if (chatStatusRequestRef.current === request) setMainChatRunning(running);
+    } catch {
+      /* keep last authoritative value */
+    }
+  }, [taskId]);
+  React.useEffect(() => {
     setMainChatRunning(null);
-    const load = () => {
-      const request = ++chatStatusRequestRef.current;
-      return api
-        .chatStatus(taskId)
-        .then(({ running }) => {
-          if (alive && chatStatusRequestRef.current === request) setMainChatRunning(running);
-        })
-        .catch(() => {
-          // Keep the last authoritative value. Before the first success, recent
-          // activity remains a conservative fallback.
-        });
-    };
-    void load();
-    const timer = setInterval(load, 2000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, [taskId]);
+    void pollChatStatus();
+  }, [pollChatStatus]);
+  useSmartPoll(pollChatStatus, 2500);
 
+  const pollLLMRes = React.useCallback(async () => {
+    try {
+      const value = await api.taskLLMResolution(taskId);
+      setLLMResolutions(value);
+    } catch {
+      /* best-effort */
+    }
+  }, [taskId]);
   React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .taskLLMResolution(taskId)
-        .then((value) => {
-          if (alive) setLLMResolutions(value);
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const timer = setInterval(load, 10_000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, [taskId]);
+    void pollLLMRes();
+  }, [pollLLMRes]);
+  useSmartPoll(pollLLMRes, 12000);
 
+  const pollIntercepts = React.useCallback(async () => {
+    try {
+      const rows = await api.interceptTask(taskId);
+      setPendingIntercepts(rows.filter((r) => r.status === "pending"));
+    } catch {
+      /* best-effort */
+    }
+  }, [taskId]);
   React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .interceptTask(taskId)
-        .then((rows) => {
-          if (alive) setPendingIntercepts(rows.filter((r) => r.status === "pending"));
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, [taskId]);
+    void pollIntercepts();
+  }, [pollIntercepts]);
+  useSmartPoll(pollIntercepts, 6000);
 
-  // Re-render on a timer so "streaming" liveness recomputes as activity goes stale.
+  // Re-render on a visibility-aware timer so "streaming" liveness recomputes only while watching.
   const [, setTick] = React.useState(0);
-  React.useEffect(() => {
-    const id = setInterval(() => setTick((t) => t + 1), 1500);
-    return () => clearInterval(id);
-  }, []);
+  useSmartPoll(() => setTick((t) => t + 1), 2000, { refreshOnVisible: false });
 
   // ── first load + single task SSE ────────────────────────────────────────────────
   // On task open: load Main's latest page, take the task-level snapshot cursor from

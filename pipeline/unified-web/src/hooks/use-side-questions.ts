@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { sseUrl } from "@/lib/api";
+import { useSmartPoll } from "@/hooks/use-smart-poll";
 import { isBtwCommand, type SideExchange, type SideHistory, sideAPI } from "@/lib/side-questions";
 
 // crypto.randomUUID is only available in secure contexts (https/localhost); it degrades when accessed via IP+http.
@@ -120,9 +121,9 @@ export function useSideQuestions(parent: string | null) {
   useEffect(() => {
     if (!open || !parent) return;
     void load();
-    const timer = setInterval(() => void load(), 2000);
-    return () => clearInterval(timer);
   }, [open, parent, load]);
+
+  useSmartPoll(load, 2500, { enabled: Boolean(open && parent) });
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: Reconnect after a clear attempt invalidates older callbacks.
   useEffect(() => {

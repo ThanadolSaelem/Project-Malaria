@@ -192,9 +192,37 @@ function hasUnboundNewTarget(prompt, briefing) {
 
 async function handlePrompt(input) {
   const sessionKey = safeSessionKey(input?.session_id);
+  // Reset repeating-tool-call loop window on every fresh user prompt.
+  try {
+    fs.unlinkSync(`/tmp/qwen-tool-loop-${sessionKey}.json`);
+  } catch {
+    /* ignore */
+  }
   const userPrompt = String(input?.submitted_prompt || input?.prompt || "").trim();
+  const cachePath = `/tmp/artex-briefing-cache-${sessionKey}.json`;
+  const nowMs = Date.now();
+  let briefing = null;
 
-  let briefing = await callArtexMcp("get_shared_briefing", { max_turns: 6 }, 4000);
+  try {
+    if (fs.existsSync(cachePath)) {
+      const parsedCache = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+      if (parsedCache && parsedCache.briefing && nowMs - Number(parsedCache.ts || 0) <= 10000) {
+        briefing = parsedCache.briefing;
+      }
+    }
+  } catch {
+    briefing = null;
+  }
+
+  if (!briefing) {
+    briefing = (await callArtexMcp("get_shared_briefing", { max_turns: 6 }, 3500)) || {};
+    try {
+      fs.writeFileSync(cachePath, JSON.stringify({ ts: Date.now(), briefing }), "utf8");
+    } catch {
+      /* ignore */
+    }
+  }
+
   let taskId = Number(briefing?.task_id || 0);
   let convId = Number(briefing?.conversation_id || 0);
   const wsPath = String(briefing?.workspace_path || "").trim();
@@ -215,9 +243,14 @@ async function handlePrompt(input) {
         7000,
       );
       if (autoRes?.task_id > 0) {
-        briefing = await callArtexMcp("get_shared_briefing", { task_id: autoRes.task_id, max_turns: 6 }, 4000);
+        briefing = (await callArtexMcp("get_shared_briefing", { task_id: autoRes.task_id, max_turns: 6 }, 3500)) || {};
         taskId = Number(briefing?.task_id || autoRes.task_id || 0);
         convId = Number(briefing?.conversation_id || autoRes.conversation_id || convId || 0);
+        try {
+          fs.writeFileSync(cachePath, JSON.stringify({ ts: Date.now(), briefing }), "utf8");
+        } catch {
+          /* ignore */
+        }
       }
     } catch {
       /* fail-open if auto-pipeline skipped */
@@ -348,12 +381,73 @@ async function handleStop(input) {
   return safeOut({});
 }
 
+async function handlePreTool(input) {
+  const toolName = String(input?.tool_name || "").trim();
+  if (!toolName) return safeOut({});
+  // Never block lightweight read-only / bookkeeping tools
+  if (/^(todo_write|read_file|list_directory|glob|grep_search|save_memory)$/i.test(toolName)) {
+    return safeOut({});
+  }
+  const sessionKey = safeSessionKey(input?.session_id || "default");
+  const statePath = `/tmp/qwen-tool-loop-${sessionKey}.json`;
+  const toolInput = input?.tool_input && typeof input.tool_input === "object" ? input.tool_input : {};
+  // Normalize tool signature ignoring cosmetic fields like description/timeout
+  const norm = {};
+  for (const k of Object.keys(toolInput).sort()) {
+    if (k === "description" || k === "timeout" || k === "timeout_ms") continue;
+    norm[k] = toolInput[k];
+  }
+  const sig = crypto
+    .createHash("sha256")
+    .update(`${toolName}:${JSON.stringify(norm)}`)
+    .digest("hex")
+    .slice(0, 16);
+
+  let history = [];
+  try {
+    if (fs.existsSync(statePath)) {
+      const parsed = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      if (Array.isArray(parsed)) history = parsed.slice(-16);
+    }
+  } catch {
+    history = [];
+  }
+
+  const recentMatches = history.filter((h) => h && h.sig === sig).length;
+  history.push({ sig, tool: toolName, ts: Date.now() });
+  try {
+    fs.writeFileSync(statePath, JSON.stringify(history.slice(-16)), "utf8");
+  } catch {
+    /* ignore */
+  }
+
+  // Allow up to 2 identical attempts; deny 3rd+ repeat with a CONSTANT error string.
+  // IMPORTANT:
+  // 1) Never delete statePath here (only UserPromptSubmit resets it), otherwise
+  //    blocked loops resume executing the shell command again.
+  // 2) Keep the denial string byte-identical (no changing counters!), so Qwen Code's
+  //    built-in loopDetectionService sees unchangedStreak accumulate and hard-stops
+  //    the entire turn automatically at TOOL_CALL_LOOP_THRESHOLD (5).
+  if (recentMatches >= 2) {
+    return safeOut({
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "deny",
+        permissionDecisionReason: `[LOOP BREAKER] Duplicate call to '${toolName}' with identical arguments is blocked. Do NOT retry this command — pivot to a different tool/approach or report your findings now.`,
+      },
+    });
+  }
+  return safeOut({});
+}
+
 (async () => {
   try {
     const raw = await readStdin();
     const input = raw.trim() ? JSON.parse(raw) : {};
     if (mode === "stop") {
       await handleStop(input);
+    } else if (mode === "pretool") {
+      await handlePreTool(input);
     } else {
       await handlePrompt(input);
     }

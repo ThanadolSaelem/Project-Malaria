@@ -7,6 +7,7 @@ import { usePathname } from "next/navigation";
 import { ChevronRight, MailIcon, PlusCircleIcon } from "lucide-react";
 import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
+import { useSmartPoll } from "@/hooks/use-smart-poll";
 
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -182,19 +183,19 @@ function NavItem({ item, isItemActive, isSubItemActive, isSubmenuOpen }: NavItem
 // count badge when there are unresolved approval requests.
 function InterceptPendingBadge() {
   const [count, setCount] = React.useState(0);
-  React.useEffect(() => {
-    let live = true;
-    async function poll() {
-      if (!auth.getToken()) return;
-      try {
-        const list = await api.interceptPending();
-        if (live) setCount(list.length);
-      } catch { /* ignore */ }
+  const poll = React.useCallback(async () => {
+    if (!auth.getToken()) return;
+    try {
+      const list = await api.interceptPending();
+      setCount(list.length);
+    } catch {
+      /* ignore */
     }
-    poll();
-    const t = setInterval(poll, 5000);
-    return () => { live = false; clearInterval(t); };
   }, []);
+  React.useEffect(() => {
+    void poll();
+  }, [poll]);
+  useSmartPoll(poll, 6000);
   if (count === 0) return null;
   return (
     <SidebarMenuBadge className="flex h-4.5 min-w-[18px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white shadow-sm ring-1 ring-amber-400/40">

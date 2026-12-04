@@ -33,6 +33,12 @@ CHROME_PATH = os.environ.get("CHROME_PATH", "") or None
 # text-only orchestrator gets the page's actual content. Local = no cloud leak.
 LITELLM_BASE = os.environ.get("LITELLM_BASE", "http://litellm:4000/v1")
 LITELLM_KEY = os.environ.get("LITELLM_KEY", "sk-local")
+VFLAT_URL = os.environ.get("VFLAT_URL", "http://vflat-scan:8000")
+PRIMARY_VISION_MODELS = [
+    m.strip()
+    for m in os.environ.get("PRIMARY_VISION_MODELS", "orchestrator,cyber-model").split(",")
+    if m.strip()
+]
 VISION_MODEL = os.environ.get("VISION_MODEL", "vision")
 _DESCRIBE_PROMPT = (
     "You are reading a screenshot of a web page during an authorized security "
@@ -55,28 +61,70 @@ def _safe_name(name: str) -> str:
     return base
 
 
+def _preprocess_with_vflat(raw: bytes, fname: str) -> tuple[bytes, str]:
+    """Always preprocess image through vFlat before sending to any vision/multimodal model."""
+    boundary = "----vflatshot7f3a"
+    payload = (
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
+        f"filename=\"{fname}\"\r\nContent-Type: image/png\r\n\r\n"
+    ).encode("utf-8") + raw + f"\r\n--{boundary}--\r\n".encode("utf-8")
+    for base in (VFLAT_URL, "http://vflat-scan:8000", "http://host.docker.internal:8006"):
+        if not base:
+            continue
+        try:
+            req = urllib.request.Request(
+                f"{base.rstrip('/')}/scan?dewarp=false",
+                data=payload,
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=45) as r:
+                cleaned = r.read()
+            if cleaned and len(cleaned) > 128:
+                return cleaned, "image/jpeg"
+        except Exception:
+            continue
+    return raw, "image/png"
+
+
 def describe_image(path: str, prompt: str = "") -> str:
-    """Ask the LOCAL vision model (via LiteLLM) to describe a screenshot. Returns
-    the description text, or an 'ERROR: ...' string (never raises). Local only —
-    the image never leaves this stack."""
+    """Always preprocess via vFlat first, then try primary multimodal models
+    (Inkling / Cyber-Tiel) FIRST and fall back to dedicated Vision model (:8093)
+    ONLY if primary models cannot read the image."""
     try:
         raw = open(path, "rb").read()
-        uri = "data:image/png;base64," + base64.b64encode(raw).decode()
-        body = json.dumps({
-            "model": VISION_MODEL,
-            "messages": [{"role": "user", "content": [
-                {"type": "image_url", "image_url": {"url": uri}},
-                {"type": "text", "text": prompt or _DESCRIBE_PROMPT},
-            ]}],
-            "temperature": 0.1, "max_tokens": 1024,
-        }).encode()
-        req = urllib.request.Request(
-            LITELLM_BASE.rstrip("/") + "/chat/completions", data=body,
-            headers={"Content-Type": "application/json",
-                     "Authorization": f"Bearer {LITELLM_KEY}"})
-        with urllib.request.urlopen(req, timeout=300) as r:
-            data = json.loads(r.read())
-        return data["choices"][0]["message"]["content"].strip()
+        cleaned, mime = _preprocess_with_vflat(raw, os.path.basename(path) or "shot.png")
+        uri = f"data:{mime};base64," + base64.b64encode(cleaned).decode()
+        candidates: list[str] = []
+        for m in PRIMARY_VISION_MODELS:
+            if m and m not in candidates:
+                candidates.append(m)
+        if VISION_MODEL and VISION_MODEL not in candidates:
+            candidates.append(VISION_MODEL)
+        last_err = ""
+        for mdl in candidates:
+            try:
+                body = json.dumps({
+                    "model": mdl,
+                    "messages": [{"role": "user", "content": [
+                        {"type": "image_url", "image_url": {"url": uri}},
+                        {"type": "text", "text": prompt or _DESCRIBE_PROMPT},
+                    ]}],
+                    "temperature": 0.1, "max_tokens": 1024,
+                }).encode()
+                req = urllib.request.Request(
+                    LITELLM_BASE.rstrip("/") + "/chat/completions", data=body,
+                    headers={"Content-Type": "application/json",
+                             "Authorization": f"Bearer {LITELLM_KEY}"})
+                with urllib.request.urlopen(req, timeout=180) as r:
+                    data = json.loads(r.read())
+                txt = str(data["choices"][0]["message"]["content"] or "").strip()
+                if txt:
+                    return txt
+            except Exception as e:
+                last_err = f"{mdl}: {type(e).__name__}: {e}"
+                continue
+        return f"ERROR: vision describe failed across {candidates} ({last_err})"
     except Exception as e:
         return f"ERROR: vision describe failed ({type(e).__name__}: {e})"
 

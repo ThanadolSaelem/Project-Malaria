@@ -5,7 +5,7 @@ export interface GGUFInfo {
   exists: boolean;
   size_bytes: number;
   size_gib: number;
-  kind: "model" | "mmproj" | "drafter";
+  kind: "model" | "mmproj" | "drafter" | "lora";
   architecture: string;
   model_name: string;
   block_count: number | null;
@@ -75,6 +75,8 @@ export interface SlotConfig {
   model_path: string;
   mmproj_enabled: boolean;
   mmproj_path: string;
+  lora_path?: string;
+  lora_scale?: number | null;
   ctx_size: number;
   gpu_layers: number;
   kv_cache_type: "f16" | "q8_0" | "q4_0";
@@ -94,6 +96,12 @@ export interface SlotConfig {
   flash_attn: boolean;
   sandbox: boolean;
   n_predict: number;
+  temperature?: number | null;
+  top_k?: number | null;
+  top_p?: number | null;
+  min_p?: number | null;
+  presence_penalty?: number | null;
+  repeat_penalty?: number | null;
   extra_args: string;
   presets: Record<string, Partial<SlotConfig>>;
   live: SlotLiveInfo;

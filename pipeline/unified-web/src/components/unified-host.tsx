@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { SidebarInset, SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { useCurrentUser } from "@/hooks/use-current-user";
+import { useSmartPoll } from "@/hooks/use-smart-poll";
 import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
 import { getClientCookie } from "@/lib/cookie.client";
@@ -219,21 +220,27 @@ const UNIFIED_WORKSPACE_GROUPS: readonly WorkspaceModeGroup[] = [
     title: "Agents & Tools",
     tabs: [
       {
-        id: "pentest-agents",
-        label: "Agents",
-        subtitle: "Planner, Worker, Retester & Custom Triggers",
-        url: "/system/agents",
+        id: "ide-subagents",
+        label: "Extensions",
+        subtitle: "IDE Extensions, Plugins & Runtime Add-ons",
+        url: "/ai/plugins",
       },
       {
         id: "mcp-servers",
-        label: "MCP Servers",
-        subtitle: "Model Context Protocol Bridges & Tool Endpoints",
+        label: "MCP",
+        subtitle: "Unified MCP Servers for ARTEX Agents & IDE (Qwen Code)",
         url: "/system/mcp",
+      },
+      {
+        id: "pentest-agents",
+        label: "Agents",
+        subtitle: "Unified ARTEX Pentest Agents & IDE Subagents",
+        url: "/system/agents",
       },
       {
         id: "skills",
         label: "Skills",
-        subtitle: "Playbooks, Workflows & SKILL.md Knowledge",
+        subtitle: "Workflows & SKILL.md Knowledge Base",
         url: "/system/skills",
       },
       {
@@ -247,12 +254,6 @@ const UNIFIED_WORKSPACE_GROUPS: readonly WorkspaceModeGroup[] = [
         label: "Tools",
         subtitle: "Python/Shell Custom Tools & Schemas",
         url: "/system/tools",
-      },
-      {
-        id: "ide-subagents",
-        label: "IDE Plugins",
-        subtitle: "Subagent Roles, Extensions & Runtime Bindings",
-        url: "/ai/plugins",
       },
     ],
   },
@@ -728,9 +729,9 @@ function SharedTaskContextBar({ active, pathname }: { active: boolean; pathname:
   useEffect(() => {
     if (!active) return;
     void loadContext();
-    const timer = setInterval(() => void loadContext(), 8000);
-    return () => clearInterval(timer);
   }, [active, pathname, loadContext]);
+
+  useSmartPoll(loadContext, 8000, { enabled: active });
 
   if (!active) return null;
 

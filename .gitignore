@@ -81,6 +81,7 @@ pipeline/report-studio-data/
 pipeline/compliance_templates/*.json
 pipeline/artex/skills/learned-*/
 pipeline/skills/learned-*/
+pipeline/pomanderestore/
 
 
 

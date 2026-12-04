@@ -1021,16 +1021,60 @@ def _llama_ready(port: int, timeout: float = 0.5) -> bool:
         return False
 
 
+def _preprocess_image_bytes_with_vflat(raw_bytes: bytes, filename: str = "evidence.png", dewarp: bool = False) -> tuple[bytes, str, bool]:
+    """Always preprocess image bytes via local vFlat before sending to any vision/multimodal model.
+    Falls back cleanly to the original image bytes if vflat-scan is unreachable.
+    """
+    if not raw_bytes:
+        return raw_bytes, "image/png", False
+    vflat_bases = [
+        os.environ.get("VFLAT_URL", "").strip(),
+        "http://127.0.0.1:8006",
+        "http://vflat-scan:8000",
+    ]
+    q = "?dewarp=true" if dewarp else "?dewarp=false"
+    boundary = "----vflatbugtrace7f3a"
+    body = (
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
+        f"filename=\"{os.path.basename(filename) or 'evidence.png'}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    ).encode("utf-8") + raw_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+    for base in vflat_bases:
+        if not base:
+            continue
+        base = base.rstrip("/")
+        try:
+            req = urllib.request.Request(
+                f"{base}/scan{q}",
+                data=body,
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                cleaned = resp.read()
+            if cleaned and len(cleaned) > 128:
+                return cleaned, "image/jpeg", True
+        except Exception:
+            continue
+    return raw_bytes, "image/png", False
+
+
 def _call_local_llm(model: str, messages: list[dict[str, Any]], max_tokens: int = 900, temperature: float = 0.1, timeout_sec: int = 90) -> tuple[bool, str, str]:
-    """Call local GGUF / LiteLLM endpoints (100% local models only, fast direct fallback)."""
+    """Call local GGUF / LiteLLM endpoints (100% local models only, fast direct fallback).
+    For image/vision turns: ALWAYS try primary multimodal models (:8090 Inkling, :8091 Cyber-Tiel)
+    FIRST, and fall back to the dedicated vision specialist (:8093 Qwen2.5-VL) ONLY if primary cannot read images.
+    """
     candidates: list[tuple[str, str, str, bool, int]] = []
     if model == VISION_MODEL:
+        if _llama_ready(8090):
+            candidates.append(("http://127.0.0.1:8090/v1/chat/completions", "sk-local", "cybermodel", True, timeout_sec))
+        if _llama_ready(8091):
+            candidates.append(("http://127.0.0.1:8091/v1/chat/completions", "sk-local", "exploit-specialist", True, timeout_sec))
         if _llama_ready(8093):
             candidates.append(("http://127.0.0.1:8093/v1/chat/completions", "sk-local", "vision", False, timeout_sec))
-        elif _llama_ready(8091):
-            candidates.append(("http://127.0.0.1:8091/v1/chat/completions", "sk-local", "exploit-specialist", True, timeout_sec))
-        else:
-            candidates.append((f"{LITELLM_BASE}/chat/completions", LITELLM_KEY, VISION_MODEL, False, min(timeout_sec, 6)))
+        if not candidates:
+            for m_alias in ("orchestrator", "cyber-model", VISION_MODEL):
+                candidates.append((f"{LITELLM_BASE}/chat/completions", LITELLM_KEY, m_alias, False, min(timeout_sec, 12)))
     else:
         if _llama_ready(8091):
             candidates.append(("http://127.0.0.1:8091/v1/chat/completions", "sk-local", "exploit-specialist", True, timeout_sec))
@@ -1110,7 +1154,21 @@ def _capture_shot_if_requested(url: str, headers: dict[str, str] | None = None) 
 
 
 def _validate_screenshot_with_vision(image_b64: str, mime: str, title: str, vuln_class: str, summary: str) -> dict[str, Any]:
-    data_uri = image_b64 if image_b64.startswith("data:") else f"data:{mime};base64,{image_b64}"
+    raw_b64 = image_b64.split(",", 1)[1] if image_b64.startswith("data:") and "," in image_b64 else image_b64
+    vflat_applied = False
+    eff_mime = mime or "image/png"
+    eff_b64 = raw_b64
+    try:
+        raw_bytes = base64.b64decode(raw_b64)
+        cleaned_bytes, cleaned_mime, vflat_applied = _preprocess_image_bytes_with_vflat(
+            raw_bytes, filename="evidence.png", dewarp=False
+        )
+        if vflat_applied:
+            eff_b64 = base64.b64encode(cleaned_bytes).decode("ascii")
+            eff_mime = cleaned_mime
+    except Exception:
+        pass
+    data_uri = f"data:{eff_mime};base64,{eff_b64}"
     prompt = (
         "You are a strict Skeptical Security Vision Validator reviewing a browser screenshot "
         "captured during an authorized security audit.\n"
@@ -1141,12 +1199,13 @@ def _validate_screenshot_with_vision(image_b64: str, mime: str, title: str, vuln
         timeout_sec=120,
     )
     if not ok:
-        return {"ok": False, "model": used_model, "error": raw}
+        return {"ok": False, "model": used_model, "vflat_preprocessed": vflat_applied, "error": raw}
     parsed = _extract_json_block(raw)
     if not parsed:
         return {
             "ok": True,
             "model": used_model,
+            "vflat_preprocessed": vflat_applied,
             "visual_confirmed": False,
             "visual_score": 4,
             "page_observation": raw[:400],

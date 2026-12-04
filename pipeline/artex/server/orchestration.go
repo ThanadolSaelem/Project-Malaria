@@ -965,6 +965,36 @@ func (s *Server) migratePromptsPentAGIGranularV5() {
 	log.Printf("[prompts] applied PentAGI Granular Subtask & Lean Specialist upgrade v5")
 }
 
+// migratePromptsImageVFlatSelfFirstV6 appends the mandatory vFlat-first -> self-vision -> Vision-fallback
+// image protocol to core ARTEX agents (one-time, idempotent) so multimodal models like Inkling-2-Mini
+// inspect vFlat-cleaned images directly before falling back to the dedicated vision model (:8093).
+func (s *Server) migratePromptsImageVFlatSelfFirstV6() {
+	const flag = "prompts_image_vflat_self_first_v6"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	const marker = "[IMAGE PIPELINE — VFLAT FIRST, SELF-VISION BEFORE FALLBACK]"
+	const addendum = `[IMAGE PIPELINE — VFLAT FIRST, SELF-VISION BEFORE FALLBACK]
+- Step 1 (Mandatory vFlat Preprocessing): Before inspecting or sending ANY image, screenshot, or scanned document to any model, ALWAYS clean/enhance it first with vFlat (vflat_scan_document via hexstrike_run; dewarp=true for photographed/skewed documents, dewarp=false for flat screenshots). Skip only if already .scanned./.vflat. or if vflat-scan is unreachable.
+- Step 2 (Self-First Multimodal Inspection): If you are a multimodal model (e.g. Inkling-2-Mini or Cyber-Tiel with mmproj), inspect the vFlat-cleaned image directly yourself FIRST. Do NOT blindly offload to the dedicated vision model (:8093).
+- Step 3 (Fallback ONLY): Call the dedicated vision model (vision_read_image / vision :8093) ONLY IF you cannot view images natively, hit a multimodal error, or need secondary OCR confirmation.`
+
+	for _, key := range []string{"planner", "worker", "pentest", "auto", "reporter"} {
+		a, err := s.m.pg.GetAgentByKey(key)
+		if err != nil || a == nil {
+			continue
+		}
+		cur, err := s.m.pg.CurrentPrompt(a.ID)
+		if err != nil || strings.TrimSpace(cur) == "" || strings.Contains(cur, marker) {
+			continue
+		}
+		_, _ = s.m.pg.ResetPromptToDefault(a.ID, strings.TrimRight(cur, "\n")+"\n\n"+addendum)
+	}
+	log.Printf("[prompts] applied Image vFlat-First + Self-Vision-Before-Fallback upgrade v6")
+}
+
 // seedProjectMalariaWebSearch enables keyless web search (ddgs fallback if
 // unset) and sets web_search=true on core pentest/orchestration agents ONCE
 // (guarded by a settings flag) so newly discovered tech stacks, WAFs, and

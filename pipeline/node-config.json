@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "updated_at": "2026-12-02T15:04:39.763474+07:00",
+  "updated_at": "2026-12-04T08:58:00.815746+07:00",
   "harnesses": {
     "qwen-code": {
       "enabled": true,
@@ -256,6 +256,20 @@
       "dsh_display_name": "OpenRouter (GLM-5.3 Cloud)",
       "sensitive_safe": false,
       "supports_vision": false
+    },
+    "inkling-2-mini-cyber-iq4-nl": {
+      "enabled": true,
+      "label": "Inkling-2-Mini-Cyber-IQ4_NL",
+      "type": "local_llama",
+      "alias": "inkling-2-mini-cyber-iq4-nl",
+      "aliases": [
+        "inkling-2-mini-cyber-iq4-nl"
+      ],
+      "port": 8094,
+      "api_base": "http://host.docker.internal:8094/v1",
+      "api_key": "sk-local",
+      "target_model": "openai/inkling-2-mini-cyber-iq4-nl",
+      "supports_vision": true
     }
   },
   "mcp_servers": {

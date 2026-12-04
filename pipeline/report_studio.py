@@ -37,6 +37,7 @@ import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
 
@@ -64,6 +65,25 @@ import assemble as report_assembler  # noqa: E402
 
 _REPORT_LOCK = threading.RLock()
 _JOBS: dict[str, dict[str, Any]] = {}
+_CANCELLED_JOBS: set[str] = set()
+_DOSSIER_MEM_CACHE: dict[tuple[int, str, str], tuple[float, dict[str, Any]]] = {}
+_DOSSIER_CACHE_LOCK = threading.Lock()
+
+
+def invalidate_dossier_cache(task_id: int = 0) -> None:
+    with _DOSSIER_CACHE_LOCK:
+        if task_id <= 0:
+            _DOSSIER_MEM_CACHE.clear()
+        else:
+            for k in [k for k in _DOSSIER_MEM_CACHE if k[0] == int(task_id)]:
+                _DOSSIER_MEM_CACHE.pop(k, None)
+    if task_id > 0:
+        try:
+            disk_p = REPORTS_OUT_DIR / f"task_{int(task_id)}" / "_dossier_cache.json"
+            if disk_p.is_file():
+                disk_p.unlink()
+        except OSError:
+            pass
 JOBS_STATE_FILE = REPORTS_OUT_DIR / "_jobs.json"
 
 
@@ -2310,7 +2330,11 @@ def enrich_cves(cve_ids: list[str], vex_by_cve: Optional[dict[str, dict[str, str
 
     need_mcp = [
         c for c in clean_ids
-        if c in need_epss or not (cache.get(c) or {}).get("summary")
+        if c in need_epss
+        or (
+            not (cache.get(c) or {}).get("summary")
+            and (now - float((cache.get(c) or {}).get("mcp_checked_at", 0))) >= 3600
+        )
     ]
     dirty_cache = False
 
@@ -2318,7 +2342,7 @@ def enrich_cves(cve_ids: list[str], vex_by_cve: Optional[dict[str, dict[str, str
         try:
             url = "https://api.first.org/data/v1/epss?cve=" + ",".join(need_epss[:25])
             req = urllib.request.Request(url, headers={"User-Agent": "Project-Malaria-ReportStudio/1.0"})
-            with urllib.request.urlopen(req, timeout=7) as resp:
+            with urllib.request.urlopen(req, timeout=5) as resp:
                 epss_data = json.loads(resp.read().decode("utf-8", errors="replace"))
             for row in epss_data.get("data") or []:
                 cid = str(row.get("cve") or "").upper().strip()
@@ -2332,15 +2356,20 @@ def enrich_cves(cve_ids: list[str], vex_by_cve: Optional[dict[str, dict[str, str
         except Exception:
             pass
 
-    for cid in need_mcp[:16]:
-        mcp_info = _call_cve_mcp_lookup(cid)
-        entry = cache.get(cid) or {}
-        for k in ("cvss", "cvss_severity", "vector", "published", "cwe", "mitre_techniques", "summary", "cisa_adp", "intel_sources"):
-            if mcp_info.get(k) not in (None, "", []):
-                entry[k] = mcp_info[k]
-        entry["cached_at"] = now
-        cache[cid] = entry
-        dirty_cache = True
+    mcp_targets = need_mcp[:16]
+    if mcp_targets:
+        with ThreadPoolExecutor(max_workers=min(6, len(mcp_targets))) as pool:
+            mcp_results = list(pool.map(_call_cve_mcp_lookup, mcp_targets))
+        for cid, mcp_info in zip(mcp_targets, mcp_results):
+            entry = cache.get(cid) or {}
+            if isinstance(mcp_info, dict):
+                for k in ("cvss", "cvss_severity", "vector", "published", "cwe", "mitre_techniques", "summary", "cisa_adp", "intel_sources"):
+                    if mcp_info.get(k) not in (None, "", []):
+                        entry[k] = mcp_info[k]
+            entry["cached_at"] = now
+            entry["mcp_checked_at"] = now
+            cache[cid] = entry
+            dirty_cache = True
 
     if dirty_cache:
         _save_json_cache(CVE_CACHE_FILE, cache)
@@ -2415,23 +2444,76 @@ def enrich_cves_endpoint(body: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "items": enrich_cves([str(x) for x in raw_cves], vex_map)}
 
 
-def harvest_task_dossier(task_id: int = 0, workspace_path: str = "", extra_notes: str = "") -> dict[str, Any]:
-    briefing = _call_artex_mcp("get_shared_briefing", {"task_id": int(task_id or 0), "max_turns": 16}) or {}
+def harvest_task_dossier(
+    task_id: int = 0,
+    workspace_path: str = "",
+    extra_notes: str = "",
+    force_refresh: bool = False,
+    ttl_sec: float = 25.0,
+) -> dict[str, Any]:
+    norm_tid = int(task_id or 0)
+    norm_ws = (workspace_path or "").strip()
+    norm_notes = (extra_notes or "").strip()
+    cache_key = (norm_tid, norm_ws, norm_notes)
+    now_mono = time.monotonic()
+
+    if not force_refresh and norm_tid > 0:
+        with _DOSSIER_CACHE_LOCK:
+            cached_entry = _DOSSIER_MEM_CACHE.get(cache_key)
+        if cached_entry and (now_mono - cached_entry[0]) <= ttl_sec:
+            return cached_entry[1]
+        if not norm_ws and not norm_notes:
+            disk_cache = REPORTS_OUT_DIR / f"task_{norm_tid}" / "_dossier_cache.json"
+            if disk_cache.is_file():
+                try:
+                    age = time.time() - disk_cache.stat().st_mtime
+                    if age <= ttl_sec:
+                        loaded = json.loads(disk_cache.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict) and loaded.get("task_id"):
+                            with _DOSSIER_CACHE_LOCK:
+                                _DOSSIER_MEM_CACHE[cache_key] = (now_mono, loaded)
+                            return loaded
+                except Exception:
+                    pass
+
+    briefing = _call_artex_mcp("get_shared_briefing", {"task_id": norm_tid, "max_turns": 16}, timeout=6) or {}
     if isinstance(briefing, str):
         briefing = {"briefing_markdown": briefing}
 
     resolved_tid = int(task_id or briefing.get("task_id") or 0)
     resolved_ws = workspace_path or str(briefing.get("workspace_path") or "")
 
-    assets = _call_artex_mcp("list_assets", {"task_id": resolved_tid, "limit": 80}) if resolved_tid > 0 else []
-    findings = _call_artex_mcp("list_task_findings", {"task_id": resolved_tid}) if resolved_tid > 0 else []
-    facts = _call_artex_mcp("list_facts", {"task_id": resolved_tid, "limit": 50}) if resolved_tid > 0 else []
-    goals = _call_artex_mcp("list_goals", {"task_id": resolved_tid}) if resolved_tid > 0 else []
-    chat_hist = _call_artex_mcp("get_chat_history", {"task_id": resolved_tid, "limit": 20}) if resolved_tid > 0 else {}
-
-    # Enterprise Governance data: Cross-Run Correlation, FixGroups, Control-Plane Quality Gate, VEX
-    corr_resp = _call_artex_mcp("correlate_task_findings", {"task_id": str(resolved_tid)}) if resolved_tid > 0 else None
-    gate_resp = _call_artex_mcp("evaluate_quality_gate", {"task_id": str(resolved_tid)}) if resolved_tid > 0 else None
+    if resolved_tid > 0:
+        rpc_specs = {
+            "assets": ("list_assets", {"task_id": resolved_tid, "limit": 80}),
+            "findings": ("list_task_findings", {"task_id": resolved_tid}),
+            "facts": ("list_facts", {"task_id": resolved_tid, "limit": 50}),
+            "goals": ("list_goals", {"task_id": resolved_tid}),
+            "chat_hist": ("get_chat_history", {"task_id": resolved_tid, "limit": 20}),
+            "corr_resp": ("correlate_task_findings", {"task_id": str(resolved_tid)}),
+            "gate_resp": ("evaluate_quality_gate", {"task_id": str(resolved_tid)}),
+        }
+        rpc_out: dict[str, Any] = {}
+        with ThreadPoolExecutor(max_workers=7) as pool:
+            futs = {
+                k: pool.submit(_call_artex_mcp, tool_n, args_d, 6)
+                for k, (tool_n, args_d) in rpc_specs.items()
+            }
+            for k, fut in futs.items():
+                try:
+                    rpc_out[k] = fut.result()
+                except Exception:
+                    rpc_out[k] = None
+        assets = rpc_out.get("assets") or []
+        findings = rpc_out.get("findings") or []
+        facts = rpc_out.get("facts") or []
+        goals = rpc_out.get("goals") or []
+        chat_hist = rpc_out.get("chat_hist") or {}
+        corr_resp = rpc_out.get("corr_resp")
+        gate_resp = rpc_out.get("gate_resp")
+    else:
+        assets, findings, facts, goals = [], [], [], []
+        chat_hist, corr_resp, gate_resp = {}, None, None
     correlation = (corr_resp or {}).get("correlation") if isinstance(corr_resp, dict) else None
     fix_groups = (corr_resp or {}).get("fix_groups") if isinstance(corr_resp, dict) else []
     ent_findings = (corr_resp or {}).get("findings") if isinstance(corr_resp, dict) else []
@@ -2482,6 +2564,7 @@ def harvest_task_dossier(task_id: int = 0, workspace_path: str = "", extra_notes
 
     detailed_findings = []
     if isinstance(findings, list):
+        kept_findings: list[tuple[dict[str, Any], Any, Any, dict[str, Any], Any]] = []
         for f in findings[:16]:
             if not isinstance(f, dict):
                 continue
@@ -2507,8 +2590,25 @@ def harvest_task_dossier(task_id: int = 0, workspace_path: str = "", extra_notes
                     "triggered_codes": (sv.get("deterministic") or {}).get("triggered_codes") or [],
                 })
                 continue
-            detail = _call_artex_mcp("get_task_node_detail", {"task_id": resolved_tid, "id": int(nid)}) if (resolved_tid > 0 and nid) else None
-            traffic = _call_artex_mcp("get_finding_traffic", {"finding_id": int(fid or nid or 0), "limit": 2}) if (fid or nid) else None
+            kept_findings.append((f, nid, fid, ef, sv))
+
+        detail_futs: dict[int, Any] = {}
+        traffic_futs: dict[int, Any] = {}
+        if kept_findings:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for idx_k, (_f, nid, fid, _ef, _sv) in enumerate(kept_findings):
+                    if resolved_tid > 0 and nid:
+                        detail_futs[idx_k] = pool.submit(_call_artex_mcp, "get_task_node_detail", {"task_id": resolved_tid, "id": int(nid)}, 5)
+                    if fid or nid:
+                        traffic_futs[idx_k] = pool.submit(_call_artex_mcp, "get_finding_traffic", {"finding_id": int(fid or nid or 0), "limit": 2}, 5)
+                details_resolved = {k: fut.result() for k, fut in detail_futs.items()}
+                traffics_resolved = {k: fut.result() for k, fut in traffic_futs.items()}
+        else:
+            details_resolved, traffics_resolved = {}, {}
+
+        for idx_k, (f, nid, fid, ef, sv) in enumerate(kept_findings):
+            detail = details_resolved.get(idx_k)
+            traffic = traffics_resolved.get(idx_k)
             merged_f = dict(f)
             if isinstance(sv, dict):
                 merged_f["skeptical_verdict"] = sv
@@ -2547,22 +2647,31 @@ def harvest_task_dossier(task_id: int = 0, workspace_path: str = "", extra_notes
 
     ws_snapshot = _harvest_workspace_files(resolved_ws) if resolved_ws else {"path": "", "files": []}
 
-    # Expand truncated technical facts via get_task_node_detail so we have full hosts, paths, and raw evidence
+    # Expand truncated technical facts via get_task_node_detail in parallel
     expanded_facts: list[dict[str, Any]] = []
     if isinstance(facts, list):
-        for idx_f, fc in enumerate(facts[:20]):
-            if not isinstance(fc, dict):
-                continue
+        fact_slice = [fc for fc in facts[:20] if isinstance(fc, dict)]
+        fact_futs: dict[int, Any] = {}
+        if resolved_tid > 0 and fact_slice:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for idx_f, fc in enumerate(fact_slice):
+                    fid_node = fc.get("id")
+                    full_txt = str(fc.get("detail") or fc.get("summary") or "")
+                    if idx_f < 12 and fid_node and (fc.get("summary_truncated") or len(full_txt) < 220):
+                        fact_futs[idx_f] = pool.submit(_call_artex_mcp, "get_task_node_detail", {"task_id": resolved_tid, "id": int(fid_node)}, 5)
+                fact_resolved = {k: fut.result() for k, fut in fact_futs.items()}
+        else:
+            fact_resolved = {}
+
+        for idx_f, fc in enumerate(fact_slice):
             fc_copy = dict(fc)
-            fid_node = fc.get("id")
             full_txt = str(fc.get("detail") or fc.get("summary") or "")
-            if idx_f < 12 and resolved_tid > 0 and fid_node and (fc.get("summary_truncated") or len(full_txt) < 220):
-                nd = _call_artex_mcp("get_task_node_detail", {"task_id": resolved_tid, "id": int(fid_node)})
-                if isinstance(nd, dict):
-                    pl = nd.get("payload") if isinstance(nd.get("payload"), dict) else {}
-                    full_txt = str(pl.get("detail") or pl.get("summary") or nd.get("detail") or full_txt)
-                elif isinstance(nd, str) and len(nd) > len(full_txt):
-                    full_txt = nd
+            nd = fact_resolved.get(idx_f)
+            if isinstance(nd, dict):
+                pl = nd.get("payload") if isinstance(nd.get("payload"), dict) else {}
+                full_txt = str(pl.get("detail") or pl.get("summary") or nd.get("detail") or full_txt)
+            elif isinstance(nd, str) and len(nd) > len(full_txt):
+                full_txt = nd
             fc_copy["full_detail"] = full_txt[:3000]
             expanded_facts.append(fc_copy)
 
@@ -2912,7 +3021,7 @@ def harvest_task_dossier(task_id: int = 0, workspace_path: str = "", extra_notes
     except Exception:
         compliance_summary = None
 
-    return {
+    result_dossier = {
         "task_id": resolved_tid,
         "task_title": str(briefing.get("task_description") or briefing.get("task_title") or f"Assessment Task #{resolved_tid}"),
         "task_target": str(briefing.get("target") or briefing.get("task_target") or ""),
@@ -2938,12 +3047,29 @@ def harvest_task_dossier(task_id: int = 0, workspace_path: str = "", extra_notes
         "extra_notes": (extra_notes or "").strip(),
     }
 
+    if resolved_tid > 0:
+        with _DOSSIER_CACHE_LOCK:
+            _DOSSIER_MEM_CACHE[cache_key] = (time.monotonic(), result_dossier)
+            if resolved_tid != norm_tid:
+                _DOSSIER_MEM_CACHE[(resolved_tid, norm_ws, norm_notes)] = (time.monotonic(), result_dossier)
+        if not norm_ws and not norm_notes:
+            try:
+                tdir = REPORTS_OUT_DIR / f"task_{resolved_tid}"
+                tdir.mkdir(parents=True, exist_ok=True)
+                (tdir / "_dossier_cache.json").write_text(
+                    json.dumps(result_dossier, ensure_ascii=False), encoding="utf-8"
+                )
+            except OSError:
+                pass
 
-def get_task_standards_mapping(task_id: int) -> dict[str, Any]:
+    return result_dossier
+
+
+def get_task_standards_mapping(task_id: int, force_refresh: bool = False) -> dict[str, Any]:
     """Fast live endpoint returning full CVE / Tech-to-CVE / CWE / OWASP / MITRE ATT&CK / EPSS / KEV mapping for a task."""
     if task_id <= 0:
         return {"ok": False, "error": "task_id is required"}
-    dossier = harvest_task_dossier(task_id=task_id)
+    dossier = harvest_task_dossier(task_id=task_id, force_refresh=force_refresh, ttl_sec=90.0)
     sm = dossier.get("standards_mapping") or {}
     return {
         "ok": True,
@@ -3053,44 +3179,69 @@ def _format_dossier_for_prompt(dossier: dict[str, Any]) -> str:
 
 def _call_litellm_json(model: str, system_prompt: str, user_prompt: str, max_tokens: int = 4096, timeout: int = 240) -> str:
     chosen_model = (model or "cyber-model").strip()
-    endpoints = [
-        ("http://127.0.0.1:4000/v1/chat/completions", "sk-local-cybertiel-master-key", chosen_model),
-        ("http://127.0.0.1:8091/v1/chat/completions", "sk-local", "exploit-specialist"),
-        ("http://127.0.0.1:8090/v1/chat/completions", "sk-local", "cybermodel"),
-    ]
+    lower_m = chosen_model.lower()
+    is_cloud = lower_m in {"nim", "or-nemo", "or-glm", "openrouter", "openai", "anthropic", "gemini"} or lower_m.startswith(("nim", "or-", "cloud-"))
+    is_nim = lower_m == "nim" or lower_m.startswith("nim-") or "nemotron" in lower_m
+    is_reasoning = is_cloud or any(k in lower_m for k in ("inkling", "nemotron", "deepseek", "r1", "qwq"))
+    effective_max_tokens = max(max_tokens, 12288) if is_reasoning else max_tokens
+
+    if is_cloud:
+        endpoints = [
+            ("http://127.0.0.1:4000/v1/chat/completions", "sk-local-cybertiel-master-key", chosen_model),
+        ]
+    else:
+        endpoints = [
+            ("http://127.0.0.1:4000/v1/chat/completions", "sk-local-cybertiel-master-key", chosen_model),
+            ("http://127.0.0.1:8091/v1/chat/completions", "sk-local", "exploit-specialist"),
+            ("http://127.0.0.1:8090/v1/chat/completions", "sk-local", "cybermodel"),
+        ]
+    max_attempts = 3 if is_cloud else 2
     last_err = ""
     for url, key, target_m in endpoints:
-        payload = {
-            "model": target_m,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            "temperature": 0.2,
-            "max_tokens": max_tokens,
-        }
-        try:
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode("utf-8"),
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {key}",
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            choices = data.get("choices") or []
-            if choices:
-                msg = choices[0].get("message") or {}
-                txt = str(msg.get("content") or "").strip()
-                if txt:
-                    return txt
-        except Exception as e:
-            last_err = str(e)
-            continue
-    raise RuntimeError(f"ไม่สามารถเรียก LLM เพื่อเขียนรายงานได้ ({last_err})")
+        for attempt in range(max_attempts):
+            payload: dict[str, Any] = {
+                "model": target_m,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": 0.2,
+                "max_tokens": effective_max_tokens,
+            }
+            # NVIDIA NIM Nemotron VL 120B can exhaust max_tokens inside reasoning_content
+            # and return empty content unless thinking is disabled for structured JSON writing.
+            if is_nim:
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
+            try:
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {key}",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                choices = data.get("choices") or []
+                if choices:
+                    c0 = choices[0]
+                    msg = c0.get("message") or {}
+                    txt = str(msg.get("content") or "").strip()
+                    if txt:
+                        return txt
+                    reasoning_txt = str(msg.get("reasoning_content") or "").strip()
+                    if reasoning_txt and '"blocks"' in reasoning_txt:
+                        return reasoning_txt
+                    last_err = f"empty content (finish_reason={c0.get('finish_reason')}, reasoning_chars={len(reasoning_txt)})"
+                else:
+                    last_err = f"empty choices: {str(data)[:180]}"
+            except Exception as e:
+                last_err = str(e)
+            if attempt + 1 < max_attempts:
+                time.sleep(2.0 * (attempt + 1))
+    raise RuntimeError(f"ไม่สามารถเรียก LLM เพื่อเขียนรายงานได้ ({last_err or 'empty response'})")
 
 
 def _extract_json_blocks(raw_text: str) -> list[dict[str, Any]]:
@@ -3824,35 +3975,42 @@ def _run_report_job(
     extra_notes: str,
     custom_title: str,
 ) -> dict[str, Any]:
+    class _JobCancelled(Exception):
+        pass
+
+    def _is_cancelled() -> bool:
+        with _REPORT_LOCK:
+            return job_id in _CANCELLED_JOBS
+
+    def _check_cancelled() -> None:
+        if _is_cancelled():
+            raise _JobCancelled()
+
     def _upd(**kwargs: Any) -> None:
         with _REPORT_LOCK:
+            if job_id in _CANCELLED_JOBS and kwargs.get("status") != "failed":
+                return
             if job_id in _JOBS:
                 _JOBS[job_id].update(kwargs)
                 _JOBS[job_id]["updated_at"] = datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat()
                 _persist_jobs_locked()
 
     try:
+        _check_cancelled()
         templates = _load_templates_index()
         tpl = next((t for t in templates if t.get("id") == template_id), None)
         if not tpl:
             tpl = next((t for t in templates if t.get("is_default")), templates[0])
 
         if task_id > 0:
-            _upd(status="running", stage="กำลังคัดกรอง False Positive ด้วย Skeptical Anti-FP Gate + Q-Learning Memory...")
+            _upd(status="running", stage="Skeptical Anti-FP Gate: กำลังตรวจสอบหลักฐานและคัดกรอง False Positive อัตโนมัติก่อนสร้างรายงาน...")
             try:
                 import bugtrace_upgrades as _btu
                 _btu.auto_judge_task_findings(task_id=task_id, use_llm=True, force=False)
             except Exception:
                 pass
 
-        if task_id > 0:
-            _upd(status="running", stage="Skeptical Anti-FP Gate: กำลังตรวจสอบหลักฐานและคัดกรอง False Positive อัตโนมัติก่อนสร้างรายงาน...")
-            try:
-                import bugtrace_upgrades as _btu
-                _btu.auto_judge_task_findings(task_id, use_llm=True, force=False)
-            except Exception:
-                pass
-
+        _check_cancelled()
         _upd(status="running", stage="กำลังดึงหลักฐาน ข้อค้นพบ และโครงสร้างไฟล์จากภารกิจ (Harvesting Dossier)...")
         dossier = harvest_task_dossier(task_id=task_id, workspace_path=workspace_path, extra_notes=extra_notes)
         resolved_tid = int(dossier.get("task_id") or task_id or 0)
@@ -3873,8 +4031,11 @@ def _run_report_job(
 
         all_blocks: list[dict[str, Any]] = []
         gate_repairs = 0
+        section_warnings: list[str] = []
+        llm_ok_sections = 0
 
         for idx, sec in enumerate(sections):
+            _check_cancelled()
             sec_title = str(sec.get("title") or f"{idx + 1}. หัวข้อการตรวจสอบ")
             _upd(
                 stage=f"กำลังเขียนหัวข้อที่ {idx + 1}/{len(sections)}: {sec_title}",
@@ -3896,8 +4057,20 @@ def _run_report_job(
                 "จงเขียน JSON `{\"blocks\": [...]}` ของหัวข้อนี้ให้ละเอียดและครบทุกหัวข้อย่อยและตารางเดี๋ยวนี้:"
             )
 
-            raw_resp = _call_litellm_json(model=model, system_prompt=sys_prompt, user_prompt=sec_user_prompt, max_tokens=4096)
-            sec_blocks = _normalize_blocks(_extract_json_blocks(raw_resp), sec_title)
+            try:
+                raw_resp = _call_litellm_json(model=model, system_prompt=sys_prompt, user_prompt=sec_user_prompt, max_tokens=4096)
+                _check_cancelled()
+                sec_blocks = _normalize_blocks(_extract_json_blocks(raw_resp), sec_title)
+                if sec_blocks:
+                    llm_ok_sections += 1
+            except _JobCancelled:
+                raise
+            except Exception as sec_err:
+                if idx == 0 and len(sections) == 1:
+                    raise
+                sec_blocks = []
+                section_warnings.append(f"หัวข้อที่ {idx + 1} ({sec_title}): ใช้ข้อมูลสรุปจาก Dossier แทนเนื่องจาก LLM ตอบไม่สมบูรณ์ ({sec_err})")
+
             missing = _validate_section_blocks(sec_blocks, sec, dossier)
 
             if missing:
@@ -3922,6 +4095,10 @@ def _run_report_job(
             all_blocks.extend(sec_blocks)
             _upd(completed_sections=idx + 1)
 
+        if sections and llm_ok_sections == 0 and section_warnings:
+            raise RuntimeError(section_warnings[0])
+
+        _check_cancelled()
         _upd(stage="กำลังดึงภาพหลักฐานอัตโนมัติ (pull_image) มาแปะตามตำแหน่งในรายงาน...")
         all_blocks, pull_stats = pull_images_into_blocks(
             all_blocks,
@@ -3969,6 +4146,7 @@ def _run_report_job(
             template=docx_shell,
             evidence_dir=str(EVIDENCE_DIR),
         )
+        warnings = list(section_warnings) + list(warnings or [])
         md_content = _render_markdown_from_spec(spec)
         md_path.write_text(md_content, encoding="utf-8")
 
@@ -4003,12 +4181,41 @@ def _run_report_job(
         }
         meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
+        _check_cancelled()
         _upd(status="completed", stage="สร้างรายงานฉบับสมบูรณ์พร้อมดาวน์โหลดแล้ว", report=meta)
         return {"ok": True, "job_id": job_id, "report": meta, "markdown": md_content}
 
+    except _JobCancelled:
+        _upd(status="failed", stage="ยกเลิกการสร้างรายงานแล้ว", error="cancelled_by_user")
+        return {"ok": False, "job_id": job_id, "cancelled": True, "error": "cancelled_by_user"}
     except Exception as e:
+        if _is_cancelled():
+            _upd(status="failed", stage="ยกเลิกการสร้างรายงานแล้ว", error="cancelled_by_user")
+            return {"ok": False, "job_id": job_id, "cancelled": True, "error": "cancelled_by_user"}
         _upd(status="failed", stage=f"เกิดข้อผิดพลาด: {e}", error=str(e))
         return {"ok": False, "job_id": job_id, "error": str(e)}
+
+
+def cancel_report_job(job_id: str = "", task_id: int = 0) -> dict[str, Any]:
+    cancelled_ids: list[str] = []
+    now_iso = datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat()
+    with _REPORT_LOCK:
+        for jid, j in _JOBS.items():
+            if j.get("status") not in ("queued", "running"):
+                continue
+            if job_id and jid != job_id:
+                continue
+            if not job_id and task_id > 0 and int(j.get("task_id") or 0) != task_id:
+                continue
+            _CANCELLED_JOBS.add(jid)
+            j["status"] = "failed"
+            j["error"] = "cancelled_by_user"
+            j["stage"] = "ยกเลิกการสร้างรายงานแล้ว"
+            j["updated_at"] = now_iso
+            cancelled_ids.append(jid)
+        if cancelled_ids:
+            _persist_jobs_locked()
+    return {"ok": True, "cancelled_ids": cancelled_ids}
 
 
 def generate_report(body: dict[str, Any]) -> dict[str, Any]:

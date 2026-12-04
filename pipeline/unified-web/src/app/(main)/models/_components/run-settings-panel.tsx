@@ -123,6 +123,10 @@ export function RunSettingsPanel({
   const [advancedOpen, setAdvancedOpen] = React.useState(true);
   const [cmdOpen, setCmdOpen] = React.useState(false);
   const [dirty, setDirty] = React.useState(false);
+  const dirtyRef = React.useRef(false);
+  dirtyRef.current = dirty;
+  const lastSlotIdRef = React.useRef<string>(slot.id);
+  const lastSlotConfigSigRef = React.useRef<string>("");
   const [busyAction, setBusyAction] = React.useState<string | null>(null);
   const [presetName, setPresetName] = React.useState("");
   const [logs, setLogs] = React.useState<LogsResponse | null>(null);
@@ -132,21 +136,44 @@ export function RunSettingsPanel({
   const [aliasesText, setAliasesText] = React.useState(() => (slot.aliases ?? []).join(", "));
   const [extraGgufs, setExtraGgufs] = React.useState<Record<string, GGUFInfo>>({});
   const [browserTarget, setBrowserTarget] = React.useState<{
-    field: "model_path" | "binary" | "mmproj_path" | "draft_model_path";
+    field: "model_path" | "binary" | "mmproj_path" | "draft_model_path" | "lora_path";
     title: string;
     filterMode: FileBrowserFilter;
     initialPath: string;
   } | null>(null);
 
-  React.useEffect(() => {
-    setDraft(slot);
-    setAliasesText((slot.aliases ?? []).join(", "));
-    setDirty(false);
-    setTestResult(null);
+  // Build a signature of persisted slot config fields (excluding volatile `live` telemetry)
+  // so 5-second background polling never resets the user's unsaved form edits or test results.
+  const slotConfigSig = React.useMemo(() => {
+    const { live: _live, ...rest } = slot;
+    return JSON.stringify(rest);
   }, [slot]);
+
+  React.useEffect(() => {
+    const slotSwitched = slot.id !== lastSlotIdRef.current;
+    if (slotSwitched) {
+      lastSlotIdRef.current = slot.id;
+      lastSlotConfigSigRef.current = slotConfigSig;
+      dirtyRef.current = false;
+      setDraft(slot);
+      setAliasesText((slot.aliases ?? []).join(", "));
+      setDirty(false);
+      setTestResult(null);
+      return;
+    }
+    if (dirtyRef.current) {
+      return;
+    }
+    if (slotConfigSig !== lastSlotConfigSigRef.current) {
+      lastSlotConfigSigRef.current = slotConfigSig;
+      setDraft(slot);
+      setAliasesText((slot.aliases ?? []).join(", "));
+    }
+  }, [slot, slotConfigSig]);
 
   const patch = React.useCallback((partial: Partial<SlotConfig>) => {
     setDraft((prev) => ({ ...prev, ...partial }));
+    dirtyRef.current = true;
     setDirty(true);
   }, []);
 
@@ -177,6 +204,7 @@ export function RunSettingsPanel({
   const modelFiles = React.useMemo(() => allGgufs.filter((g) => g.kind === "model"), [allGgufs]);
   const mmprojFiles = React.useMemo(() => allGgufs.filter((g) => g.kind === "mmproj"), [allGgufs]);
   const drafterFiles = React.useMemo(() => allGgufs.filter((g) => g.kind === "drafter"), [allGgufs]);
+  const loraFiles = React.useMemo(() => allGgufs.filter((g) => g.kind === "lora"), [allGgufs]);
 
   const memEst = React.useMemo(() => estimateClientMemory(draft, allGgufs), [draft, allGgufs]);
   const activeMeta = React.useMemo(
@@ -269,6 +297,7 @@ export function RunSettingsPanel({
         body: { id: slot.id, config: draft },
       });
       if (!res.ok) throw new Error(res.error || "Save failed");
+      dirtyRef.current = false;
       setDirty(false);
       // Always keep ARTEX Agent compaction window locked to this Local Slot's Context Length
       await syncLinkedProfilesContext(draft.ctx_size, true);
@@ -350,6 +379,10 @@ export function RunSettingsPanel({
       if (!res.ok) throw new Error(res.error || "Preset failed");
       toast.success(`Preset "${name.trim()}": ${action} สำเร็จ`);
       if (action === "save") setPresetName("");
+      if (action === "apply") {
+        dirtyRef.current = false;
+        setDirty(false);
+      }
       await onReloadState();
     } catch (e) {
       toast.error((e as Error).message);
@@ -861,6 +894,100 @@ export function RunSettingsPanel({
                   )}
                 </div>
               </div>
+
+              {/* LoRA Adapter (.gguf) */}
+              <div className="grid min-w-0 gap-2 rounded-lg border bg-muted/20 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Label className="text-xs">LoRA Adapter (--lora · .gguf)</Label>
+                  {draft.lora_path ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7 gap-1.5 bg-background px-2.5 text-xs shadow-xs hover:border-destructive/50 hover:bg-destructive/5 hover:text-destructive"
+                      onClick={() => patch({ lora_path: "", lora_scale: null })}
+                    >
+                      <Trash2Icon className="size-3.5" />
+                      ถอด Adapter
+                    </Button>
+                  ) : null}
+                </div>
+                <div className="grid min-w-0 gap-2 md:grid-cols-[1fr_110px]">
+                  <div className="grid min-w-0 gap-1.5">
+                    {loraFiles.length > 0 && (
+                      <Select
+                        value={
+                          loraFiles.some(
+                            (g) => g.display_path === draft.lora_path || g.path === draft.lora_path,
+                          )
+                            ? (draft.lora_path || "__none__")
+                            : "__none__"
+                        }
+                        onValueChange={(v) => {
+                          if (v === "__none__") {
+                            patch({ lora_path: "" });
+                          } else {
+                            patch({ lora_path: v, lora_scale: draft.lora_scale ?? 1.0 });
+                          }
+                        }}
+                      >
+                        <SelectTrigger className="h-8 w-full min-w-0 text-xs">
+                          <SelectValue placeholder="เลือกไฟล์ LoRA Adapter (.gguf)..." />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__none__">(ไม่ใช้ LoRA Adapter)</SelectItem>
+                          {loraFiles.map((g) => (
+                            <SelectItem key={g.path} value={g.display_path || g.path}>
+                              {g.name} ({Math.max(1, Math.round((g.size_bytes || 0) / (1024 * 1024)))} MB)
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    )}
+                    <div className="flex items-center gap-1.5">
+                      <Input
+                        value={draft.lora_path || ""}
+                        onChange={(e) => patch({ lora_path: e.target.value })}
+                        placeholder="/Users/.../adapter-lora.gguf (เว้นว่าง = ไม่ใช้)"
+                        className="h-8 flex-1 font-mono text-xs"
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-8 shrink-0 text-xs"
+                        onClick={() =>
+                          setBrowserTarget({
+                            field: "lora_path",
+                            title: "เลือกไฟล์ LoRA Adapter (.gguf)",
+                            filterMode: ".gguf",
+                            initialPath: draft.lora_path || draft.model_path,
+                          })
+                        }
+                      >
+                        <FolderOpenIcon className="mr-1.5 size-3.5" />
+                        Browse...
+                      </Button>
+                    </div>
+                  </div>
+                  <div className="grid gap-1.5">
+                    <Label className="text-xs">Scale</Label>
+                    <Input
+                      type="number"
+                      step="0.1"
+                      min={0}
+                      max={4}
+                      placeholder="1.0"
+                      disabled={!draft.lora_path}
+                      value={draft.lora_scale ?? ""}
+                      onChange={(e) =>
+                        patch({ lora_scale: e.target.value === "" ? null : Number(e.target.value) })
+                      }
+                      className="h-8 font-mono text-xs"
+                    />
+                  </div>
+                </div>
+              </div>
             </CardContent>
           </Card>
 
@@ -1091,6 +1218,192 @@ export function RunSettingsPanel({
                         value={draft.ubatch_size}
                         onChange={(e) => patch({ ubatch_size: Math.max(0, Number(e.target.value) || 0) })}
                         className="font-mono"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <Separator />
+
+                {/* SAMPLING & ANTI-LOOP */}
+                <div className="grid gap-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-muted-foreground text-xs uppercase tracking-wider">
+                      Sampling &amp; Anti-Loop
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-6 px-2 text-[11px]"
+                        title="ตั้งค่าครบชุดสำหรับ Inkling-Cyber: 2 Parallel Slots (128K/slot) + Batch 2048/1024 + KV q8_0 + Anti-Loop Sampling"
+                        onClick={() => {
+                          patch({
+                            ctx_size: Math.max(draft.ctx_size, 262144),
+                            parallel_slots: 2,
+                            batch_size: 2048,
+                            ubatch_size: 1024,
+                            kv_cache_type: "q8_0",
+                            ctx_checkpoints: 20,
+                            speculative_mode: "off",
+                            temperature: 1.0,
+                            top_k: 0,
+                            top_p: 1.0,
+                            min_p: 0,
+                            presence_penalty: 0.25,
+                            repeat_penalty: null,
+                          });
+                          toast.info("โหลดโปรไฟล์ Inkling-Cyber (2 Slots · Batch 2048/1024 · KV q8_0 · Anti-Loop) แล้ว — กด Save & Reload เพื่อใช้งาน");
+                        }}
+                      >
+                        Inkling-Cyber
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-6 px-2 text-[11px]"
+                        onClick={() =>
+                          patch({
+                            temperature: 0.6,
+                            top_k: 20,
+                            top_p: 0.95,
+                            min_p: 0.05,
+                            presence_penalty: 0.1,
+                            repeat_penalty: null,
+                          })
+                        }
+                      >
+                        Cyber-Tiel / Qwen
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-6 px-2 text-[11px]"
+                        onClick={() =>
+                          patch({
+                            temperature: 0,
+                            top_k: 0,
+                            top_p: 1.0,
+                            min_p: 0,
+                            presence_penalty: 0,
+                            repeat_penalty: null,
+                          })
+                        }
+                      >
+                        Deterministic (0.0)
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 px-2 text-[11px] text-muted-foreground"
+                        onClick={() =>
+                          patch({
+                            temperature: null,
+                            top_k: null,
+                            top_p: null,
+                            min_p: null,
+                            presence_penalty: null,
+                            repeat_penalty: null,
+                          })
+                        }
+                      >
+                        Auto / Clear
+                      </Button>
+                    </div>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    <div className="grid gap-1.5">
+                      <Label className="text-xs">Temperature (--temp)</Label>
+                      <Input
+                        type="number"
+                        step="0.05"
+                        min={0}
+                        max={2}
+                        placeholder="Auto (e.g. 1.0)"
+                        value={draft.temperature ?? ""}
+                        onChange={(e) =>
+                          patch({ temperature: e.target.value === "" ? null : Number(e.target.value) })
+                        }
+                        className="font-mono text-xs"
+                      />
+                    </div>
+                    <div className="grid gap-1.5">
+                      <Label className="text-xs">Top-K (--top-k, 0 = off)</Label>
+                      <Input
+                        type="number"
+                        step="1"
+                        min={0}
+                        max={200}
+                        placeholder="Auto (e.g. 0)"
+                        value={draft.top_k ?? ""}
+                        onChange={(e) =>
+                          patch({ top_k: e.target.value === "" ? null : Math.max(0, Math.round(Number(e.target.value))) })
+                        }
+                        className="font-mono text-xs"
+                      />
+                    </div>
+                    <div className="grid gap-1.5">
+                      <Label className="text-xs">Top-P (--top-p)</Label>
+                      <Input
+                        type="number"
+                        step="0.05"
+                        min={0}
+                        max={1}
+                        placeholder="Auto (e.g. 1.0)"
+                        value={draft.top_p ?? ""}
+                        onChange={(e) =>
+                          patch({ top_p: e.target.value === "" ? null : Number(e.target.value) })
+                        }
+                        className="font-mono text-xs"
+                      />
+                    </div>
+                    <div className="grid gap-1.5">
+                      <Label className="text-xs">Min-P (--min-p, 0 = off)</Label>
+                      <Input
+                        type="number"
+                        step="0.01"
+                        min={0}
+                        max={1}
+                        placeholder="Auto (e.g. 0)"
+                        value={draft.min_p ?? ""}
+                        onChange={(e) =>
+                          patch({ min_p: e.target.value === "" ? null : Number(e.target.value) })
+                        }
+                        className="font-mono text-xs"
+                      />
+                    </div>
+                    <div className="grid gap-1.5">
+                      <Label className="text-xs">Presence Penalty (--presence-penalty)</Label>
+                      <Input
+                        type="number"
+                        step="0.05"
+                        min={0}
+                        max={2}
+                        placeholder="Auto (e.g. 0.25)"
+                        value={draft.presence_penalty ?? ""}
+                        onChange={(e) =>
+                          patch({ presence_penalty: e.target.value === "" ? null : Number(e.target.value) })
+                        }
+                        className="font-mono text-xs"
+                      />
+                    </div>
+                    <div className="grid gap-1.5">
+                      <Label className="text-xs">Repeat Penalty (--repeat-penalty)</Label>
+                      <Input
+                        type="number"
+                        step="0.05"
+                        min={1}
+                        max={2}
+                        placeholder="Off (e.g. 1.05)"
+                        value={draft.repeat_penalty ?? ""}
+                        onChange={(e) =>
+                          patch({ repeat_penalty: e.target.value === "" ? null : Number(e.target.value) })
+                        }
+                        className="font-mono text-xs"
                       />
                     </div>
                   </div>

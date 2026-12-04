@@ -19,6 +19,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
 
@@ -31,6 +32,16 @@ SANDBOX_PROFILE = MAC_DIR / "specialist-sandbox.sb"
 
 _STUDIO_LOCK = threading.RLock()
 _GGUF_CACHE: dict[str, tuple[float, int, dict[str, Any]]] = {}
+_LOG_TIMING_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+_GGUF_SCAN_CACHE: Optional[tuple[float, list[dict[str, Any]]]] = None
+_STATE_SNAP_CACHE: Optional[tuple[float, dict[str, Any]]] = None
+
+
+def invalidate_state_cache(clear_gguf_scan: bool = False) -> None:
+    global _STATE_SNAP_CACHE, _GGUF_SCAN_CACHE
+    _STATE_SNAP_CACHE = None
+    if clear_gguf_scan:
+        _GGUF_SCAN_CACHE = None
 
 def _default_path_if_exists(p: Path) -> str:
     return str(p) if p.exists() else ""
@@ -363,6 +374,7 @@ def _write_studio_config_unlocked(data: dict[str, Any]) -> None:
 def save_studio_config(data: dict[str, Any]) -> None:
     with _STUDIO_LOCK:
         _write_studio_config_unlocked(data)
+    invalidate_state_cache(clear_gguf_scan=True)
 
 
 # ── GGUF Binary Header Parser (stdlib struct only) ───────────────────────────
@@ -499,7 +511,9 @@ def read_gguf_metadata(path_str: str) -> dict[str, Any]:
         info["context_length"] = int(cl) if isinstance(cl, int) else None
         info["expert_count"] = int(ec) if isinstance(ec, int) else None
         info["expert_used_count"] = int(euc) if isinstance(euc, int) else None
-        if arch in ("clip", "projector"):
+        if kv.get("general.type") == "adapter" or kv.get("adapter.type") == "lora":
+            info["kind"] = "lora"
+        elif arch in ("clip", "projector"):
             info["kind"] = "mmproj"
         elif arch in ("dflash", "dspark"):
             info["kind"] = "drafter"
@@ -512,6 +526,8 @@ def _classify_gguf_kind(filename: str) -> str:
     low = filename.lower()
     if "mmproj" in low:
         return "mmproj"
+    if any(tok in low for tok in ("lora", "adapter")):
+        return "lora"
     if any(tok in low for tok in ("dspark", "dflash", "eagle")):
         return "drafter"
     return "model"
@@ -522,7 +538,11 @@ def _guess_quant_from_name(filename: str) -> str:
     return m.group(1) if m else ""
 
 
-def scan_gguf_files() -> list[dict[str, Any]]:
+def scan_gguf_files(refresh: bool = False) -> list[dict[str, Any]]:
+    global _GGUF_SCAN_CACHE
+    now_mono = time.monotonic()
+    if not refresh and _GGUF_SCAN_CACHE is not None and (now_mono - _GGUF_SCAN_CACHE[0]) <= 30.0:
+        return _GGUF_SCAN_CACHE[1]
     found: dict[str, dict[str, Any]] = {}
     studio = load_studio_config()
 
@@ -579,8 +599,9 @@ def scan_gguf_files() -> list[dict[str, Any]]:
                     _add_gguf(p)
 
     items = list(found.values())
-    kind_rank = {"model": 0, "mmproj": 1, "drafter": 2}
+    kind_rank = {"model": 0, "mmproj": 1, "drafter": 2, "lora": 3}
     items.sort(key=lambda x: (kind_rank.get(x["kind"], 9), -float(x.get("mtime", 0))))
+    _GGUF_SCAN_CACHE = (time.monotonic(), items)
     return items
 
 
@@ -913,6 +934,10 @@ def build_slot_argv(slot: dict[str, Any], include_sandbox: bool = True) -> list[
         argv.extend(["--mmproj", str(slot["mmproj_path"])])
 
     spec_mode = str(slot.get("speculative_mode") or "auto")
+    model_low = str(slot.get("model_path") or "").lower()
+    alias_low = str(slot.get("target_alias") or slot.get("alias") or slot.get("id") or "").lower()
+    is_inkling = "inkling" in model_low or "inkling" in alias_low
+
     if spec_mode == "dspark" and slot.get("draft_model_path"):
         argv.extend([
             "--model-draft", str(slot["draft_model_path"]),
@@ -921,7 +946,9 @@ def build_slot_argv(slot: dict[str, Any], include_sandbox: bool = True) -> list[
             "--spec-draft-p-min", "0",
             "-ngld", str(int(slot.get("gpu_layers") or 99)),
         ])
-    elif spec_mode == "auto":
+    elif spec_mode == "auto" and not is_inkling:
+        # Avoid --spec-default (n-gram self-speculative copy) on Inkling-2-Mini models,
+        # which can amplify verbatim repetition loops on long contexts.
         argv.append("--spec-default")
 
     argv.extend([
@@ -973,11 +1000,96 @@ def build_slot_argv(slot: dict[str, Any], include_sandbox: bool = True) -> list[
         argv.extend(["--chat-template-kwargs", json.dumps({"reasoning_effort": effort})])
 
     extra = str(slot.get("extra_args") or "").strip()
+    extra_tokens: list[str] = []
     if extra:
         try:
-            argv.extend(shlex.split(extra))
+            extra_tokens = shlex.split(extra)
         except ValueError:
-            pass
+            extra_tokens = []
+
+    existing_flags = {tok.split("=", 1)[0] for tok in extra_tokens}
+
+    lora_path = str(slot.get("lora_path") or "").strip()
+    if lora_path and Path(lora_path).is_file() and "--lora" not in existing_flags and "--lora-scaled" not in existing_flags:
+        raw_scale = slot.get("lora_scale")
+        try:
+            scale_val = float(raw_scale) if raw_scale not in (None, "") else 1.0
+        except (TypeError, ValueError):
+            scale_val = 1.0
+        if abs(scale_val - 1.0) > 1e-6:
+            argv.extend(["--lora-scaled", f"{lora_path}:{scale_val:g}"])
+            existing_flags.add("--lora-scaled")
+        else:
+            argv.extend(["--lora", lora_path])
+            existing_flags.add("--lora")
+
+    # Explicit structured Sampling & Anti-Loop fields configured from AI Models & Routing UI
+    structured_sampling = [
+        ("temperature", "--temp", float),
+        ("top_k", "--top-k", int),
+        ("top_p", "--top-p", float),
+        ("min_p", "--min-p", float),
+        ("presence_penalty", "--presence-penalty", float),
+        ("repeat_penalty", "--repeat-penalty", float),
+    ]
+    for field_key, flag, caster in structured_sampling:
+        raw_val = slot.get(field_key)
+        if raw_val is None or raw_val == "":
+            continue
+        if flag in existing_flags:
+            continue
+        try:
+            num_val = caster(raw_val)
+        except (TypeError, ValueError):
+            continue
+        argv.extend([flag, str(num_val)])
+        existing_flags.add(flag)
+
+    if is_inkling:
+        # Official Inkling-2-Mini / Inkling-2-Mini-Cyber sampling defaults when not overridden
+        # by structured sampling fields or extra_args.
+        # Include DRY sampling (allowed-length=3, window=2048) to break Inkling-2-Mini's
+        # known >70k-context looped-transformer repetition without harming normal code/JSON.
+        inkling_defaults = [
+            ("--temp", "1.0"),
+            ("--top-k", "0"),
+            ("--top-p", "1.0"),
+            ("--min-p", "0"),
+            ("--presence-penalty", "0.25"),
+            ("--dry-multiplier", "0.8"),
+            ("--dry-base", "1.75"),
+            ("--dry-allowed-length", "3"),
+            ("--dry-penalty-last-n", "2048"),
+        ]
+        for flag, val in inkling_defaults:
+            if flag not in existing_flags:
+                argv.extend([flag, val])
+                existing_flags.add(flag)
+
+    # llama-server defaults --repeat-last-n to 64 tokens, which is too short to catch
+    # multi-hundred-token reasoning + tool-call loops (~300-600 tokens per turn).
+    # Expand the penalty window to 2048 tokens whenever presence/repeat penalty is active
+    # (unless the operator explicitly set --repeat-last-n in extra_args).
+    penalty_active = False
+    for idx_arg in range(len(argv) - 1):
+        if argv[idx_arg] == "--presence-penalty":
+            try:
+                if float(argv[idx_arg + 1]) > 0.0:
+                    penalty_active = True
+            except ValueError:
+                pass
+        elif argv[idx_arg] == "--repeat-penalty":
+            try:
+                if float(argv[idx_arg + 1]) > 1.0:
+                    penalty_active = True
+            except ValueError:
+                pass
+    if penalty_active and "--repeat-last-n" not in existing_flags:
+        argv.extend(["--repeat-last-n", "2048"])
+        existing_flags.add("--repeat-last-n")
+
+    if extra_tokens:
+        argv.extend(extra_tokens)
 
     if include_sandbox and slot.get("sandbox") and SANDBOX_PROFILE.is_file() and shutil.which("sandbox-exec"):
         argv = ["sandbox-exec", "-f", str(SANDBOX_PROFILE)] + argv
@@ -1030,6 +1142,59 @@ def _probe_health(port: int) -> str:
         return "stopped"
 
 
+def _batch_listening_pids(ports: list[int]) -> dict[int, list[int]]:
+    clean_ports = sorted({int(p) for p in ports if int(p) > 0})
+    out: dict[int, list[int]] = {p: [] for p in clean_ports}
+    if not clean_ports:
+        return out
+    if shutil.which("lsof"):
+        try:
+            cmd = ["lsof", "-nP", "-sTCP:LISTEN", "-F", "pn"] + [f"-iTCP:{p}" for p in clean_ports]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=2)
+            cur_pid: Optional[int] = None
+            for ln in (res.stdout or "").splitlines():
+                if ln.startswith("p") and ln[1:].isdigit():
+                    cur_pid = int(ln[1:])
+                elif ln.startswith("n") and cur_pid is not None:
+                    m = re.search(r":(\d+)$", ln)
+                    if m:
+                        prt = int(m.group(1))
+                        if prt in out and cur_pid not in out[prt]:
+                            out[prt].append(cur_pid)
+            return out
+        except Exception:
+            pass
+    for p in clean_ports:
+        out[p] = _listening_pids(p)
+    return out
+
+
+def _batch_ps_metrics(pids: list[int]) -> dict[int, tuple[float, float, str, str]]:
+    clean_pids = sorted({int(p) for p in pids if int(p) > 0})
+    out: dict[int, tuple[float, float, str, str]] = {}
+    if not clean_pids:
+        return out
+    try:
+        res = subprocess.run(
+            ["ps", "-o", "pid=,rss=,pcpu=,etime=,command=", "-p", ",".join(str(p) for p in clean_pids)],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        for raw_ln in (res.stdout or "").splitlines():
+            parts = raw_ln.strip().split(None, 4)
+            if len(parts) >= 4 and parts[0].isdigit():
+                pid = int(parts[0])
+                rss_gib = round(int(parts[1]) / (1024 * 1024), 2)
+                cpu_pct = float(parts[2])
+                uptime = parts[3]
+                cmd_line = parts[4] if len(parts) > 4 else ""
+                out[pid] = (rss_gib, cpu_pct, uptime, cmd_line)
+    except Exception:
+        pass
+    return out
+
+
 def _parse_log_timings(log_path: Path, max_entries: int = 8) -> dict[str, Any]:
     out: dict[str, Any] = {
         "last_tg_tok_s": None,
@@ -1041,7 +1206,12 @@ def _parse_log_timings(log_path: Path, max_entries: int = 8) -> dict[str, Any]:
     if not log_path.is_file():
         return out
     try:
-        size = log_path.stat().st_size
+        st = log_path.stat()
+        size = st.st_size
+        mtime_ns = st.st_mtime_ns
+        cached = _LOG_TIMING_CACHE.get(str(log_path))
+        if cached and cached[0] == mtime_ns and cached[1] == size:
+            return cached[2]
         with open(log_path, "rb") as f:
             if size > 131072:
                 f.seek(size - 131072)
@@ -1084,32 +1254,30 @@ def _parse_log_timings(log_path: Path, max_entries: int = 8) -> dict[str, Any]:
             out["last_draft_acc"] = round(float(md.group(1)) * 100, 1)
 
     out["history"] = history[-max_entries:]
+    _LOG_TIMING_CACHE[str(log_path)] = (mtime_ns, size, out)
     return out
 
 
-def get_slot_live_info(slot: dict[str, Any]) -> dict[str, Any]:
+def get_slot_live_info(
+    slot: dict[str, Any],
+    prefetched_pids: Optional[list[int]] = None,
+    prefetched_ps: Optional[dict[int, tuple[float, float, str, str]]] = None,
+    prefetched_health: Optional[str] = None,
+) -> dict[str, Any]:
     port = int(slot.get("port") or 8090)
-    pids = _listening_pids(port)
+    pids = prefetched_pids if prefetched_pids is not None else _listening_pids(port)
     rss_gib = 0.0
     cpu_pct = 0.0
     uptime = ""
     cmd_line = ""
     if pids:
-        try:
-            res = subprocess.run(
-                ["ps", "-o", "pid=,rss=,pcpu=,etime=,command=", "-p", str(pids[0])],
-                capture_output=True, text=True, timeout=2,
-            )
-            line = (res.stdout or "").strip()
-            parts = line.split(None, 4)
-            if len(parts) >= 4:
-                rss_gib = round(int(parts[1]) / (1024 * 1024), 2)
-                cpu_pct = float(parts[2])
-                uptime = parts[3]
-                cmd_line = parts[4] if len(parts) > 4 else ""
-        except Exception:
-            pass
-    health = _probe_health(port) if pids else "stopped"
+        if prefetched_ps is not None and pids[0] in prefetched_ps:
+            rss_gib, cpu_pct, uptime, cmd_line = prefetched_ps[pids[0]]
+        else:
+            ps_map = _batch_ps_metrics([pids[0]])
+            if pids[0] in ps_map:
+                rss_gib, cpu_pct, uptime, cmd_line = ps_map[pids[0]]
+    health = prefetched_health if prefetched_health is not None else (_probe_health(port) if pids else "stopped")
     if pids and health == "stopped":
         health = "loading"
     log_path = LOGS_DIR / str(slot.get("log_file") or f"llama-{slot['id']}.log")
@@ -1201,16 +1369,41 @@ def _sync_downstream(slots: list[dict[str, Any]]) -> dict[str, Any]:
     return res
 
 
-def get_full_state() -> dict[str, Any]:
+def get_full_state(force_refresh: bool = False) -> dict[str, Any]:
+    global _STATE_SNAP_CACHE
+    now_mono = time.monotonic()
+    if not force_refresh and _STATE_SNAP_CACHE is not None and (now_mono - _STATE_SNAP_CACHE[0]) <= 1.5:
+        return _STATE_SNAP_CACHE[1]
+
     import control_plane
 
     studio = load_studio_config()
     node_cfg = control_plane.load_node_config()
+    raw_slots = studio.get("slots", [])
+    ports = [int(s.get("port") or 8090) for s in raw_slots]
+    pids_by_port = _batch_listening_pids(ports)
+    primary_pids = [plist[0] for plist in pids_by_port.values() if plist]
+    ps_by_pid = _batch_ps_metrics(primary_pids)
+
+    active_ports = [p for p, plist in pids_by_port.items() if plist]
+    health_by_port: dict[int, str] = {}
+    if active_ports:
+        with ThreadPoolExecutor(max_workers=min(8, len(active_ports))) as pool:
+            for p, h in zip(active_ports, pool.map(_probe_health, active_ports)):
+                health_by_port[p] = h
+
     slots_out = []
     total_live_rss = 0.0
     total_est_gib = 0.0
-    for s in studio.get("slots", []):
-        live = get_slot_live_info(s)
+    for s in raw_slots:
+        p = int(s.get("port") or 8090)
+        plist = pids_by_port.get(p) or []
+        live = get_slot_live_info(
+            s,
+            prefetched_pids=plist,
+            prefetched_ps=ps_by_pid,
+            prefetched_health=health_by_port.get(p, "stopped") if plist else "stopped",
+        )
         total_live_rss += live["rss_gib"]
         if live["status"] in ("running", "loading"):
             total_est_gib += live["memory_estimate"]["total_gib"]
@@ -1236,7 +1429,7 @@ def get_full_state() -> dict[str, Any]:
             })
 
     total_ram = get_total_ram_gib()
-    return {
+    snap = {
         "ok": True,
         "system": {
             "total_ram_gib": total_ram,
@@ -1250,6 +1443,8 @@ def get_full_state() -> dict[str, Any]:
         "harnesses": node_cfg.get("harnesses") or {},
         "gateway": node_cfg.get("gateway") or {},
     }
+    _STATE_SNAP_CACHE = (time.monotonic(), snap)
+    return snap
 
 
 def _env_file_has_key(env_name: str) -> bool:
@@ -1275,6 +1470,8 @@ _EDITABLE_SLOT_FIELDS = {
     "model_path",
     "mmproj_enabled",
     "mmproj_path",
+    "lora_path",
+    "lora_scale",
     "ctx_size",
     "gpu_layers",
     "kv_cache_type",
@@ -1294,11 +1491,20 @@ _EDITABLE_SLOT_FIELDS = {
     "flash_attn",
     "sandbox",
     "n_predict",
+    "temperature",
+    "top_k",
+    "top_p",
+    "min_p",
+    "presence_penalty",
+    "repeat_penalty",
     "extra_args",
     "alias",
     "target_alias",
     "aliases",
 }
+
+_SAMPLING_FLOAT_FIELDS = {"temperature", "top_p", "min_p", "presence_penalty", "repeat_penalty", "lora_scale"}
+_SAMPLING_INT_FIELDS = {"top_k"}
 
 
 def _normalize_aliases(val: Any) -> list[str]:
@@ -1331,6 +1537,22 @@ def save_slot(slot_id: str, patch: dict[str, Any]) -> dict[str, Any]:
                 continue
             if k == "aliases":
                 target[k] = _normalize_aliases(v)
+            elif k in _SAMPLING_FLOAT_FIELDS:
+                if v is None or str(v).strip() == "":
+                    target[k] = None
+                else:
+                    try:
+                        target[k] = float(v)
+                    except (TypeError, ValueError):
+                        target[k] = None
+            elif k in _SAMPLING_INT_FIELDS:
+                if v is None or str(v).strip() == "":
+                    target[k] = None
+                else:
+                    try:
+                        target[k] = int(float(v))
+                    except (TypeError, ValueError):
+                        target[k] = None
             else:
                 target[k] = v
 
@@ -1413,6 +1635,13 @@ def create_slot(payload: dict[str, Any]) -> dict[str, Any]:
         mmproj_path = str((payload or {}).get("mmproj_path") or "").strip()
         mmproj_enabled = bool((payload or {}).get("mmproj_enabled", bool(mmproj_path)))
 
+        is_inkling_new = "inkling" in f"{model_path} {label} {alias}".lower()
+        default_ctx = 262144 if is_inkling_new else 32768
+        default_np = 2 if is_inkling_new else 1
+        default_b = 2048 if is_inkling_new else 512
+        default_ub = 1024 if is_inkling_new else 256
+        default_ckpt = 20 if is_inkling_new else 8
+
         new_slot: dict[str, Any] = {
             "id": slot_id,
             "node_config_key": slot_id,
@@ -1429,27 +1658,39 @@ def create_slot(payload: dict[str, Any]) -> dict[str, Any]:
             "model_path": model_path,
             "mmproj_enabled": mmproj_enabled,
             "mmproj_path": mmproj_path,
-            "ctx_size": max(2048, int((payload or {}).get("ctx_size") or 32768)),
+            "ctx_size": max(2048, int((payload or {}).get("ctx_size") or default_ctx)),
             "gpu_layers": int((payload or {}).get("gpu_layers") if (payload or {}).get("gpu_layers") is not None else 99),
             "kv_cache_type": str((payload or {}).get("kv_cache_type") or "q8_0"),
             "speculative_mode": str((payload or {}).get("speculative_mode") or "off"),
             "draft_model_path": str((payload or {}).get("draft_model_path") or "").strip(),
             "draft_n_max": int((payload or {}).get("draft_n_max") or 2),
-            "parallel_slots": max(1, int((payload or {}).get("parallel_slots") or 1)),
-            "batch_size": max(64, int((payload or {}).get("batch_size") or 512)),
-            "ubatch_size": max(64, int((payload or {}).get("ubatch_size") or 256)),
+            "parallel_slots": max(1, int((payload or {}).get("parallel_slots") or default_np)),
+            "batch_size": max(64, int((payload or {}).get("batch_size") or default_b)),
+            "ubatch_size": max(64, int((payload or {}).get("ubatch_size") or default_ub)),
             "threads": max(1, int((payload or {}).get("threads") or 6)),
             "threads_batch": max(1, int((payload or {}).get("threads_batch") or 8)),
-            "reasoning_effort": str((payload or {}).get("reasoning_effort") or "").strip(),
+            "reasoning_effort": str((payload or {}).get("reasoning_effort") or ("medium" if is_inkling_new else "")).strip(),
             "reasoning_preserve": bool((payload or {}).get("reasoning_preserve", False)),
             "reasoning_budget": int((payload or {}).get("reasoning_budget") if (payload or {}).get("reasoning_budget") is not None else -1),
-            "ctx_checkpoints": int((payload or {}).get("ctx_checkpoints") or 8),
+            "ctx_checkpoints": int((payload or {}).get("ctx_checkpoints") or default_ckpt),
             "context_shift": bool((payload or {}).get("context_shift", False)),
             "flash_attn": bool((payload or {}).get("flash_attn", True)),
             "sandbox": bool((payload or {}).get("sandbox", False)),
-            "n_predict": int((payload or {}).get("n_predict") or 4096),
+            "n_predict": int((payload or {}).get("n_predict") or (-1 if is_inkling_new else 4096)),
             "extra_args": str((payload or {}).get("extra_args") or "").strip(),
             "presets": {},
+            **(
+                {
+                    "temperature": 1.0,
+                    "top_k": 0,
+                    "top_p": 1.0,
+                    "min_p": 0.0,
+                    "presence_penalty": 0.25,
+                    "repeat_penalty": None,
+                }
+                if is_inkling_new
+                else {}
+            ),
         }
 
         for pkey in ("model_path", "mmproj_path", "draft_model_path"):
@@ -1535,6 +1776,14 @@ def slot_preset(slot_id: str, action: str, name: str, config: Optional[dict[str,
     return {"ok": False, "error": f"Unknown preset action: {action}"}
 
 
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
 def _stop_port(port: int) -> list[int]:
     pids = _listening_pids(port)
     if not pids:
@@ -1544,16 +1793,18 @@ def _stop_port(port: int) -> list[int]:
             os.kill(pid, 15)
         except OSError:
             pass
-    for _ in range(12):
-        if not _listening_pids(port):
+    for _ in range(14):
+        if not _listening_pids(port) and not any(_pid_alive(p) for p in pids):
+            invalidate_state_cache()
             return pids
         time.sleep(0.25)
-    for pid in _listening_pids(port):
+    for pid in set(pids) | set(_listening_pids(port)):
         try:
             os.kill(pid, 9)
         except OSError:
             pass
     time.sleep(0.5)
+    invalidate_state_cache()
     return pids
 
 
@@ -1614,6 +1865,7 @@ def slot_action(slot_id: str, action: str) -> dict[str, Any]:
                 break
             time.sleep(0.25)
 
+        invalidate_state_cache()
         return {"ok": True, "action": action, "pid": proc.pid, "live": get_slot_live_info(target)}
 
     return {"ok": False, "error": f"Unknown action: {action}"}

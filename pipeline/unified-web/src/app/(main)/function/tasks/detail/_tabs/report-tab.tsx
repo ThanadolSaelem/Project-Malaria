@@ -25,7 +25,16 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { api } from "@/lib/api";
 import { cn, copyText } from "@/lib/utils";
 
@@ -79,6 +88,9 @@ interface ReportJobState {
   job_id: string;
   status: "queued" | "running" | "completed" | "failed";
   stage: string;
+  model?: string;
+  created_at?: string;
+  updated_at?: string;
   completed_sections: number;
   total_sections: number;
   error?: string;
@@ -247,13 +259,45 @@ function fmtKb(bytes?: number): string {
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
+interface ReportModelOption {
+  alias: string;
+  label: string;
+  group: "cloud" | "local";
+  ready: boolean;
+  meta: string;
+}
+
+const FALLBACK_REPORT_MODELS: ReportModelOption[] = [
+  { alias: "nim", label: "NVIDIA NIM (Nemotron VL 120B Cloud)", group: "cloud", ready: true, meta: "Cloud" },
+  { alias: "cyber-model", label: "Cyber-Model", group: "local", ready: true, meta: ":8091" },
+  { alias: "orchestrator", label: "Orchestrator", group: "local", ready: true, meta: ":8090" },
+];
+
 export function ReportTab({ taskId }: { taskId: string }) {
   const [templates, setTemplates] = React.useState<ReportTemplateInfo[]>([]);
   const [selectedTemplateId, setSelectedTemplateId] = React.useState<string>("");
   const [expandedTemplateId, setExpandedTemplateId] = React.useState<string | null>(null);
   const [uploadingTpl, setUploadingTpl] = React.useState(false);
 
-  const [modelAlias, setModelAlias] = React.useState<string>("cyber-model");
+  const [modelOptions, setModelOptions] = React.useState<ReportModelOption[]>(FALLBACK_REPORT_MODELS);
+  const [modelAlias, setModelAlias] = React.useState<string>(() => {
+    if (typeof window !== "undefined") {
+      return window.localStorage.getItem("malaria_report_model_alias") || "cyber-model";
+    }
+    return "cyber-model";
+  });
+  const modelInitializedRef = React.useRef(false);
+  const [cancellingJob, setCancellingJob] = React.useState(false);
+
+  const handleSelectModel = React.useCallback((nextModel: string) => {
+    setModelAlias(nextModel);
+    modelInitializedRef.current = true;
+    try {
+      window.localStorage.setItem("malaria_report_model_alias", nextModel);
+    } catch {
+      /* ignore storage errors */
+    }
+  }, []);
   const [extraNotes, setExtraNotes] = React.useState<string>("");
   const [activeJob, setActiveJob] = React.useState<ReportJobState | null>(null);
 
@@ -302,7 +346,7 @@ export function ReportTab({ taskId }: { taskId: string }) {
     if (showSpinner) setRefreshingMapping(true);
     try {
       const mRes = await reportStudioApi<TaskStandardsMapping>(
-        `/mapping?task_id=${encodeURIComponent(taskId)}`,
+        `/mapping?task_id=${encodeURIComponent(taskId)}${showSpinner ? "&refresh=1" : ""}`,
       ).catch(() => null);
       if (mRes?.ok) setMappingData(mRes);
     } finally {
@@ -334,7 +378,7 @@ export function ReportTab({ taskId }: { taskId: string }) {
   const loadAll = React.useCallback(async () => {
     setLoading(true);
     try {
-      const [tplRes, listRes, jobsRes, mapRes, legacyTxt] = await Promise.all([
+      const [tplRes, listRes, jobsRes, mapRes, legacyTxt, studioRes] = await Promise.all([
         reportStudioApi<{ ok: boolean; templates: ReportTemplateInfo[] }>("/templates").catch(() => ({
           ok: false,
           templates: [],
@@ -349,15 +393,97 @@ export function ReportTab({ taskId }: { taskId: string }) {
           `/mapping?task_id=${encodeURIComponent(taskId)}`,
         ).catch(() => null),
         api.report(taskId).catch(() => ""),
+        fetch("/model-studio-api/state", { cache: "no-store" })
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
       ]);
+
+      if (studioRes && typeof studioRes === "object") {
+        const opts: ReportModelOption[] = [];
+        const seen = new Set<string>();
+        const cloudList = Array.isArray((studioRes as { cloud_models?: unknown[] }).cloud_models)
+          ? ((studioRes as { cloud_models: Record<string, unknown>[] }).cloud_models)
+          : [];
+        for (const cm of cloudList) {
+          if (cm.enabled === false) continue;
+          const alias = String(cm.alias || cm.id || "").trim();
+          if (!alias || seen.has(alias)) continue;
+          seen.add(alias);
+          const hasKey = cm.has_key !== false;
+          opts.push({
+            alias,
+            label: String(cm.label || alias),
+            group: "cloud",
+            ready: hasKey,
+            meta: hasKey ? "Cloud · Ready" : "Cloud · No Key",
+          });
+        }
+        const slotList = Array.isArray((studioRes as { slots?: unknown[] }).slots)
+          ? ((studioRes as { slots: Record<string, unknown>[] }).slots)
+          : [];
+        for (const sl of slotList) {
+          const role = String(sl.role || "").toLowerCase();
+          if (role === "vision" || role === "summarizer") continue;
+          if (sl.enabled === false) continue;
+          const alias = String(sl.alias || sl.id || "").trim();
+          if (!alias || seen.has(alias)) continue;
+          seen.add(alias);
+          const liveStatus = String((sl.live as { status?: string } | undefined)?.status || "stopped");
+          const running = liveStatus === "running" || liveStatus === "loading";
+          const port = sl.port ? `:${String(sl.port)}` : "Local";
+          opts.push({
+            alias,
+            label: String(sl.label || alias),
+            group: "local",
+            ready: running,
+            meta: `${port} · ${running ? "Running" : "Stopped"}`,
+          });
+        }
+        if (opts.length > 0) {
+          setModelOptions(opts);
+          if (!modelInitializedRef.current) {
+            modelInitializedRef.current = true;
+            const activeModel = jobsRes.active_job?.model ? String(jobsRes.active_job.model) : "";
+            const savedModel =
+              typeof window !== "undefined"
+                ? window.localStorage.getItem("malaria_report_model_alias") || ""
+                : "";
+            if (activeModel && opts.some((o) => o.alias === activeModel)) {
+              setModelAlias(activeModel);
+            } else if (savedModel && opts.some((o) => o.alias === savedModel)) {
+              setModelAlias(savedModel);
+            } else {
+              const preferred =
+                opts.find((o) => o.group === "local" && o.ready) ??
+                opts.find((o) => o.group === "cloud" && o.ready) ??
+                opts[0];
+              if (preferred) setModelAlias(preferred.alias);
+            }
+          }
+        }
+      }
 
       if (mapRes?.ok) {
         setMappingData(mapRes);
       }
 
       // Automatically re-attach to any in-flight backend report job when returning to this tab or refreshing!
+      // Also surface the latest failed job (if newer than any completed report) so errors never vanish silently.
+      const latestJob = (jobsRes.jobs ?? [])[0] ?? null;
+      const latestReportTime = (listRes.reports ?? [])[0]?.created_at || "";
       if (jobsRes.active_job) {
         setActiveJob(jobsRes.active_job);
+        if (jobsRes.active_job.model) {
+          setModelAlias(jobsRes.active_job.model);
+        }
+      } else if (
+        latestJob &&
+        latestJob.status === "failed" &&
+        latestJob.error !== "cancelled_by_user" &&
+        latestJob.error !== "interrupted_by_restart" &&
+        (!latestReportTime || String(latestJob.updated_at || latestJob.created_at || "") > latestReportTime)
+      ) {
+        setActiveJob(latestJob);
       }
 
       const tpls = tplRes.templates ?? [];
@@ -488,6 +614,25 @@ export function ReportTab({ taskId }: { taskId: string }) {
       setActiveJob(startRes.job);
     } catch (e) {
       toast.error("เริ่มสร้างรายงานไม่สำเร็จ: " + (e as Error).message);
+    }
+  }
+
+  async function handleCancelReport() {
+    if (!activeJob) return;
+    setCancellingJob(true);
+    try {
+      await reportStudioApi<{ ok: boolean }>("/cancel", {
+        method: "POST",
+        body: { job_id: activeJob.job_id, task_id: Number(taskId) || 0 },
+      });
+      setActiveJob((prev) =>
+        prev ? { ...prev, status: "failed", stage: "ยกเลิกการสร้างรายงานแล้ว", error: "cancelled_by_user" } : null,
+      );
+      toast.info("ยกเลิกการสร้างรายงานเรียบร้อยแล้ว");
+    } catch (e) {
+      toast.error("ยกเลิกไม่สำเร็จ: " + (e as Error).message);
+    } finally {
+      setCancellingJob(false);
     }
   }
 
@@ -683,13 +828,37 @@ export function ReportTab({ taskId }: { taskId: string }) {
       <Card>
         <CardContent className="flex flex-col gap-3 pt-4">
           <div className="flex flex-wrap items-center gap-2">
-            <Select value={modelAlias} onValueChange={setModelAlias} disabled={isGenerating}>
-              <SelectTrigger className="w-48 text-xs">
-                <SelectValue placeholder="Model" />
+            <Select value={modelAlias} onValueChange={handleSelectModel} disabled={isGenerating}>
+              <SelectTrigger className="w-64 sm:w-72 text-xs">
+                <SelectValue placeholder="Select Model" />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="cyber-model">Cyber-Model (:8091 · Primary)</SelectItem>
-                <SelectItem value="orchestrator">Orchestrator (:8090 · Secondary)</SelectItem>
+                {modelOptions.some((m) => m.group === "cloud") && (
+                  <SelectGroup>
+                    <SelectLabel className="text-[11px] text-muted-foreground">Cloud Models</SelectLabel>
+                    {modelOptions
+                      .filter((m) => m.group === "cloud")
+                      .map((m) => (
+                        <SelectItem key={m.alias} value={m.alias} disabled={!m.ready}>
+                          {m.label} ({m.meta})
+                        </SelectItem>
+                      ))}
+                  </SelectGroup>
+                )}
+                {modelOptions.some((m) => m.group === "cloud") &&
+                  modelOptions.some((m) => m.group === "local") && <SelectSeparator />}
+                {modelOptions.some((m) => m.group === "local") && (
+                  <SelectGroup>
+                    <SelectLabel className="text-[11px] text-muted-foreground">Local Models</SelectLabel>
+                    {modelOptions
+                      .filter((m) => m.group === "local")
+                      .map((m) => (
+                        <SelectItem key={m.alias} value={m.alias}>
+                          {m.label} ({m.meta})
+                        </SelectItem>
+                      ))}
+                  </SelectGroup>
+                )}
               </SelectContent>
             </Select>
             <Input
@@ -724,11 +893,29 @@ export function ReportTab({ taskId }: { taskId: string }) {
                   )}
                   {activeJob.stage}
                 </span>
-                {activeJob.total_sections > 0 && (
-                  <span className="font-mono text-muted-foreground">
-                    {activeJob.completed_sections} / {activeJob.total_sections} บท ({progressPct}%)
-                  </span>
-                )}
+                <div className="flex items-center gap-2">
+                  {activeJob.model && (
+                    <Badge variant="outline" className="font-mono text-[11px]">
+                      {activeJob.model}
+                    </Badge>
+                  )}
+                  {activeJob.total_sections > 0 && (
+                    <span className="font-mono text-muted-foreground">
+                      {activeJob.completed_sections} / {activeJob.total_sections} บท ({progressPct}%)
+                    </span>
+                  )}
+                  {isGenerating && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-6 px-2 text-[11px]"
+                      disabled={cancellingJob}
+                      onClick={() => void handleCancelReport()}
+                    >
+                      {cancellingJob ? "กำลังยกเลิก..." : "ยกเลิก"}
+                    </Button>
+                  )}
+                </div>
               </div>
               {isGenerating && (
                 <>

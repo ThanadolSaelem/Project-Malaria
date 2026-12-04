@@ -6,42 +6,99 @@
         "id": "orchestrator",
         "name": "Inkling-2-Mini-abliterated-Mix-12G (:8090)",
         "baseUrl": "http://litellm:4000/v1",
-        "envKey": "OPENAI_API_KEY"
+        "envKey": "OPENAI_API_KEY",
+        "capabilities": {
+          "vision": true
+        },
+        "generationConfig": {
+          "modalities": {
+            "image": true
+          },
+          "contextWindowSize": 131072
+        }
       },
       {
         "id": "cyber-model",
         "name": "Cyber-Model (Cyber Security)",
         "baseUrl": "http://litellm:4000/v1",
-        "envKey": "OPENAI_API_KEY"
+        "envKey": "OPENAI_API_KEY",
+        "capabilities": {
+          "vision": true
+        },
+        "generationConfig": {
+          "modalities": {
+            "image": true
+          },
+          "contextWindowSize": 131072
+        }
       },
       {
         "id": "summarizer",
         "name": "Summarizer (Intent & Observer)",
         "baseUrl": "http://litellm:4000/v1",
-        "envKey": "OPENAI_API_KEY"
+        "envKey": "OPENAI_API_KEY",
+        "generationConfig": {
+          "contextWindowSize": 8192
+        }
       },
       {
         "id": "vision",
         "name": "Vision (Qwen2.5-VL)",
         "baseUrl": "http://litellm:4000/v1",
-        "envKey": "OPENAI_API_KEY"
+        "envKey": "OPENAI_API_KEY",
+        "capabilities": {
+          "vision": true
+        },
+        "generationConfig": {
+          "modalities": {
+            "image": true
+          },
+          "contextWindowSize": 65536
+        }
       },
       {
         "id": "nim",
         "name": "NVIDIA NIM (Nemotron VL 120B Cloud)",
         "baseUrl": "http://litellm:4000/v1",
-        "envKey": "OPENAI_API_KEY"
+        "envKey": "OPENAI_API_KEY",
+        "capabilities": {
+          "vision": true
+        },
+        "generationConfig": {
+          "modalities": {
+            "image": true
+          }
+        }
       },
       {
         "id": "or-nemo",
         "name": "OpenRouter (GLM-5.3 Cloud)",
         "baseUrl": "http://litellm:4000/v1",
         "envKey": "OPENAI_API_KEY"
+      },
+      {
+        "id": "inkling-2-mini-cyber-iq4-nl",
+        "name": "Inkling-2-Mini-Cyber-IQ4_NL",
+        "baseUrl": "http://litellm:4000/v1",
+        "envKey": "OPENAI_API_KEY",
+        "capabilities": {
+          "vision": true
+        },
+        "generationConfig": {
+          "modalities": {
+            "image": true
+          },
+          "contextWindowSize": 131072
+        }
       }
     ]
   },
   "model": {
     "name": "orchestrator"
+  },
+  "memory": {
+    "enableManagedAutoMemory": false,
+    "enableManagedAutoDream": false
   },
   "context": {
     "fileName": "AGENTS.md"
@@ -87,10 +144,6 @@
       "headers": {
         "X-API-Key": "ak_project_malaria_artex_mcp_key_2026"
       }
-    },
-    "bugtraceai": {
-      "url": "http://host.docker.internal:9002/sse",
-      "trust": true
     }
   },
   "hooks": {
@@ -102,6 +155,19 @@
             "name": "artex-shared-context",
             "command": "node /app/hooks/artex-context-hook.mjs prompt",
             "timeout": 8000
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "name": "malaria-loop-breaker",
+            "command": "node /app/hooks/artex-context-hook.mjs pretool",
+            "timeout": 3000
           }
         ]
       }

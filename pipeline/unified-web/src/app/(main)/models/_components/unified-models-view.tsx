@@ -19,6 +19,7 @@ import {
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
+import { useSmartPoll } from "@/hooks/use-smart-poll";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
@@ -151,14 +152,13 @@ export function UnifiedModelsView({
     void reloadAll();
   }, [reloadAll]);
 
-  React.useEffect(() => {
-    if (!autoRefresh) return;
-    const t = setInterval(() => {
-      void loadStudioState();
-      void loadPool();
-    }, 8000);
-    return () => clearInterval(t);
-  }, [autoRefresh, loadStudioState, loadPool]);
+  useSmartPoll(
+    async () => {
+      await Promise.all([loadStudioState(), loadPool()]);
+    },
+    8000,
+    { enabled: autoRefresh },
+  );
 
   const slots = state?.slots ?? [];
   const activeProfile = React.useMemo(

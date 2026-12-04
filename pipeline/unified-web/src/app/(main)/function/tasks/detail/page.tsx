@@ -9,6 +9,7 @@ import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, Load
 import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
+import { useSmartPoll } from "@/hooks/use-smart-poll";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
@@ -361,52 +362,43 @@ function TaskDetailInner() {
       .catch(() => setProfiles([]));
   }, []);
 
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .interceptTask(id)
-        .then((rows) => {
-          if (alive) setInterceptPendingCount(rows.filter((r) => r.status === "pending").length);
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
+  const pollInterceptTask = React.useCallback(async () => {
+    if (!id) return;
+    try {
+      const rows = await api.interceptTask(id);
+      setInterceptPendingCount(rows.filter((r) => r.status === "pending").length);
+    } catch {
+      // Polling is best-effort; the next interval retries automatically.
+    }
   }, [id]);
+  React.useEffect(() => {
+    void pollInterceptTask();
+  }, [pollInterceptTask]);
+  useSmartPoll(pollInterceptTask, 5000, { enabled: Boolean(id) });
 
   // Track background Report Studio job across tab switches so user sees live progress on the Report tab badge.
-  React.useEffect(() => {
+  const pollReportJob = React.useCallback(async () => {
     if (!id) return;
-    let alive = true;
-    const pollReportJob = () => {
-      fetch(`/model-studio-api/reports/jobs?task_id=${encodeURIComponent(id)}`, { cache: "no-store" })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((res: { active_job?: { completed_sections?: number; total_sections?: number } | null } | null) => {
-          if (!alive) return;
-          if (res?.active_job) {
-            setReportJobActive({
-              completed_sections: Number(res.active_job.completed_sections ?? 0),
-              total_sections: Number(res.active_job.total_sections ?? 0),
-            });
-          } else {
-            setReportJobActive(null);
-          }
-        })
-        .catch(() => { });
-    };
-    pollReportJob();
-    const timer = setInterval(pollReportJob, 4000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
+    try {
+      const r = await fetch(`/model-studio-api/reports/jobs?task_id=${encodeURIComponent(id)}`, { cache: "no-store" });
+      if (!r.ok) return;
+      const res = (await r.json()) as { active_job?: { completed_sections?: number; total_sections?: number } | null };
+      if (res?.active_job) {
+        setReportJobActive({
+          completed_sections: Number(res.active_job.completed_sections ?? 0),
+          total_sections: Number(res.active_job.total_sections ?? 0),
+        });
+      } else {
+        setReportJobActive(null);
+      }
+    } catch {
+      /* ignore */
+    }
   }, [id]);
+  React.useEffect(() => {
+    void pollReportJob();
+  }, [pollReportJob]);
+  useSmartPoll(pollReportJob, 5000, { enabled: Boolean(id) });
 
   // Fetch per-task observability badge counts (Screenshots, Searches, Vector Store, Files).
   React.useEffect(() => {
@@ -468,9 +460,8 @@ function TaskDetailInner() {
   }, [id]);
   React.useEffect(() => {
     load();
-    const timer = setInterval(load, 5000);
-    return () => clearInterval(timer);
   }, [load]);
+  useSmartPoll(load, 5000, { enabled: Boolean(id) });
 
   async function togglePause() {
     if (task && ["done", "failed", "timeout"].includes(task.status)) return;

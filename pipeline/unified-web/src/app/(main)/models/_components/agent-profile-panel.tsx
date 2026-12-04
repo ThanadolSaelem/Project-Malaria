@@ -170,7 +170,25 @@ export function AgentProfilePanel({
     detail?: string;
   } | null>(null);
 
+  const lastProfileIdRef = React.useRef<string>(String(profile?.id ?? "__new__"));
+  const lastProfileSigRef = React.useRef<string>("");
+  const dirtyRef = React.useRef(false);
+  dirtyRef.current = dirty;
+
+  const profileSig = React.useMemo(() => JSON.stringify(profile ?? null), [profile]);
+
   React.useEffect(() => {
+    const nextId = String(profile?.id ?? "__new__");
+    const switched = nextId !== lastProfileIdRef.current;
+    if (!switched && dirtyRef.current) {
+      return;
+    }
+    if (!switched && profileSig === lastProfileSigRef.current) {
+      return;
+    }
+    lastProfileIdRef.current = nextId;
+    lastProfileSigRef.current = profileSig;
+    dirtyRef.current = false;
     setName(profile?.name ?? "");
     setFormat(
       profile?.format === "openai" || profile?.format === "openai-responses" || profile?.format === "ollama"
@@ -197,14 +215,19 @@ export function AgentProfilePanel({
     setRetry(profile?.retry ?? ZERO_OVERRIDE);
     setApiKey("");
     setKeyHint(profile?.api_key_hint ?? "");
-    setModels([]);
-    setModelsOpen(false);
+    if (switched) {
+      setModels([]);
+      setModelsOpen(false);
+      setTestBanner(null);
+    }
     setDirty(false);
-    setTestBanner(null);
-  }, [profile]);
+  }, [profile, profileSig]);
 
   const profileId = profile ? Number(profile.id) : undefined;
-  const markDirty = () => setDirty(true);
+  const markDirty = () => {
+    dirtyRef.current = true;
+    setDirty(true);
+  };
 
   const matchedSlot = React.useMemo(
     () => findMatchedSlotForProfile({ model, base_url: baseUrl }, localSlots),
@@ -302,6 +325,7 @@ export function AgentProfilePanel({
         user_agent: userAgent.trim(),
         retry,
       });
+      dirtyRef.current = false;
       setDirty(false);
       if (isNew) {
         toast.success(`สร้างโปรไฟล์ "${name.trim()}" แล้ว (กด Set as Active เพื่อเปิดใช้งาน)`);

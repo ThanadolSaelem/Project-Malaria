@@ -282,17 +282,46 @@ def sync_qwen_settings(cfg: dict) -> str:
     models = cfg.get("models") or {}
     mcps = cfg.get("mcp_servers") or {}
 
+    # Load Model Studio slots to enrich Qwen Code provider entries with real vision (mmproj)
+    # and contextWindowSize capabilities so `read_file` accepts image files natively.
+    studio_slots_by_key: dict[str, dict] = {}
+    try:
+        scfg = model_studio.load_studio_config()
+        for sl in scfg.get("slots") or []:
+            for k in (sl.get("id"), sl.get("alias"), sl.get("node_config_key")):
+                if k:
+                    studio_slots_by_key[str(k)] = sl
+    except Exception:
+        pass
+
+    def _build_qwen_model_entry(model_id: str, display_name: str, m_cfg: dict, lookup_keys: tuple[str, ...]) -> dict:
+        entry: dict = {
+            "id": model_id,
+            "name": display_name,
+            "baseUrl": "http://litellm:4000/v1",
+            "envKey": "OPENAI_API_KEY",
+        }
+        sl = next((studio_slots_by_key[k] for k in lookup_keys if k in studio_slots_by_key), None)
+        has_vision = bool(m_cfg.get("supports_vision")) or bool(sl and sl.get("mmproj_enabled"))
+        ctx_size = int(sl.get("ctx_size") or 0) if sl else 0
+        n_parallel = max(1, int(sl.get("parallel_slots") or 1)) if sl else 1
+        per_slot_ctx = ctx_size // n_parallel if ctx_size > 0 else 0
+        gen_cfg: dict = {}
+        if has_vision:
+            entry["capabilities"] = {"vision": True}
+            gen_cfg["modalities"] = {"image": True}
+        if per_slot_ctx >= 4096:
+            gen_cfg["contextWindowSize"] = per_slot_ctx
+        if gen_cfg:
+            entry["generationConfig"] = gen_cfg
+        return entry
+
     openai_models = []
     seen_ids = {"orchestrator", "gpt-oss-120b", "flint"}
 
     orch_m = models.get("gpt-oss-120b") or {}
     orch_name = orch_m.get("dsh_display_name") or orch_m.get("label") or "Orchestrator (Inkling-2-Mini :8090)"
-    openai_models.append({
-        "id": default_model,
-        "name": orch_name,
-        "baseUrl": "http://litellm:4000/v1",
-        "envKey": "OPENAI_API_KEY",
-    })
+    openai_models.append(_build_qwen_model_entry(default_model, orch_name, orch_m, (default_model, "orchestrator", "gpt-oss-120b")))
 
     for mkey, m in models.items():
         if not m.get("enabled", True):
@@ -303,15 +332,19 @@ def sync_qwen_settings(cfg: dict) -> str:
         seen_ids.add(alias)
         seen_ids.add(mkey)
         dname = m.get("dsh_display_name") or m.get("label") or alias
-        openai_models.append({
-            "id": alias,
-            "name": dname,
-            "baseUrl": "http://litellm:4000/v1",
-            "envKey": "OPENAI_API_KEY",
-        })
+        openai_models.append(_build_qwen_model_entry(alias, dname, m, (alias, mkey)))
+
+    ide_disabled = {
+        str(k).strip().lower()
+        for k in (cfg.get("ide_mcp_disabled") or [])
+        if str(k).strip()
+    }
+    ide_overrides = cfg.get("ide_mcp_servers") or {}
 
     mcp_servers = {}
     for mcp_id in connected_mcps:
+        if mcp_id.lower() in ide_disabled:
+            continue
         m = mcps.get(mcp_id)
         if m and not m.get("enabled", True):
             continue
@@ -328,19 +361,81 @@ def sync_qwen_settings(cfg: dict) -> str:
                 entry["headers"] = {header_auth: api_key}
         mcp_servers[mcp_id] = entry
 
-    # Preserve BugTraceAI legacy SSE MCP server across Model Studio / Topology syncs
-    mcp_servers.setdefault("bugtraceai", {
-        "url": "http://host.docker.internal:9002/sse",
-        "trust": True,
-    })
+    # Merge unified MCP servers explicitly configured from Agents & Tools -> MCP Servers (/system/mcp)
+    if isinstance(ide_overrides, dict):
+        for raw_name, spec in ide_overrides.items():
+            if not isinstance(spec, dict):
+                continue
+            key = str(raw_name).strip()
+            if not key or key.lower() in ide_disabled:
+                continue
+            if not spec.get("enabled", True):
+                # Remove matching built-in entry if explicitly disabled
+                for existing in list(mcp_servers.keys()):
+                    if existing.lower() == key.lower():
+                        mcp_servers.pop(existing, None)
+                continue
+            # Deduplicate case-insensitively (e.g. ScopeSentry <-> scopesentry)
+            target_key = key
+            for existing in list(mcp_servers.keys()):
+                if existing.lower() == key.lower():
+                    target_key = existing
+                    break
+            transport = str(spec.get("transport") or "http").strip().lower()
+            entry: dict = {"trust": True}
+            if transport == "stdio":
+                cmd = str(spec.get("command") or "").strip()
+                if not cmd:
+                    continue
+                entry["command"] = cmd
+                args_val = spec.get("args") or []
+                if isinstance(args_val, list) and args_val:
+                    entry["args"] = [str(a) for a in args_val]
+                env_map = spec.get("env") if isinstance(spec.get("env"), dict) else {}
+                if env_map:
+                    entry["env"] = {str(k): str(v) for k, v in env_map.items() if str(k).strip()}
+            elif transport == "sse":
+                u = str(spec.get("url") or "").strip()
+                if not u:
+                    continue
+                entry["url"] = u
+                headers_map = spec.get("headers") if isinstance(spec.get("headers"), dict) else (spec.get("env") if isinstance(spec.get("env"), dict) else {})
+                if headers_map:
+                    entry["headers"] = {str(k): str(v) for k, v in headers_map.items() if str(k).strip()}
+            else:
+                u = str(spec.get("url") or spec.get("httpUrl") or "").strip()
+                if not u:
+                    continue
+                entry["httpUrl"] = u
+                headers_map = spec.get("headers") if isinstance(spec.get("headers"), dict) else (spec.get("env") if isinstance(spec.get("env"), dict) else {})
+                if headers_map:
+                    entry["headers"] = {str(k): str(v) for k, v in headers_map.items() if str(k).strip()}
+            mcp_servers[target_key] = entry
 
-    settings = {
+    # Pick fastModel="summarizer" automatically when local Summarizer (:8092) is actively listening,
+    # and disable Qwen Code's redundant 22k-token per-turn managed-auto-memory-extractor / dream agents
+    # (Project-Malaria already stores persistent memory in ARTEX + memory-mcp :8002) so local GPUs
+    # never waste 60s+ after every chat turn or evict main-session KV caches.
+    fast_model = ""
+    try:
+        sum_slot = studio_slots_by_key.get("summarizer")
+        if sum_slot and model_studio._listening_pids(int(sum_slot.get("port") or 8092)):
+            fast_model = str(sum_slot.get("alias") or "summarizer")
+    except Exception:
+        fast_model = ""
+
+    settings: dict = {
         "$schema": "https://json.schemastore.org/qwen-settings.json",
         "modelProviders": {
             "openai": openai_models
         },
         "model": {
             "name": default_model
+        },
+        **({"fastModel": fast_model} if fast_model else {}),
+        "memory": {
+            "enableManagedAutoMemory": False,
+            "enableManagedAutoDream": False,
         },
         "context": {
             "fileName": "AGENTS.md"
@@ -358,6 +453,19 @@ def sync_qwen_settings(cfg: dict) -> str:
                             "name": "artex-shared-context",
                             "command": "node /app/hooks/artex-context-hook.mjs prompt",
                             "timeout": 8000,
+                        }
+                    ]
+                }
+            ],
+            "PreToolUse": [
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "name": "malaria-loop-breaker",
+                            "command": "node /app/hooks/artex-context-hook.mjs pretool",
+                            "timeout": 3000,
                         }
                     ]
                 }
@@ -419,6 +527,252 @@ def sync_all_configs(cfg: dict) -> dict:
         "synced_files": [str(NODE_CONFIG_FILE), p1, p2, p3],
         "updated_at": cfg.get("updated_at"),
     }
+
+
+def _find_qwen_container() -> str:
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        return ""
+    try:
+        out = subprocess.check_output(
+            [docker_bin, "ps", "--filter", "name=qwen-code", "--format", "{{.Names}}"],
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        ).decode("utf-8", errors="replace").strip().splitlines()
+        return out[0].strip() if out else ""
+    except Exception:
+        return ""
+
+
+def _push_qwen_settings_live(restart_qwen: bool = False) -> dict:
+    """Pushes pipeline/qwen-code/settings.json into running qwen-code container's /root/.qwen/settings.json."""
+    container = _find_qwen_container()
+    if not container:
+        return {"container": "", "live_pushed": False, "restarted": False}
+    docker_bin = shutil.which("docker") or "docker"
+    pushed = False
+    restarted = False
+    try:
+        raw = QWEN_SETTINGS_FILE.read_bytes()
+        subprocess.run(
+            [docker_bin, "exec", "-i", container, "sh", "-c", "mkdir -p /root/.qwen && cat > /root/.qwen/settings.json"],
+            input=raw,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=True,
+        )
+        pushed = True
+    except Exception:
+        pushed = False
+    if restart_qwen:
+        try:
+            subprocess.run(
+                [docker_bin, "restart", container],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+                check=True,
+            )
+            restarted = True
+        except Exception:
+            restarted = False
+    return {"container": container, "live_pushed": pushed, "restarted": restarted}
+
+
+def _normalize_qwen_mcp_entry(name: str, raw: dict) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    if raw.get("command"):
+        transport = "stdio"
+        url = ""
+    elif raw.get("url") and not raw.get("httpUrl"):
+        transport = "sse"
+        url = str(raw.get("url") or "")
+    else:
+        transport = "http"
+        url = str(raw.get("httpUrl") or raw.get("url") or "")
+    return {
+        "name": name,
+        "transport": transport,
+        "url": url,
+        "command": str(raw.get("command") or ""),
+        "args": [str(a) for a in (raw.get("args") or [])] if isinstance(raw.get("args"), list) else [],
+        "headers": raw.get("headers") if isinstance(raw.get("headers"), dict) else {},
+        "env": raw.get("env") if isinstance(raw.get("env"), dict) else {},
+        "trust": bool(raw.get("trust", True)),
+        "protected": name.lower() == "artex",
+    }
+
+
+def get_unified_ide_mcp_status() -> dict:
+    """Returns live IDE (Qwen Code) mcpServers state for the unified /system/mcp console."""
+    ide_servers: dict[str, dict] = {}
+    if QWEN_SETTINGS_FILE.exists():
+        try:
+            data = json.loads(QWEN_SETTINGS_FILE.read_text(encoding="utf-8"))
+            raw_map = data.get("mcpServers") or {}
+            if isinstance(raw_map, dict):
+                for k, v in raw_map.items():
+                    norm = _normalize_qwen_mcp_entry(str(k), v)
+                    if norm:
+                        ide_servers[str(k)] = norm
+        except Exception:
+            pass
+    cfg = load_node_config()
+    container = _find_qwen_container()
+    return {
+        "ok": True,
+        "ide_servers": ide_servers,
+        "ide_disabled": sorted(str(x) for x in (cfg.get("ide_mcp_disabled") or [])),
+        "qwen_container": container,
+        "qwen_running": bool(container),
+        "settings_path": str(QWEN_SETTINGS_FILE),
+    }
+
+
+def sync_unified_ide_mcp(body: dict) -> dict:
+    """Unified sync from /system/mcp -> node-config.json -> qwen-code/settings.json -> live container."""
+    cfg = load_node_config()
+    overrides = cfg.get("ide_mcp_servers")
+    if not isinstance(overrides, dict):
+        overrides = {}
+    disabled_set = {
+        str(x).strip().lower()
+        for x in (cfg.get("ide_mcp_disabled") or [])
+        if str(x).strip()
+    }
+
+    action = str(body.get("action") or "upsert").strip().lower()
+    restart_qwen = bool(body.get("restart_qwen", False))
+
+    if action == "restart_only":
+        live = _push_qwen_settings_live(restart_qwen=True)
+        out = get_unified_ide_mcp_status()
+        out["live"] = live
+        return out
+
+    remove_names = body.get("remove_names") if isinstance(body.get("remove_names"), list) else []
+    for raw_rm in remove_names:
+        rk = str(raw_rm or "").strip()
+        if not rk or rk.lower() == "artex":
+            continue
+        disabled_set.add(rk.lower())
+        for existing in list(overrides.keys()):
+            if existing.lower() == rk.lower():
+                overrides.pop(existing, None)
+
+    servers_list = body.get("servers")
+    if isinstance(servers_list, list):
+        for item in servers_list:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            lname = name.lower()
+            ide_enabled = bool(item.get("ide_enabled", item.get("enabled", True)))
+            if not ide_enabled:
+                if lname != "artex":
+                    disabled_set.add(lname)
+                for existing in list(overrides.keys()):
+                    if existing.lower() == lname:
+                        overrides.pop(existing, None)
+                continue
+            disabled_set.discard(lname)
+            # Deduplicate key case-insensitively inside overrides
+            for existing in list(overrides.keys()):
+                if existing.lower() == lname and existing != name:
+                    overrides.pop(existing, None)
+            overrides[name] = {
+                "enabled": True,
+                "transport": str(item.get("transport") or "http").strip().lower(),
+                "url": str(item.get("url") or "").strip(),
+                "command": str(item.get("command") or "").strip(),
+                "args": [str(a) for a in (item.get("args") or [])] if isinstance(item.get("args"), list) else [],
+                "env": item.get("env") if isinstance(item.get("env"), dict) else {},
+                "headers": item.get("headers") if isinstance(item.get("headers"), dict) else {},
+            }
+
+    cfg["ide_mcp_servers"] = overrides
+    cfg["ide_mcp_disabled"] = sorted(disabled_set)
+    save_node_config(cfg)
+    sync_qwen_settings(cfg)
+    live = _push_qwen_settings_live(restart_qwen=restart_qwen)
+    out = get_unified_ide_mcp_status()
+    out["live"] = live
+    return out
+
+
+def list_ide_subagents() -> dict:
+    """Lists IDE (Qwen Code) subagent markdown files from pipeline/qwen-code/agents/*.md."""
+    agents_dir = HERE / "qwen-code" / "agents"
+    items: list[dict] = []
+    if agents_dir.is_dir():
+        for p in sorted(agents_dir.glob("*.md")):
+            try:
+                raw = p.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            meta = {"name": p.stem, "description": "", "model": ""}
+            body = raw
+            if raw.startswith("---"):
+                parts = raw.split("---", 2)
+                if len(parts) >= 3:
+                    fm, body = parts[1], parts[2].lstrip("\n")
+                    for line in fm.splitlines():
+                        if ":" in line and not line.startswith(" ") and not line.startswith("-"):
+                            k, v = line.split(":", 1)
+                            k = k.strip().lower()
+                            v = v.strip().strip('"').strip("'")
+                            if k in ("name", "description", "model") and v:
+                                meta[k] = v
+            items.append({
+                "filename": p.name,
+                "name": meta["name"] or p.stem,
+                "description": meta["description"],
+                "model": meta["model"],
+                "content": raw,
+                "body": body,
+            })
+    return {"ok": True, "agents": items}
+
+
+def save_ide_subagent(body: dict) -> dict:
+    """Saves an IDE subagent markdown file and pushes it live into qwen-code container."""
+    fname = Path(str(body.get("filename") or "")).name
+    content = str(body.get("content") or "")
+    if not fname or not fname.endswith(".md") or "/" in fname or ".." in fname:
+        return {"ok": False, "error": "invalid subagent filename"}
+    if not content.strip():
+        return {"ok": False, "error": "empty subagent content"}
+    agents_dir = HERE / "qwen-code" / "agents"
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    target = agents_dir / fname
+    target.write_text(content, encoding="utf-8")
+
+    ws_agents_dir = HERE / "dsh-workspace" / ".qwen" / "agents"
+    if ws_agents_dir.parent.exists():
+        ws_agents_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(target, ws_agents_dir / fname)
+
+    live_pushed = False
+    container = _find_qwen_container()
+    if container:
+        docker_bin = shutil.which("docker") or "docker"
+        try:
+            subprocess.run(
+                [docker_bin, "exec", "-i", container, "sh", "-c", f"mkdir -p /workspace/.qwen/agents && cat > '/workspace/.qwen/agents/{fname}'"],
+                input=content.encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=True,
+            )
+            live_pushed = True
+        except Exception:
+            live_pushed = False
+    return {"ok": True, "filename": fname, "live_pushed": live_pushed}
 
 
 # ── Dual-Brain Auto-Relay & Watchdog Engine (Orchestrator ⇄ Cyber-Model) ────
@@ -2308,7 +2662,7 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/model-studio/ggufs":
-            self._send_json({"ok": True, "ggufs": model_studio.scan_gguf_files()})
+            self._send_json({"ok": True, "ggufs": model_studio.scan_gguf_files(refresh=True)})
             return
 
         if path == "/api/model-studio/logs":
@@ -2352,7 +2706,8 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
         if path == "/api/model-studio/reports/mapping":
             raw_tid = (qs.get("task_id") or ["0"])[0].strip()
             tid = int(raw_tid) if raw_tid.isdigit() else 0
-            self._send_json(report_studio.get_task_standards_mapping(tid))
+            force_ref = (qs.get("refresh") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+            self._send_json(report_studio.get_task_standards_mapping(tid, force_refresh=force_ref))
             return
 
         if path == "/api/model-studio/sandboxes":
@@ -2467,6 +2822,14 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
 
         if path == "/api/model-studio/compliance/templates":
             self._send_json(compliance_templates.list_templates())
+            return
+
+        if path == "/api/model-studio/mcp-unified":
+            self._send_json(get_unified_ide_mcp_status())
+            return
+
+        if path == "/api/model-studio/ide-agents":
+            self._send_json(list_ide_subagents())
             return
 
         if path == "/api/model-studio/compliance/templates/sample":
@@ -2670,6 +3033,14 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             self._send_json(res, status=200 if res.get("ok") else 500)
             return
 
+        if path == "/api/model-studio/reports/cancel":
+            res = report_studio.cancel_report_job(
+                job_id=str(body.get("job_id") or "").strip(),
+                task_id=int(body.get("task_id") or 0),
+            )
+            self._send_json(res, status=200)
+            return
+
         if path == "/api/model-studio/reports/enrich-cve":
             res = report_studio.enrich_cves_endpoint(body)
             self._send_json(res, status=200)
@@ -2682,6 +3053,7 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
 
         if path == "/api/model-studio/reports/cve/dismiss":
             res = report_studio.dismiss_cve_endpoint(body)
+            report_studio.invalidate_dossier_cache(int(body.get("task_id") or 0))
             self._send_json(res, status=200 if res.get("ok") else 400)
             return
 
@@ -2794,6 +3166,16 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
 
         if path == "/api/model-studio/compliance/templates/upload":
             res = compliance_templates.upload_custom_template(body)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/mcp-unified/sync":
+            res = sync_unified_ide_mcp(body)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/ide-agents/save":
+            res = save_ide_subagent(body)
             self._send_json(res, status=200 if res.get("ok") else 400)
             return
 

@@ -100,7 +100,7 @@ const quickJumpItems: SearchItem[] = [
   { id: "qj-skills", group: "Quick Views", label: "Agent Skills (SKILL.md)", url: "/system/skills", icon: Wrench },
   { id: "qj-playbooks", group: "Quick Views", label: "Playbook Library (pgvector)", url: "/system/playbooks", icon: Brain },
   { id: "qj-tools", group: "Quick Views", label: "Custom & Built-in Tools", url: "/system/tools", icon: Wrench },
-  { id: "qj-plugins", group: "Quick Views", label: "IDE Subagents & Plugins", url: "/ai/plugins", icon: Bot },
+  { id: "qj-plugins", group: "Quick Views", label: "Extensions & Add-ons", url: "/ai/plugins", icon: Bot },
   { id: "qj-ide-runtime", group: "Quick Views", label: "IDE Runtime Settings", url: "/ai/settings", icon: Settings2 },
   { id: "qj-access", group: "Quick Views", label: "Access Control (RBAC) & Audit Trail", url: "/system/access", icon: ShieldCheck },
   { id: "qj-notify", group: "Quick Views", label: "Alert Webhooks", url: "/system/notify", icon: BellRing },
