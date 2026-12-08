@@ -92,6 +92,7 @@ export interface SlotConfig {
   reasoning_preserve: boolean;
   reasoning_budget: number;
   ctx_checkpoints: number;
+  cache_ram_mib?: number;
   context_shift: boolean;
   flash_attn: boolean;
   sandbox: boolean;

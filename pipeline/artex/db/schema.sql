@@ -1267,6 +1267,8 @@ ALTER TABLE findings ADD COLUMN IF NOT EXISTS verification_note TEXT NOT NULL DE
 -- tested and did not work; confidence_rationale is why the conclusion holds.
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS counterevidence TEXT NOT NULL DEFAULT '';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS confidence_rationale TEXT NOT NULL DEFAULT '';
+-- Structured secret/credential registry discovered during assessment (powers exact report redaction: partial/full/none).
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS discovered_credentials JSONB NOT NULL DEFAULT '[]'::jsonb;
 
 CREATE TABLE IF NOT EXISTS traffic_evidence_snapshots (
     id TEXT PRIMARY KEY,

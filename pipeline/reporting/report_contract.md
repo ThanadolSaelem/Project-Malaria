@@ -115,11 +115,16 @@ python3 assemble.py <content.json> -o /path/to/report.docx
 - ประโยคราชการสมบูรณ์ ไม่ใช่ note สั้น ๆ; นำลิสต์ด้วยประโยค "... มีดังนี้"
 - ศัพท์อังกฤษตามหลังไทย Proper Case ในวงเล็บ: การข้ามการยืนยันตัวตน (Authentication Bypass)
 - วันที่ พ.ศ. เว้นวรรค: "19 ตุลาคม พ.ศ. 2569"
+- **ห้ามอ้างอิงเครื่องมือหรือรหัสภารกิจภายในแพลตฟอร์ม:** ห้ามเขียนคำว่า `ARTEX`, `Task #N`, `Finding ID`, `Control Plane`, `TestOnly`, `Malaria`, `Report Studio`, `Dossier` ลงในเนื้อหา หัวข้อ ตาราง หรือแผนผัง ให้เขียนอ้างอิงจากเรื่องราวการแจ้งเหตุ อีเมลประสานงาน หรือหลักฐานที่ฝ่ายปฏิบัติการทางไซเบอร์ได้รับจริงเท่านั้น
+- **การเขียนหัวข้อ `1. ขอบเขตและลักษณะการตรวจสอบ`:** เขียนเป็นความเรียงทางการต่อเนื่องจากบริบทเหตุการณ์หรือหลักฐานที่ได้รับ เช่น `"ฝ่ายปฏิบัติการทางไซเบอร์ได้รับแจ้งเหตุ / ได้รับชุดไฟล์ ... เพื่อตรวจสอบ ... โดยไม่ได้รันสคริปต์/เจาะระบบ และปกปิดค่า credential จริงทั้งหมด ระบบหรือรายการเป้าหมายที่ปรากฏในหลักฐานมีดังนี้"` แล้วตามด้วยรายการ bullet สรุประบบ/เป้าหมายในขอบเขตอย่างกระชับชัดเจน
 - **ห้ามใช้ em dash (—)** ทุกที่ ใช้คำ/วงเล็บ/"-" แทน
 - status: Tested / Inconclusive / Not Tested / Not Confirmed (+ เหตุผลสั้น)
 
-## หมายเหตุ engine
+## หมายเหตุ engine (Unified TLP:AMBER Single Source of Truth)
 
-- `build_report.py` = engine จาก skill `anthropic-skills:ncsa-tlp-report` (อย่าแก้ตรรกะ format เอง
-  ถ้า skill อัปเดต ให้ sync ไฟล์นี้ตาม)
-- `template.docx` = เฉลยที่ strip เนื้อหา/รูป body ออก เหลือ header/footer/badge + ฝังเฉพาะ Sarabun (≈250KB)
+- แหล่งรวมศูนย์เดียวของ **TLP:AMBER** อยู่ที่ `pipeline/skills/ncsa-tlp-report/`:
+  - `SKILL.md` — คู่มือและกฎการเขียน/จัดฟอร์แมต สกมช. ฉบับสมบูรณ์ (ใช้ร่วมกันทั้ง Report Studio, ARTEX `/app/skills/ncsa-tlp-report`, และ Qwen/HexStrike `/skills/ncsa-tlp-report`)
+  - `tlp_amber_profile.json` — แม่แบบ Blueprint 3 หัวข้อหลัก + กฎ Prompt รวมศูนย์ที่ `report_studio.py` โหลดสดอัตโนมัติ
+  - `assets/template.docx` (ซิงก์ตรงกับ `pipeline/reporting/template.docx`) — Shell Word ที่มี Header/Footer/TLP:AMBER Badge
+- `build_report.py` รองรับ `style_profile="ncsa_amber"` (ฟอนต์ `TH SarabunPSK` 16pt, `thaiDistribute`, คำบรรยายรูปตัวหนาทั้งบรรทัดต่อเนื่อง, ตารางเทา `BFBFBF`/`E7E6E6` กว้าง `9071` twips, กล่องโค้ด `F7F7F7`, ลบ em-dash และป้องกันช่องว่าง CJK อัตโนมัติ, ผ่าน `sanitize_ooxml_part` สำหรับ MS Word ทุกแพลตฟอร์ม)
+- `assemble.py` และ `report_tools.py` (`assemble_tlp_report`) เปิดโหมด `style_profile="ncsa_amber"` อัตโนมัติเมื่อประกอบรายงานด้วย `template.docx`

@@ -1,0 +1,90 @@
+# =============================================================================
+# Project-Malaria — Rust Core Acceleration Override (Zero-Downtime Drop-In)
+# =============================================================================
+# Replaces:
+#   1) pipeline-litellm-1 (Python ~578 MiB) -> malaria-llm-gateway (Rust ~7 MiB)
+#   2) memory-mcp + specialist-mcp + search-mcp (3 Python containers ~135+ MiB)
+#      -> 1 single malaria-mcp-hub container (Rust ~3 MiB) exposing all 3 ports
+#         AND DNS aliases (memory-mcp, specialist-mcp, search-mcp)!
+#
+# Automatically enabled by:
+#   - pipeline/mac/start.command
+#   - pipeline/mac/stop.command
+#   - pipeline/start-linux.sh
+# =============================================================================
+
+services:
+  # Disable legacy Python MCP sidecars from default & `--profile full`
+  memory-mcp:
+    profiles: ["legacy-python-mcp"]
+  specialist-mcp:
+    profiles: ["legacy-python-mcp"]
+  search-mcp:
+    profiles: ["legacy-python-mcp"]
+
+  litellm:
+    image: malaria-llm-gateway:rust
+    build:
+      context: ./rust-core
+      dockerfile: Dockerfile.llm-gateway
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    ports:
+      - "127.0.0.1:4000:4000"
+    volumes:
+      - ./litellm-config.yaml:/app/config.yaml:ro
+    environment:
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      CEREBRAS_API_KEY: ${CEREBRAS_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      RUST_LOG: malaria_llm_gateway=info
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+  mcp-hub:
+    image: malaria-mcp-hub:rust
+    build:
+      context: ./rust-core
+      dockerfile: Dockerfile.mcp-hub
+    volumes:
+      - memory-data:/data
+    environment:
+      MCP_HOST: 0.0.0.0
+      MEMORY_PORT: 8002
+      SPECIALIST_PORT: 8003
+      SEARCH_PORT: 8004
+      MEMORY_FILE: /data/memory.json
+      LITELLM_BASE: http://litellm:4000/v1
+      LITELLM_API_KEY: ${LITELLM_KEY:-sk-local}
+      SPECIALIST_MODEL: cyber-model
+      ORCHESTRATOR_MODEL: orchestrator
+      ALLOW_ORCHESTRATOR_DELEGATION: "0"
+      SPECIALIST_TIMEOUT: 1200
+      SEARXNG_BASE: http://searxng:8080
+      RUST_LOG: malaria_mcp_hub=info
+    ports:
+      - "127.0.0.1:8002:8002"
+      - "127.0.0.1:8003:8003"
+      - "127.0.0.1:8004:8004"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - litellm
+      - searxng
+    networks:
+      default:
+        aliases:
+          - memory-mcp
+          - specialist-mcp
+          - search-mcp
+    restart: unless-stopped
+
+  qwen-code:
+    depends_on: !override
+      - litellm
+      - hexstrike-mcp
+      - rea-mcp
+      - mcp-hub
+      - cve-mcp
+      - artex

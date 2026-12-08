@@ -579,20 +579,25 @@ func (s *Server) effectiveProfileForAgent(agentKey string, pinID *int64) *int64 
 	return pinID
 }
 
-// resolveChatAgent picks the ChatAgent for one conversation: the agent's own
-// binding or this conversation's chosen profile first, the global active config
-// only as a fallback. Both the send precheck and the background runner MUST use
-// this — resolving differently in the two paths is how a conversation that had
-// picked a valid profile still got rejected with "LLM not configured" when no global
-// config was active.
+// resolveChatAgent picks the ChatAgent for one conversation by precedence:
+// this conversation's explicit profile pick (c.LLMProfileID) → the agent's own
+// default binding (agents.llm_profile_id) → global active config. Both the send
+// precheck and the background runner MUST use this so switching models in chat
+// immediately takes effect even when the agent has a default binding.
 func (s *Server) resolveChatAgent(c *db.Conversation) *agent.ChatAgent {
-	ca := s.chatAgentRef()
-	if eff := s.effectiveProfileForAgent(c.AgentKey, c.LLMProfileID); eff != nil {
-		if pa := s.chatAgentForProfile(*eff); pa != nil {
-			ca = pa
+	if c != nil && c.LLMProfileID != nil {
+		if pa := s.chatAgentForProfile(*c.LLMProfileID); pa != nil {
+			return pa
 		}
 	}
-	return ca
+	if c != nil {
+		if eff := s.effectiveProfileForAgent(c.AgentKey, nil); eff != nil {
+			if pa := s.chatAgentForProfile(*eff); pa != nil {
+				return pa
+			}
+		}
+	}
+	return s.chatAgentRef()
 }
 
 // chatUnavailableReason explains why no ChatAgent could be resolved, so the user

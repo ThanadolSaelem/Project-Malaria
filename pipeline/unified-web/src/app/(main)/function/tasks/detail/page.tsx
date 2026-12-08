@@ -723,7 +723,7 @@ function TaskDetailInner() {
           />
         </TabsContent>
 
-        <TabsContent value="report" className="mt-0">
+        <TabsContent value="report" className="mt-0 min-w-0 w-full">
           <ReportTab taskId={id} />
         </TabsContent>
       </div>

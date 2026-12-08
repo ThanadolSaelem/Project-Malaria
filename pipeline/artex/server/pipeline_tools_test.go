@@ -567,7 +567,7 @@ func TestAutoOnboardChatTargetsAndTrafficDefault(t *testing.T) {
 	t.Cleanup(func() { _ = pg.DeleteConversation(conv.ID) })
 
 	ctx := intercept.WithConvID(context.Background(), conv.ID)
-	note := s.maybeAutoOnboardChatTurn(ctx, conv, "ตรวจสอบอย่างระมัดระวังที่ link https://app-auto-onboard.example.test")
+	note := s.maybeAutoOnboardChatTurn(ctx, conv, "ตรวจสอบอย่างระมัดระวังที่ link https://app-auto-onboard.example.test", nil)
 	if !strings.Contains(note, "[System Auto-Onboard Pipeline]") {
 		t.Fatalf("expected auto-onboard context note, got %q", note)
 	}
@@ -585,7 +585,7 @@ func TestAutoOnboardChatTargetsAndTrafficDefault(t *testing.T) {
 	})
 
 	// Follow-up mention of the same target must NOT spawn duplicate tasks.
-	if dupNote := s.maybeAutoOnboardChatTurn(ctx, conv, "สรุปสถานะของ https://app-auto-onboard.example.test"); dupNote != "" {
+	if dupNote := s.maybeAutoOnboardChatTurn(ctx, conv, "สรุปสถานะของ https://app-auto-onboard.example.test", nil); dupNote != "" {
 		t.Fatalf("follow-up on linked target should not duplicate onboarding, got %q", dupNote)
 	}
 	// Redundant start_target_assessment in the same conversation reuses the link.

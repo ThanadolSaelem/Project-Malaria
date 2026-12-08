@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "updated_at": "2026-12-04T13:39:33.023598+07:00",
+  "updated_at": "2026-12-08T11:03:34.082718+07:00",
   "harnesses": {
     "qwen-code": {
       "enabled": true,
@@ -257,19 +257,21 @@
       "sensitive_safe": false,
       "supports_vision": false
     },
-    "inkling-2-mini-cyber-iq4-nl": {
+    "embedding": {
       "enabled": true,
-      "label": "Inkling-2-Mini-Cyber-IQ4_NL",
+      "label": "Embedding (Qwen3-0.6B · RAG)",
       "type": "local_llama",
-      "alias": "inkling-2-mini-cyber-iq4-nl",
+      "alias": "embedding",
       "aliases": [
-        "inkling-2-mini-cyber-iq4-nl"
+        "embedding",
+        "qwen3-embedding",
+        "qwen3-embedding-0.6b"
       ],
-      "port": 8094,
-      "api_base": "http://host.docker.internal:8094/v1",
+      "port": 8095,
+      "api_base": "http://host.docker.internal:8095/v1",
       "api_key": "sk-local",
-      "target_model": "openai/inkling-2-mini-cyber-iq4-nl",
-      "supports_vision": true
+      "target_model": "openai/embedding",
+      "supports_vision": false
     }
   },
   "mcp_servers": {

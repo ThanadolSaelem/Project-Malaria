@@ -12,6 +12,16 @@ import (
 	"time"
 )
 
+// FindingCredential is a structured credential/secret discovered during an assessment
+// and attached to a finding so reporting can apply exact partial/full/none redaction
+// instead of relying solely on brittle regexes.
+type FindingCredential struct {
+	Username string `json:"username,omitempty"`
+	Secret   string `json:"secret"`
+	Type     string `json:"type,omitempty"`    // password | token | api_key | private_key | cookie
+	Service  string `json:"service,omitempty"` // SSH | vCenter | GitLab | HTTP | AWS | GCP
+}
+
 // DBFinding is a row in the standalone findings table. It persists across task
 // deletion unless the caller explicitly requests related finding cleanup.
 type DBFinding struct {
@@ -20,26 +30,27 @@ type DBFinding struct {
 	ReportEvidenceVersion int64
 	TrafficBindings       []FindingTrafficBinding // populated only for export
 
-	ID                 int64
-	TaskID             *int64
-	NodeID             *int64
-	VulnClass          string
-	Name               string // vulnerability name (readable title); when empty the frontend falls back to VulnClass
-	Severity           string
-	Summary            string
-	Evidence           string
-	Worker             string
-	AssetIDs           []int64
-	Status             string
-	PoELevel           int    // proof-of-exploitation level 0-4 (S1); 0 = none declared
-	VerificationStatus string // verified / unverified / blocked / not_assessed / false_positive
-	VerificationNote   string // why the status was reached; empty when verified
-	Report             string // detailed report (Markdown); only populated by GetFinding, not by list queries
-	CreatedAt          time.Time
-	TaskDescription    string // populated via LEFT JOIN on tasks
+	ID                    int64
+	TaskID                *int64
+	NodeID                *int64
+	VulnClass             string
+	Name                  string // vulnerability name (readable title); when empty the frontend falls back to VulnClass
+	Severity              string
+	Summary               string
+	Evidence              string
+	Worker                string
+	AssetIDs              []int64
+	Status                string
+	PoELevel              int    // proof-of-exploitation level 0-4 (S1); 0 = none declared
+	VerificationStatus    string // verified / unverified / blocked / not_assessed / false_positive
+	VerificationNote      string // why the status was reached; empty when verified
+	Report                string // detailed report (Markdown); only populated by GetFinding, not by list queries
+	CreatedAt             time.Time
+	TaskDescription       string // populated via LEFT JOIN on tasks
 
-	Counterevidence     string // what was tested and did not work; optional, "" = not given
-	ConfidenceRationale string // why the conclusion holds; optional, "" = not given
+	Counterevidence       string              // what was tested and did not work; optional, "" = not given
+	ConfidenceRationale   string              // why the conclusion holds; optional, "" = not given
+	DiscoveredCredentials []FindingCredential // structured leaked secrets for exact report redaction
 }
 
 // Finding triage states (findings.status).
@@ -106,13 +117,26 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 	return id, err
 }
 
+// SetFindingCredentials stores structured discovered credentials on a finding.
+func (d *DB) SetFindingCredentials(findingID int64, creds []FindingCredential) error {
+	if findingID <= 0 || len(creds) == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(creds)
+	if err != nil {
+		return err
+	}
+	_, err = d.Exec(`UPDATE findings SET discovered_credentials = $2::jsonb WHERE id = $1`, findingID, string(raw))
+	return err
+}
+
 // findingSelectCols is the column list (with task_description join) every finding
 // list query selects, so scanFinding stays in sync across callers.
 const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,
 	       f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), f.created_at,
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
 	       f.poe_level, COALESCE(f.verification_status, 'unverified'), COALESCE(f.verification_note, ''),
-	       f.counterevidence, f.confidence_rationale,
+	       f.counterevidence, f.confidence_rationale, COALESCE(f.discovered_credentials, '[]'::jsonb),
  (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id)`
 
 // scanFindings materializes rows selected via findingSelectCols.
@@ -124,12 +148,13 @@ func scanFindings(rows interface {
 	var out []*DBFinding
 	for rows.Next() {
 		f := &DBFinding{}
-		var aidsJSON string
+		var aidsJSON, credsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.PoELevel, &f.VerificationStatus, &f.VerificationNote, &f.Counterevidence, &f.ConfidenceRationale, &f.TrafficCount); err != nil {
+			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.PoELevel, &f.VerificationStatus, &f.VerificationNote, &f.Counterevidence, &f.ConfidenceRationale, &credsJSON, &f.TrafficCount); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+		_ = json.Unmarshal([]byte(credsJSON), &f.DiscoveredCredentials)
 		out = append(out, f)
 	}
 	return out, rows.Err()
@@ -526,13 +551,14 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 	var out []*DBFinding
 	for rows.Next() {
 		f := &DBFinding{}
-		var aidsJSON string
+		var aidsJSON, credsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.PoELevel, &f.VerificationStatus, &f.VerificationNote, &f.Counterevidence, &f.ConfidenceRationale, &f.TrafficCount, &f.Report); err != nil {
+			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.PoELevel, &f.VerificationStatus, &f.VerificationNote, &f.Counterevidence, &f.ConfidenceRationale, &credsJSON, &f.TrafficCount, &f.Report); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+		_ = json.Unmarshal([]byte(credsJSON), &f.DiscoveredCredentials)
 		out = append(out, f)
 	}
 	return out, rows.Err()
@@ -652,14 +678,14 @@ func (d *DB) FindingStats() (*FindingStats, error) {
 // it also selects `report` — that column is only needed on the detail page.
 func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 	f := &DBFinding{}
-	var aidsJSON string
+	var aidsJSON, credsJSON string
 	err := d.QueryRow(`SELECT `+findingSelectCols+`, COALESCE(f.report, '')
 		FROM findings f
 		LEFT JOIN tasks t ON f.task_id = t.id
 		WHERE f.id = $1`, id).Scan(
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.PoELevel, &f.VerificationStatus, &f.VerificationNote, &f.Counterevidence, &f.ConfidenceRationale, &f.TrafficCount, &f.Report)
+		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.PoELevel, &f.VerificationStatus, &f.VerificationNote, &f.Counterevidence, &f.ConfidenceRationale, &credsJSON, &f.TrafficCount, &f.Report)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -667,6 +693,7 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+	_ = json.Unmarshal([]byte(credsJSON), &f.DiscoveredCredentials)
 	return f, nil
 }
 

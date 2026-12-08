@@ -214,6 +214,7 @@ def _default_slots() -> list[dict[str, Any]]:
             "reasoning_preserve": False,
             "reasoning_budget": -1,
             "ctx_checkpoints": 6,
+            "cache_ram_mib": 16384,
             "context_shift": False,
             "flash_attn": True,
             "sandbox": False,
@@ -251,6 +252,7 @@ def _default_slots() -> list[dict[str, Any]]:
             "reasoning_preserve": False,
             "reasoning_budget": -1,
             "ctx_checkpoints": 20,
+            "cache_ram_mib": 24576,
             "context_shift": False,
             "flash_attn": True,
             "sandbox": True,
@@ -288,6 +290,7 @@ def _default_slots() -> list[dict[str, Any]]:
             "reasoning_preserve": True,
             "reasoning_budget": -1,
             "ctx_checkpoints": 8,
+            "cache_ram_mib": 2048,
             "context_shift": False,
             "flash_attn": True,
             "sandbox": False,
@@ -325,6 +328,7 @@ def _default_slots() -> list[dict[str, Any]]:
             "reasoning_preserve": True,
             "reasoning_budget": -1,
             "ctx_checkpoints": 8,
+            "cache_ram_mib": 4096,
             "context_shift": False,
             "flash_attn": True,
             "sandbox": False,
@@ -362,6 +366,7 @@ def _default_slots() -> list[dict[str, Any]]:
             "reasoning_preserve": False,
             "reasoning_budget": -1,
             "ctx_checkpoints": 0,
+            "cache_ram_mib": 0,
             "context_shift": False,
             "flash_attn": True,
             "sandbox": False,
@@ -1092,6 +1097,16 @@ def build_slot_argv(slot: dict[str, Any], include_sandbox: bool = True) -> list[
 
     existing_flags = {tok.split("=", 1)[0] for tok in extra_tokens}
 
+    if "--cache-ram" not in existing_flags and "-cram" not in existing_flags:
+        raw_cram = slot.get("cache_ram_mib")
+        try:
+            cram_val = int(raw_cram) if raw_cram not in (None, "") else 16384
+        except (TypeError, ValueError):
+            cram_val = 16384
+        if cram_val >= -1:
+            argv.extend(["--cache-ram", str(cram_val)])
+            existing_flags.add("--cache-ram")
+
     lora_path = str(slot.get("lora_path") or "").strip()
     if lora_path and Path(lora_path).is_file() and "--lora" not in existing_flags and "--lora-scaled" not in existing_flags:
         raw_scale = slot.get("lora_scale")
@@ -1570,6 +1585,7 @@ _EDITABLE_SLOT_FIELDS = {
     "reasoning_preserve",
     "reasoning_budget",
     "ctx_checkpoints",
+    "cache_ram_mib",
     "context_shift",
     "flash_attn",
     "sandbox",
@@ -1756,6 +1772,7 @@ def create_slot(payload: dict[str, Any]) -> dict[str, Any]:
             "reasoning_preserve": bool((payload or {}).get("reasoning_preserve", False)),
             "reasoning_budget": int((payload or {}).get("reasoning_budget") if (payload or {}).get("reasoning_budget") is not None else -1),
             "ctx_checkpoints": int((payload or {}).get("ctx_checkpoints") or default_ckpt),
+            "cache_ram_mib": int((payload or {}).get("cache_ram_mib") if (payload or {}).get("cache_ram_mib") is not None else 16384),
             "context_shift": bool((payload or {}).get("context_shift", False)),
             "flash_attn": bool((payload or {}).get("flash_attn", True)),
             "sandbox": bool((payload or {}).get("sandbox", False)),

@@ -19,11 +19,13 @@ Why move flat temp outputs from pipeline/evidence/:
 """
 from __future__ import annotations
 
+import base64
 import datetime
 import json
 import os
 import re
 import shutil
+import ssl
 import threading
 import time
 import urllib.error
@@ -222,6 +224,355 @@ def delete_screenshot(task_id: int, shot_id: str) -> dict[str, Any]:
     return {"ok": True, "deleted_id": sid, "task_id": tid}
 
 
+_LOGIN_PATH_RE = re.compile(
+    r"(?:^|/)(?:login|log-in|signin|sign-in|auth|oauth|sso|saml|cas|session/new|account/login|users/sign_in)(?:/|$|\?)",
+    re.IGNORECASE,
+)
+_PASSWORD_INPUT_RE = re.compile(
+    r"<input[^>]+type\s*=\s*['\"]?password['\"]?",
+    re.IGNORECASE,
+)
+_LOGIN_TITLE_RE = re.compile(
+    r"\b(?:sign\s*in|log\s*in|login|authentication|single\s*sign|เข้าสู่ระบบ|ลงชื่อเข้าใช้|登录|登陆)\b",
+    re.IGNORECASE,
+)
+_WAF_BLOCK_RE = re.compile(
+    r"(?:attention\s+required!\s*\|\s*cloudflare|just\s+a\s+moment\.\.\.|cf-browser-verification|cf-challenge|"
+    r"access\s+denied\s*-\s*(?:akamai|imperva|sucuri|waf)|request\s+blocked|you\s+have\s+been\s+blocked|"
+    r"bot\s+protection|verify\s+you\s+are\s+human|please\s+enable\s+cookies|incapsula\s+incident)",
+    re.IGNORECASE,
+)
+_PROTECTED_PATH_HINTS = (
+    "/admin", "/dashboard", "/panel", "/console", "/portal", "/manage", "/settings",
+    "/profile", "/account", "/users", "/internal", "/api/", "/graphql", "/config",
+    "/metrics", "/debug", "/actuator", "/jenkins", "/gitlab", "/harbor", "/swagger",
+)
+
+
+def _merge_auth_headers(
+    headers: dict[str, str] | None = None,
+    cookies: str = "",
+    authorization: str = "",
+) -> dict[str, str]:
+    eff: dict[str, str] = {}
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            ks = str(k or "").strip()
+            vs = str(v or "").strip()
+            if ks and vs:
+                eff[ks] = vs
+    ck = str(cookies or "").strip()
+    if ck:
+        # Don't overwrite explicit Cookie header unless missing
+        if not any(k.lower() == "cookie" for k in eff):
+            eff["Cookie"] = ck
+    auth = str(authorization or "").strip()
+    if auth:
+        if not any(k.lower() == "authorization" for k in eff):
+            eff["Authorization"] = auth
+    return eff
+
+
+def _probe_url_authenticity(
+    url: str,
+    headers: dict[str, str] | None = None,
+    expected_text: str = "",
+    timeout_sec: float = 5.0,
+) -> dict[str, Any]:
+    """Fast pre-flight HTTP probe with the exact same headers/cookies to detect silent login
+    redirects, WAF/403/429 blocks, and expected_text matches before accepting a screenshot."""
+    info: dict[str, Any] = {
+        "probed": False,
+        "requested_url": url,
+        "final_url": url,
+        "http_status": None,
+        "content_type": "",
+        "redirected": False,
+        "redirected_to_login": False,
+        "has_login_form": False,
+        "blocked_or_waf": False,
+        "page_type": "web_page",
+        "expected_text_matched": None,
+        "text_preview": "",
+    }
+    req_headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36"}
+    for k, v in (headers or {}).items():
+        req_headers[k] = v
+
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    probe_url = url
+    try:
+        pu = urllib.parse.urlparse(url)
+        if pu.hostname == "host.docker.internal":
+            probe_url = url.replace("host.docker.internal", "127.0.0.1", 1)
+    except Exception:
+        pass
+
+    final_url = url
+    status_code: int | None = None
+    ctype = ""
+    raw_body = ""
+    try:
+        req = urllib.request.Request(probe_url, headers=req_headers, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout_sec, context=ctx) as resp:
+            status_code = getattr(resp, "status", None) or resp.getcode()
+            final_url = resp.geturl() or url
+            ctype = str(resp.headers.get("Content-Type") or "")
+            raw_body = resp.read(48000).decode("utf-8", errors="ignore")
+            info["probed"] = True
+    except urllib.error.HTTPError as e:
+        status_code = e.code
+        final_url = e.geturl() or url
+        ctype = str(e.headers.get("Content-Type") or "") if e.headers else ""
+        try:
+            raw_body = e.read(32000).decode("utf-8", errors="ignore")
+        except Exception:
+            raw_body = ""
+        info["probed"] = True
+    except Exception:
+        return info
+
+    req_path = urllib.parse.urlparse(url).path or "/"
+    fin_path = urllib.parse.urlparse(final_url).path or "/"
+    redirected = (final_url.rstrip("/") != url.rstrip("/")) and (fin_path.rstrip("/") != req_path.rstrip("/"))
+    req_is_login = bool(_LOGIN_PATH_RE.search(req_path))
+    fin_is_login = bool(_LOGIN_PATH_RE.search(fin_path))
+    has_pw_form = bool(_PASSWORD_INPUT_RE.search(raw_body))
+    m_title = re.search(r"<title[^>]*>(.*?)</title>", raw_body, re.IGNORECASE | re.S)
+    html_title = re.sub(r"\s+", " ", m_title.group(1)).strip()[:160] if m_title else ""
+    title_is_login = bool(_LOGIN_TITLE_RE.search(html_title))
+
+    # Strip tags for clean text preview & expected_text matching
+    visible_txt = re.sub(r"<(?:script|style)[^>]*>.*?</(?:script|style)>", " ", raw_body, flags=re.I | re.S)
+    visible_txt = re.sub(r"<[^>]+>", " ", visible_txt)
+    visible_txt = re.sub(r"\s+", " ", visible_txt).strip()
+
+    req_looks_protected = any(h in req_path.lower() for h in _PROTECTED_PATH_HINTS)
+    has_auth = any(k.lower() in ("cookie", "authorization", "x-api-key", "x-auth-token") for k in (headers or {}))
+
+    redirected_to_login = False
+    if not req_is_login:
+        if fin_is_login:
+            redirected_to_login = True
+        elif has_pw_form and (req_looks_protected or has_auth or title_is_login):
+            # Protected route or authenticated request rendered a password login wall!
+            redirected_to_login = True
+        elif status_code == 401 and (has_auth or req_looks_protected):
+            redirected_to_login = True
+
+    waf_hit = bool(_WAF_BLOCK_RE.search(raw_body)) or (
+        status_code in (403, 429) and (waf_hint := ("cloudflare" in raw_body.lower() or "akamai" in raw_body.lower() or "access denied" in raw_body.lower() or "too many requests" in raw_body.lower() or status_code == 429))
+    )
+
+    page_type = "web_page"
+    if waf_hit:
+        page_type = "waf_block"
+    elif redirected_to_login or (has_pw_form and title_is_login) or fin_is_login:
+        page_type = "login_form"
+    elif "json" in ctype.lower() or (visible_txt.startswith(("{", "[")) and "html" not in ctype.lower()):
+        page_type = "json_api"
+    elif status_code and status_code >= 400:
+        page_type = f"http_{status_code}"
+
+    exp_matched: bool | None = None
+    exp_clean = str(expected_text or "").strip()
+    if exp_clean:
+        exp_low = exp_clean.lower()
+        exp_matched = (exp_low in visible_txt.lower()) or (exp_low in raw_body.lower()) or (exp_low in html_title.lower())
+
+    info.update({
+        "final_url": final_url,
+        "http_status": status_code,
+        "content_type": ctype[:120],
+        "html_title": html_title,
+        "redirected": redirected,
+        "redirected_to_login": redirected_to_login,
+        "has_login_form": has_pw_form,
+        "blocked_or_waf": waf_hit,
+        "page_type": page_type,
+        "expected_text_matched": exp_matched,
+        "text_preview": visible_txt[:320],
+    })
+    return info
+
+
+def import_local_screenshot(
+    task_id: int,
+    local_image_path: str,
+    *,
+    url: str = "",
+    caption: str = "",
+    finding_id: int = 0,
+    source: str = "agent_live",
+) -> dict[str, Any]:
+    """Import an already-captured PNG/JPG/WebP screenshot (e.g., taken directly inside the
+    agent's authenticated browser session) into the Task's verified Screenshots gallery."""
+    tid = max(0, int(task_id or 0))
+    raw_p = str(local_image_path or "").strip()
+    if not raw_p:
+        return {"ok": False, "error": "local_image_path is empty"}
+
+    # Map container paths (/workspace/..., /evidence/...) to host paths when needed
+    candidates = [Path(raw_p)]
+    if raw_p.startswith("/workspace/"):
+        candidates.append(HERE / "dsh-workspace" / raw_p[len("/workspace/"):].lstrip("/"))
+    if raw_p.startswith("/evidence/"):
+        candidates.append(EVIDENCE_DIR / raw_p[len("/evidence/"):].lstrip("/"))
+
+    src = next((p for p in candidates if p.is_file()), None)
+    if src is None:
+        return {"ok": False, "error": f"local screenshot file not found: {raw_p}"}
+
+    size_bytes = src.stat().st_size
+    if size_bytes < MIN_IMG_BYTES:
+        return {"ok": False, "error": f"local screenshot too small ({size_bytes} bytes < {MIN_IMG_BYTES})"}
+
+    ext = src.suffix.lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        return {"ok": False, "error": f"unsupported image format: {ext}"}
+
+    shot_id = f"shot_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+    tdir = _task_dir(tid)
+    final_name = f"{shot_id}{'.png' if ext == '.png' else ext}"
+    dst_path = tdir / final_name
+    shutil.copy2(str(src), str(dst_path))
+
+    norm_url = _normalize_url(url) if url else ""
+    record = {
+        "id": shot_id,
+        "task_id": tid,
+        "name": final_name,
+        "rel_path": f"task-{tid}/{final_name}",
+        "url": norm_url or str(url or "").strip(),
+        "final_url": norm_url or str(url or "").strip(),
+        "title": str(caption or src.name)[:200],
+        "caption": str(caption or "").strip()[:280],
+        "finding_id": int(finding_id or 0),
+        "source": str(source or "agent_live").strip()[:40],
+        "full_page": False,
+        "http_status": 200,
+        "size_bytes": size_bytes,
+        "verified": True,
+        "verification_status": "verified_live_import",
+        "page_type": "live_session_capture",
+        "created_at": _now_iso(),
+    }
+    with _INDEX_LOCK:
+        items = _load_index(tid)
+        items.append(record)
+        _save_index(tid, items)
+    return {
+        "ok": True,
+        "verified": True,
+        "verification_status": "verified_live_import",
+        "screenshot": _enrich_record(record),
+    }
+
+
+def check_visual_evidence(task_id: int, finding_id: int = 0) -> dict[str, Any]:
+    """Quickly check whether a task (and optionally a specific finding_id) has verified screenshots."""
+    tid = max(0, int(task_id or 0))
+    fid = int(finding_id or 0)
+    listing = list_screenshots(tid)
+    shots = listing.get("screenshots") or []
+    verified_task = [s for s in shots if s.get("verified", True) and s.get("verification_status") not in ("suspect_login_redirect", "suspect_blocked", "expected_text_mismatch")]
+    verified_finding = [s for s in verified_task if fid > 0 and int(s.get("finding_id") or 0) == fid]
+    return {
+        "ok": True,
+        "task_id": tid,
+        "finding_id": fid,
+        "task_total_screenshots": len(shots),
+        "task_verified_screenshots": len(verified_task),
+        "finding_verified_screenshots": len(verified_finding),
+        "has_verified_task_evidence": len(verified_task) > 0,
+        "has_verified_finding_evidence": len(verified_finding) > 0,
+    }
+
+
+def _llama_server_has_free_slot(server_origin: str) -> bool | None:
+    """Return True if llama-server at server_origin has >=1 idle slot, False if all busy, None if unreachable."""
+    try:
+        req = urllib.request.Request(f"{server_origin.rstrip('/')}/slots", method="GET")
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            slots = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if isinstance(slots, list) and slots:
+            return any(not bool(s.get("is_processing")) for s in slots if isinstance(s, dict))
+        return True
+    except Exception:
+        return None
+
+
+def _describe_screenshot_best_effort(img_path: Path, timeout_sec: float = 22.0) -> tuple[str, str]:
+    """Best-effort, deadlock-free vision verification on an already-captured PNG.
+
+    NEVER blocks behind dead ports (e.g. stopped :8090) or saturated GPU slots
+    currently held by active ARTEX workers, and NEVER fails the screenshot capture.
+    """
+    try:
+        raw = img_path.read_bytes()
+        if not raw or len(raw) > 8 * 1024 * 1024:
+            return "", "skipped_size"
+        data_uri = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+    except Exception:
+        return "", "skipped_read_error"
+
+    prompt = (
+        "Describe FACTUALLY what this web screenshot shows in 3 concise bullet points: "
+        "(1) page type (login form, authenticated dashboard, API/JSON, error/404, etc.); "
+        "(2) visible headings, form fields, credentials/tables, or sensitive data; "
+        "(3) notable UI text. Be brief and literal."
+    )
+
+    # Candidate local multimodal servers in priority order:
+    # 1) Dedicated Vision server (:8093) if running
+    # 2) Primary multimodal server (:8091) ONLY if it has an idle slot (avoids worker self-deadlock!)
+    candidates = [
+        ("http://127.0.0.1:8093", "vision"),
+        ("http://127.0.0.1:8091", "exploit-specialist"),
+    ]
+    saw_busy = False
+    for origin, model_name in candidates:
+        slot_state = _llama_server_has_free_slot(origin)
+        if slot_state is None:
+            continue
+        if slot_state is False:
+            saw_busy = True
+            continue
+        body = json.dumps({
+            "model": model_name,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": data_uri}},
+                    {"type": "text", "text": prompt},
+                ],
+            }],
+            "temperature": 0.1,
+            "max_tokens": 320,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"{origin}/v1/chat/completions",
+            data=body,
+            headers={"Content-Type": "application/json", "Authorization": "Bearer sk-local"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            choices = data.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                content = str(((choices[0].get("message") or {}).get("content")) or "").strip()
+                if content:
+                    return content[:1000], "verified"
+        except Exception:
+            return "", "skipped_timeout"
+
+    return "", ("skipped_gpu_busy" if saw_busy else "skipped_unavailable")
+
+
 def capture_screenshot(
     task_id: int,
     url: str,
@@ -236,16 +587,35 @@ def capture_screenshot(
     width: int = 1280,
     height: int = 800,
     headers: dict[str, str] | None = None,
+    cookies: str = "",
+    authorization: str = "",
+    expected_text: str = "",
+    allow_login_page: bool = False,
+    verify_vision: bool = False,
+    local_image_path: str = "",
     dedupe: bool = False,
 ) -> dict[str, Any]:
     tid = max(0, int(task_id or 0))
+    # Direct live-session PNG import path (zero re-fetch, zero login redirect!)
+    if str(local_image_path or "").strip():
+        return import_local_screenshot(
+            tid,
+            local_image_path,
+            url=url,
+            caption=caption,
+            finding_id=finding_id,
+            source=source or "agent_live",
+        )
+
     norm_url = _normalize_url(url)
     if not norm_url:
         return {"ok": False, "error": f"invalid HTTP/HTTPS url: {url!r}"}
     if _is_skippable_binary(norm_url):
         return {"ok": False, "skipped": True, "error": f"binary/media asset skipped: {norm_url}"}
 
-    if dedupe:
+    eff_headers = _merge_auth_headers(headers=headers, cookies=cookies, authorization=authorization)
+
+    if dedupe and not eff_headers and not expected_text:
         with _INDEX_LOCK:
             existing = _load_index(tid)
         tdir = _task_dir(tid)
@@ -254,11 +624,60 @@ def capture_screenshot(
                 return {
                     "ok": True,
                     "deduped": True,
+                    "verified": bool(it.get("verified", True)),
+                    "verification_status": str(it.get("verification_status") or "verified"),
                     "screenshot": _enrich_record(it),
                 }
 
+    # Pre-flight authenticity check using exact same Cookie/Authorization/headers
+    probe = _probe_url_authenticity(norm_url, headers=eff_headers, expected_text=expected_text)
+    if probe.get("probed"):
+        # 1) Reject silent redirect to login page when target is NOT a login page and allow_login_page is False
+        if probe.get("redirected_to_login") and not allow_login_page:
+            return {
+                "ok": False,
+                "verified": False,
+                "verification_status": "suspect_login_redirect",
+                "requested_url": norm_url,
+                "final_url": probe.get("final_url"),
+                "http_status": probe.get("http_status"),
+                "title": probe.get("html_title") or "",
+                "page_type": probe.get("page_type"),
+                "text_preview": probe.get("text_preview") or "",
+                "error": (
+                    f"WRONG SCREENSHOT REJECTED (login redirect): requested '{norm_url}' landed on login/auth page "
+                    f"('{probe.get('final_url')}', title='{probe.get('html_title') or ''}', HTTP {probe.get('http_status')}). "
+                    "Do NOT attach a login screen as proof of authenticated access! Re-call capture_evidence_screenshot "
+                    "with your active session `cookies` / `headers` (`Cookie`, `Authorization`) or import a live browser PNG "
+                    "via `local_image_path` (set `allow_login_page=true` ONLY if the login page itself is the intended evidence)."
+                ),
+            }
+        # 2) Reject WAF/403/429 block screens unless explicitly allowed
+        if probe.get("blocked_or_waf") and not allow_login_page:
+            return {
+                "ok": False,
+                "verified": False,
+                "verification_status": "suspect_blocked",
+                "requested_url": norm_url,
+                "final_url": probe.get("final_url"),
+                "http_status": probe.get("http_status"),
+                "title": probe.get("html_title") or "",
+                "page_type": "waf_block",
+                "text_preview": probe.get("text_preview") or "",
+                "error": (
+                    f"WRONG SCREENSHOT REJECTED (WAF/block HTTP {probe.get('http_status')}): '{norm_url}' returned a block/challenge page. "
+                    "Pass your active session headers/cookies or import your live browser screenshot via `local_image_path` "
+                    "(or set `allow_login_page=true` ONLY if proving the block page itself)."
+                ),
+            }
+
     shot_id = f"shot_{int(time.time())}_{uuid.uuid4().hex[:6]}"
     temp_flat_name = f"_cap_{tid}_{shot_id}.png"
+    # Always pass describe=False to pipeline-shot-1 so Playwright returns the PNG
+    # in 1-3s instead of blocking up to 180s inside shot_server's LiteLLM/vFlat
+    # loop (which tries stopped :8090 first and can self-deadlock busy :8091 slots).
+    # When verify_vision=True, we run non-fatal, slot-aware vision verification
+    # right after the PNG is safely on disk.
     payload = {
         "url": norm_url,
         "out": temp_flat_name,
@@ -268,7 +687,7 @@ def capture_screenshot(
         "timeout_ms": int(timeout_ms or 20000),
         "width": int(width or 1280),
         "height": int(height or 800),
-        "headers": headers or {},
+        "headers": eff_headers,
         "describe": False,
     }
     req = urllib.request.Request(
@@ -306,6 +725,85 @@ def capture_screenshot(
             pass
         return {"ok": False, "error": f"captured image too small ({size_bytes} bytes < {MIN_IMG_BYTES})"}
 
+    rendered_title = str(res.get("title") or "").strip()[:200]
+    vision_desc = str(res.get("description") or "").strip()[:1000]
+    vision_status = "not_requested"
+    if verify_vision and not vision_desc:
+        vision_desc, vision_status = _describe_screenshot_best_effort(src_path, timeout_sec=22.0)
+    rendered_status = res.get("status") or probe.get("http_status")
+
+    # Post-render authenticity verification (catches JS/SPA client-side redirects to login or missing expected_text!)
+    exp_clean = str(expected_text or "").strip()
+    exp_matched = probe.get("expected_text_matched")
+    if exp_clean:
+        exp_low = exp_clean.lower()
+        if exp_low in rendered_title.lower() or (vision_desc and exp_low in vision_desc.lower()):
+            exp_matched = True
+        elif exp_matched is None and (probe.get("probed") or vision_desc):
+            exp_matched = False
+
+    req_path = urllib.parse.urlparse(norm_url).path or "/"
+    req_is_login = bool(_LOGIN_PATH_RE.search(req_path))
+    req_looks_protected = any(h in req_path.lower() for h in _PROTECTED_PATH_HINTS)
+    spa_login_detected = (
+        not allow_login_page
+        and not req_is_login
+        and (req_looks_protected or bool(eff_headers))
+        and (bool(_LOGIN_TITLE_RE.search(rendered_title)) or (vision_desc and "login" in vision_desc.lower() and "password" in vision_desc.lower()))
+    )
+
+    if spa_login_detected:
+        try:
+            src_path.unlink()
+        except Exception:
+            pass
+        return {
+            "ok": False,
+            "verified": False,
+            "verification_status": "suspect_login_redirect",
+            "requested_url": norm_url,
+            "final_url": probe.get("final_url") or norm_url,
+            "http_status": rendered_status,
+            "title": rendered_title,
+            "vision_description": vision_desc,
+            "error": (
+                f"WRONG SCREENSHOT REJECTED (SPA/rendered login page): '{norm_url}' rendered title '{rendered_title}' "
+                "which appears to be a login form instead of the protected content. Pass active `cookies`/`headers` "
+                "(or import your authenticated browser PNG via `local_image_path`, or set `allow_login_page=true` if intentional)."
+            ),
+        }
+
+    if exp_clean and exp_matched is False:
+        try:
+            src_path.unlink()
+        except Exception:
+            pass
+        return {
+            "ok": False,
+            "verified": False,
+            "verification_status": "expected_text_mismatch",
+            "requested_url": norm_url,
+            "final_url": probe.get("final_url") or norm_url,
+            "http_status": rendered_status,
+            "title": rendered_title,
+            "text_preview": probe.get("text_preview") or "",
+            "vision_description": vision_desc,
+            "error": (
+                f"WRONG SCREENSHOT REJECTED (expected_text not found): expected '{exp_clean}' on '{norm_url}', "
+                f"but page rendered title='{rendered_title}' (HTTP {rendered_status}). "
+                "Verify your URL/session cookies/headers or pass `local_image_path` from your authenticated session."
+            ),
+        }
+
+    verification_status = "verified"
+    warning_msg = ""
+    if probe.get("page_type") == "login_form" or bool(_LOGIN_TITLE_RE.search(rendered_title)):
+        verification_status = "verified_login_page"
+        warning_msg = (
+            "NOTE: Captured page appears to be a login/landing screen. If you are proving authenticated access "
+            "beyond login, re-capture with active `cookies`/`headers` or `local_image_path`."
+        )
+
     tdir = _task_dir(tid)
     final_name = f"{shot_id}.png"
     dst_path = tdir / final_name
@@ -317,13 +815,20 @@ def capture_screenshot(
         "name": final_name,
         "rel_path": f"task-{tid}/{final_name}",
         "url": norm_url,
-        "title": str(res.get("title") or "").strip()[:200],
+        "final_url": probe.get("final_url") or norm_url,
+        "title": rendered_title,
         "caption": str(caption or "").strip()[:280],
         "finding_id": int(finding_id or 0),
         "source": str(source or "manual").strip()[:40],
         "full_page": bool(full_page),
-        "http_status": res.get("status"),
+        "http_status": rendered_status,
         "size_bytes": size_bytes,
+        "verified": True,
+        "verification_status": verification_status,
+        "page_type": probe.get("page_type") or "web_page",
+        "has_auth_headers": bool(eff_headers),
+        "expected_text_matched": exp_matched,
+        "vision_description": vision_desc,
         "created_at": _now_iso(),
     }
 
@@ -332,10 +837,24 @@ def capture_screenshot(
         items.append(record)
         _save_index(tid, items)
 
-    return {
+    out_resp: dict[str, Any] = {
         "ok": True,
+        "verified": True,
+        "verification_status": verification_status,
+        "final_url": record["final_url"],
+        "http_status": rendered_status,
+        "title": rendered_title,
+        "page_type": record["page_type"],
+        "text_preview": (probe.get("text_preview") or "")[:240],
         "screenshot": _enrich_record(record),
     }
+    if vision_desc:
+        out_resp["vision_description"] = vision_desc
+    if verify_vision:
+        out_resp["vision_status"] = vision_status
+    if warning_msg:
+        out_resp["warning"] = warning_msg
+    return out_resp
 
 
 def extract_urls_from_text(text: str, base_origin: str = "") -> list[str]:

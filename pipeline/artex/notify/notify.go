@@ -30,8 +30,9 @@ const (
 
 // Event kinds, corresponding to notification_events.kind.
 const (
-	EventFindingCreated       = "finding_created"
-	EventFindingStatusChanged = "finding_status_changed"
+	EventFindingCreated         = "finding_created"
+	EventFindingStatusChanged   = "finding_status_changed"
+	EventOperatorInputRequested = "operator_input_requested"
 )
 
 // InitKind is the fallback value for an empty kind in config.

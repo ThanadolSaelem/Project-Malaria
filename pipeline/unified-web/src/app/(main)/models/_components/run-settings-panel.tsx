@@ -1009,7 +1009,7 @@ export function RunSettingsPanel({
                 {/* MEMORY */}
                 <div className="grid gap-3">
                   <div className="font-semibold text-muted-foreground text-xs uppercase tracking-wider">Memory</div>
-                  <div className="grid min-w-0 gap-4 md:grid-cols-3">
+                  <div className="grid min-w-0 gap-4 md:grid-cols-2 lg:grid-cols-4">
                     <div className="grid min-w-0 gap-1.5">
                       <Label className="text-xs">KV Cache Dtype</Label>
                       <Select
@@ -1027,7 +1027,7 @@ export function RunSettingsPanel({
                       </Select>
                     </div>
 
-                    <div className="grid gap-1.5">
+                    <div className="grid min-w-0 gap-1.5">
                       <Label className="text-xs">GPU Layers (-ngl)</Label>
                       <Input
                         type="number"
@@ -1039,7 +1039,7 @@ export function RunSettingsPanel({
                       />
                     </div>
 
-                    <div className="grid gap-1.5">
+                    <div className="grid min-w-0 gap-1.5">
                       <Label className="text-xs">Context Checkpoints</Label>
                       <Input
                         type="number"
@@ -1047,6 +1047,24 @@ export function RunSettingsPanel({
                         max={64}
                         value={draft.ctx_checkpoints}
                         onChange={(e) => patch({ ctx_checkpoints: Math.max(0, Number(e.target.value) || 0) })}
+                        className="font-mono"
+                      />
+                    </div>
+
+                    <div className="grid min-w-0 gap-1.5">
+                      <Label className="text-xs" title="ขนาด RAM Prompt Cache (--cache-ram MiB) เพื่อกันไม่ให้ทิ้ง cache เวลาสลับงาน (-1=ไม่จำกัด, 0=ปิด, 24576=24 GB)">
+                        Prompt Cache RAM (MiB)
+                      </Label>
+                      <Input
+                        type="number"
+                        min={-1}
+                        max={98304}
+                        step={1024}
+                        value={draft.cache_ram_mib ?? 16384}
+                        onChange={(e) => {
+                          const n = Number(e.target.value);
+                          patch({ cache_ram_mib: Number.isFinite(n) ? Math.max(-1, Math.trunc(n)) : 16384 });
+                        }}
                         className="font-mono"
                       />
                     </div>
@@ -1246,6 +1264,7 @@ export function RunSettingsPanel({
                             ubatch_size: 1024,
                             kv_cache_type: "q8_0",
                             ctx_checkpoints: 20,
+                            cache_ram_mib: 24576,
                             speculative_mode: "off",
                             temperature: 1.0,
                             top_k: 0,

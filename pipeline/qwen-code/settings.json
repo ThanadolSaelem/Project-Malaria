@@ -29,7 +29,7 @@
           "modalities": {
             "image": true
           },
-          "contextWindowSize": 131072
+          "contextWindowSize": 262144
         }
       },
       {
@@ -77,18 +77,12 @@
         "envKey": "OPENAI_API_KEY"
       },
       {
-        "id": "inkling-2-mini-cyber-iq4-nl",
-        "name": "Inkling-2-Mini-Cyber-IQ4_NL",
+        "id": "embedding",
+        "name": "Embedding (Qwen3-0.6B · RAG)",
         "baseUrl": "http://litellm:4000/v1",
         "envKey": "OPENAI_API_KEY",
-        "capabilities": {
-          "vision": true
-        },
         "generationConfig": {
-          "modalities": {
-            "image": true
-          },
-          "contextWindowSize": 131072
+          "contextWindowSize": 4096
         }
       }
     ]

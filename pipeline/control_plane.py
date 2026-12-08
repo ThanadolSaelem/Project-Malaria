@@ -2960,6 +2960,14 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             self._send_json(screenshot_manager.list_screenshots(tid, q=q_str))
             return
 
+        if path == "/api/model-studio/screenshots/check":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            raw_fid = (qs.get("finding_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            fid = int(raw_fid) if raw_fid.isdigit() else 0
+            self._send_json(screenshot_manager.check_visual_evidence(tid, finding_id=fid))
+            return
+
         if path == "/api/model-studio/screenshots/file":
             raw_tid = (qs.get("task_id") or ["0"])[0].strip()
             tid = int(raw_tid) if raw_tid.isdigit() else 0
@@ -3306,6 +3314,8 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/model-studio/screenshots/capture":
+            raw_hdrs = body.get("headers")
+            hdrs = raw_hdrs if isinstance(raw_hdrs, dict) else None
             res = screenshot_manager.capture_screenshot(
                 task_id=int(body.get("task_id") or 0),
                 url=str(body.get("url") or ""),
@@ -3316,6 +3326,13 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                 wait_until=str(body.get("wait_until") or "load"),
                 wait_selector=str(body.get("wait_selector") or ""),
                 timeout_ms=int(body.get("timeout_ms") or 20000),
+                headers=hdrs,
+                cookies=str(body.get("cookies") or ""),
+                authorization=str(body.get("authorization") or ""),
+                expected_text=str(body.get("expected_text") or ""),
+                allow_login_page=bool(body.get("allow_login_page", False)),
+                verify_vision=bool(body.get("verify_vision", False)),
+                local_image_path=str(body.get("local_image_path") or ""),
                 dedupe=bool(body.get("dedupe", False)),
             )
             self._send_json(res, status=200 if res.get("ok") else 400)

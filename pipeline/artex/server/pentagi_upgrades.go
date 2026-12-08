@@ -909,58 +909,87 @@ func (s *Server) notifyFPFeedback(findingID int64, label, note string) {
 func (s *Server) toolCaptureEvidenceScreenshot() actool.CoreTool {
 	return wrTool(
 		"capture_evidence_screenshot",
-		"Capture a live headless Chromium PNG screenshot of an HTTP/HTTPS URL (web page, exposed JS/CSS source, login/dashboard, or confirmed vulnerability endpoint) and attach it directly to the Task's Screenshots evidence gallery and Report Studio .docx evidence folder.",
+		"MANDATORY visual proof tool: capture a verified headless Chromium PNG screenshot IMMEDIATELY at the moment you discover any accessible web page, console, exposed endpoint, API/JS source, or vulnerability — BEFORE moving on (so you never lose session state or get WAF-blocked). Supports passing active session `cookies`, `authorization`, `headers`, `expected_text` (auto-rejects silent login redirects or WAF block screens!), `verify_vision` (AI visual verification), or `local_image_path` (register a PNG already taken from your live authenticated browser session). Findings without verified visual proof are treated as UNRELIABLE.",
 		objSchema(map[string]any{
-			"url":           strParam("full http:// or https:// URL to screenshot"),
-			"caption":       strParam("short factual evidence caption describing what this screenshot proves"),
-			"finding_id":    map[string]any{"type": "integer", "description": "optional finding ID to associate this screenshot with"},
-			"task_id":       strParam("optional task id (auto-resolved from active task/conversation if omitted)"),
-			"full_page":     map[string]any{"type": "boolean", "description": "capture full scrollable page height (default false for crisp viewport evidence)"},
-			"wait_selector": strParam("optional CSS selector to wait for before taking screenshot"),
-		}, "url"),
+			"url":              strParam("full http:// or https:// URL to screenshot (optional only when local_image_path is provided)"),
+			"caption":          strParam("short factual evidence caption describing what this screenshot proves"),
+			"finding_id":       map[string]any{"type": "integer", "description": "optional finding ID to associate this screenshot with"},
+			"task_id":          strParam("optional task id (auto-resolved from active task/conversation if omitted)"),
+			"cookies":          strParam("active Cookie header string (e.g. 'session=abc; csrftoken=xyz') — REQUIRED when capturing authenticated pages so the browser does not get redirected to /login"),
+			"authorization":    strParam("active Authorization header (e.g. 'Bearer eyJ...' or 'Basic ...') — REQUIRED for token/basic-auth protected views"),
+			"headers":          map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "optional extra HTTP headers (e.g. X-API-Key, Host, X-Forwarded-For, custom auth headers)"},
+			"expected_text":    strParam("distinctive text/heading/key you observed on the REAL target page — if missing from the rendered page (e.g. login redirect or error), the capture is automatically rejected so wrong screenshots are never saved"),
+			"allow_login_page": map[string]any{"type": "boolean", "description": "set true ONLY when intentionally capturing a login screen or WAF/403 block page itself as evidence (default false — rejects silent login redirects!)"},
+			"verify_vision":    map[string]any{"type": "boolean", "description": "run local vFlat + Vision verification on the captured PNG and return a factual visual description of what is actually visible (recommended for critical findings)"},
+			"local_image_path": strParam("optional path to an existing PNG already captured from your live authenticated browser/Playwright session (registers it directly into the Task gallery with zero re-fetch or login redirect)"),
+			"full_page":        map[string]any{"type": "boolean", "description": "capture full scrollable page height (default false for crisp viewport evidence)"},
+			"wait_selector":    strParam("optional CSS selector to wait for before taking screenshot"),
+		}, "caption"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				URL          string          `json:"url"`
-				Caption      string          `json:"caption"`
-				FindingID    json.RawMessage `json:"finding_id"`
-				TaskID       json.RawMessage `json:"task_id"`
-				FullPage     bool            `json:"full_page"`
-				WaitSelector string          `json:"wait_selector"`
+				URL            string            `json:"url"`
+				Caption        string            `json:"caption"`
+				FindingID      json.RawMessage   `json:"finding_id"`
+				TaskID         json.RawMessage   `json:"task_id"`
+				Cookies        string            `json:"cookies"`
+				Authorization  string            `json:"authorization"`
+				Headers        map[string]string `json:"headers"`
+				ExpectedText   string            `json:"expected_text"`
+				AllowLoginPage bool              `json:"allow_login_page"`
+				VerifyVision   bool              `json:"verify_vision"`
+				LocalImagePath string            `json:"local_image_path"`
+				FullPage       bool              `json:"full_page"`
+				WaitSelector   string            `json:"wait_selector"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			u := strings.TrimSpace(a.URL)
-			if u == "" {
-				return actool.Errorf("url is required"), nil
+			localP := strings.TrimSpace(a.LocalImagePath)
+			if u == "" && localP == "" {
+				return actool.Errorf("either url or local_image_path is required"), nil
 			}
 			tid := s.resolveToolTaskID(ctx, a.TaskID)
 			fid := parseProfileID(a.FindingID)
-			payload, _ := json.Marshal(map[string]any{
-				"task_id":       tid,
-				"url":           u,
-				"caption":       strings.TrimSpace(a.Caption),
-				"finding_id":    fid,
-				"source":        "agent",
-				"full_page":     a.FullPage,
-				"wait_selector": strings.TrimSpace(a.WaitSelector),
-				"dedupe":        false,
-			})
-			reqCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
+			payloadMap := map[string]any{
+				"task_id":          tid,
+				"url":              u,
+				"caption":          strings.TrimSpace(a.Caption),
+				"finding_id":       fid,
+				"source":           "agent",
+				"full_page":        a.FullPage,
+				"wait_selector":    strings.TrimSpace(a.WaitSelector),
+				"cookies":          strings.TrimSpace(a.Cookies),
+				"authorization":    strings.TrimSpace(a.Authorization),
+				"expected_text":    strings.TrimSpace(a.ExpectedText),
+				"allow_login_page": a.AllowLoginPage,
+				"verify_vision":    a.VerifyVision,
+				"local_image_path": localP,
+				"dedupe":           false,
+			}
+			if len(a.Headers) > 0 {
+				payloadMap["headers"] = a.Headers
+			}
+			payload, _ := json.Marshal(payloadMap)
+			timeout := 45 * time.Second
+			if a.VerifyVision {
+				timeout = 120 * time.Second
+			}
+			reqCtx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 			req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, screenshotsBaseURL()+"/capture", bytes.NewReader(payload))
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			req.Header.Set("Content-Type", "application/json")
-			resp, err := (&http.Client{Timeout: 40 * time.Second}).Do(req)
+			resp, err := (&http.Client{Timeout: timeout}).Do(req)
 			if err != nil {
 				return actool.Errorf("screenshot service unreachable: " + err.Error()), nil
 			}
 			defer resp.Body.Close()
 			raw, _ := io.ReadAll(resp.Body)
 			if resp.StatusCode >= 400 {
-				return actool.Errorf("screenshot capture failed: " + string(raw)), nil
+				return actool.Errorf("screenshot capture rejected/failed: " + string(raw)), nil
 			}
 			return actool.Text(string(raw)), nil
 		},

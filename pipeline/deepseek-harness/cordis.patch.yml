@@ -26,9 +26,8 @@
             input: [text, image]
           - id: or-nemo
             name: "OpenRouter (GLM-5.3 Cloud)"
-          - id: inkling-2-mini-cyber-iq4-nl
-            name: "Inkling-2-Mini-Cyber-IQ4_NL"
-            input: [text, image]
+          - id: embedding
+            name: "Embedding (Qwen3-0.6B · RAG)"
         compat:
           supportsDeveloperRole: false
           maxTokensField: max_tokens

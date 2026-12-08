@@ -128,11 +128,23 @@ model_list:
       model: nvidia/nemotron-3.5-super-vl:free
       api_key: os.environ/OPENROUTER_API_KEY
 
-  # ---- Inkling-2-Mini-Cyber-IQ4_NL ----
-  - model_name: inkling-2-mini-cyber-iq4-nl
+  # ---- Embedding (Qwen3-0.6B · RAG) ----
+  - model_name: embedding
     litellm_params:
-      model: openai/inkling-2-mini-cyber-iq4-nl
-      api_base: http://host.docker.internal:8094/v1
+      model: openai/embedding
+      api_base: http://host.docker.internal:8095/v1
+      api_key: "sk-local"
+
+  - model_name: qwen3-embedding
+    litellm_params:
+      model: openai/embedding
+      api_base: http://host.docker.internal:8095/v1
+      api_key: "sk-local"
+
+  - model_name: qwen3-embedding-0.6b
+    litellm_params:
+      model: openai/embedding
+      api_base: http://host.docker.internal:8095/v1
       api_key: "sk-local"
 
 general_settings:

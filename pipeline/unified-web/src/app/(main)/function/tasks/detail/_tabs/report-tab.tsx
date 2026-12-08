@@ -679,19 +679,19 @@ export function ReportTab({ taskId }: { taskId: string }) {
       : 10;
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex min-w-0 w-full flex-col gap-4">
       {/* Card 1: Template Library (Upload .docx / .md + Extracted Blueprints) */}
-      <Card>
+      <Card className="min-w-0 w-full overflow-hidden">
         <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 pb-3">
-          <div>
+          <div className="min-w-0 flex-1">
             <CardTitle className="flex items-center gap-2 text-sm">
-              <FileTextIcon className="size-4" /> Report Templates & Completeness Blueprint
+              <FileTextIcon className="size-4 shrink-0" /> Report Templates & Completeness Blueprint
             </CardTitle>
             <p className="mt-1 text-muted-foreground text-xs">
               อัปโหลดไฟล์แม่แบบ Word (.docx) หรือ Markdown (.md) ของคุณเอง ระบบจะสกัดหัวข้อ หัวข้อย่อย และตารางทั้งหมดเพื่อบังคับให้โมเดลเติมข้อมูลจนครบ 100%
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             <input
               ref={tplInputRef}
               type="file"
@@ -714,7 +714,7 @@ export function ReportTab({ taskId }: { taskId: string }) {
             </Button>
           </div>
         </CardHeader>
-        <CardContent className="grid gap-2">
+        <CardContent className="flex min-w-0 flex-col gap-2">
           {templates.map((tpl) => {
             const isSelected = selectedTemplateId === tpl.id;
             const isExpanded = expandedTemplateId === tpl.id;
@@ -722,48 +722,48 @@ export function ReportTab({ taskId }: { taskId: string }) {
               <div
                 key={tpl.id}
                 className={cn(
-                  "rounded-lg border p-3 transition-colors",
+                  "min-w-0 w-full overflow-hidden rounded-lg border p-3 transition-colors",
                   isSelected ? "border-foreground bg-muted/50" : "border-border bg-card/50 hover:border-foreground/40",
                 )}
               >
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 sm:flex-nowrap">
                   <button
                     type="button"
-                    className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                    className="flex min-w-0 flex-1 items-start gap-2.5 text-left"
                     onClick={() => setSelectedTemplateId(tpl.id)}
                   >
                     <span
                       className={cn(
-                        "flex size-4 shrink-0 items-center justify-center rounded-full border",
+                        "mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border",
                         isSelected ? "border-foreground bg-foreground text-background" : "border-muted-foreground/40",
                       )}
                     >
                       {isSelected && <CheckIcon className="size-2.5" />}
                     </span>
                     <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="truncate font-medium text-sm">{tpl.name}</span>
-                        <Badge variant="outline" className="font-mono text-[10px] uppercase">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <span className="break-words font-medium text-sm">{tpl.name}</span>
+                        <Badge variant="outline" className="shrink-0 font-mono text-[10px] uppercase">
                           .{tpl.format}
                         </Badge>
                         {tpl.is_default && (
-                          <Badge className="bg-foreground text-background text-[10px] hover:bg-foreground">
+                          <Badge className="shrink-0 bg-foreground text-background text-[10px] hover:bg-foreground">
                             Default
                           </Badge>
                         )}
                       </div>
-                      <p className="mt-0.5 truncate text-muted-foreground text-xs">{tpl.description}</p>
+                      <p className="mt-0.5 line-clamp-2 break-words text-muted-foreground text-xs">{tpl.description}</p>
                     </div>
                   </button>
 
                   <div className="flex shrink-0 items-center gap-1.5">
-                    <span className="font-mono text-[11px] text-muted-foreground">
+                    <span className="whitespace-nowrap font-mono text-[11px] text-muted-foreground">
                       {tpl.section_count} บท · {tpl.subsection_count} ข้อย่อย · {tpl.table_count} ตาราง
                     </span>
                     <Button
                       size="sm"
                       variant="ghost"
-                      className="h-7 px-2 text-xs"
+                      className="h-7 shrink-0 px-2 text-xs"
                       onClick={() => setExpandedTemplateId(isExpanded ? null : tpl.id)}
                     >
                       {isExpanded ? <ChevronDownIcon className="size-3.5" /> : <ChevronRightIcon className="size-3.5" />}
@@ -773,7 +773,7 @@ export function ReportTab({ taskId }: { taskId: string }) {
                       <Button
                         size="icon"
                         variant="ghost"
-                        className="size-7"
+                        className="size-7 shrink-0"
                         title="ตั้งเป็นค่าเริ่มต้น"
                         onClick={() => void handleSetDefault(tpl.id)}
                       >
@@ -784,7 +784,7 @@ export function ReportTab({ taskId }: { taskId: string }) {
                       <Button
                         size="icon"
                         variant="ghost"
-                        className="size-7 text-muted-foreground hover:text-foreground"
+                        className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
                         title="ลบแม่แบบ"
                         onClick={() => void handleDeleteTemplate(tpl)}
                       >
@@ -795,21 +795,21 @@ export function ReportTab({ taskId }: { taskId: string }) {
                 </div>
 
                 {isExpanded && (
-                  <div className="mt-2.5 grid gap-1.5 border-t pt-2.5 text-xs">
+                  <div className="mt-2.5 flex min-w-0 flex-col gap-1.5 border-t pt-2.5 text-xs">
                     {tpl.sections.map((sec) => (
-                      <div key={sec.id} className="rounded-md bg-muted/40 px-2.5 py-2">
-                        <div className="font-medium text-foreground">{sec.title}</div>
+                      <div key={sec.id} className="min-w-0 rounded-md bg-muted/40 px-2.5 py-2">
+                        <div className="break-words font-medium text-foreground">{sec.title}</div>
                         {sec.subsections.length > 0 && (
                           <div className="mt-1 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
                             {sec.subsections.map((sub) => (
-                              <span key={sub} className="rounded border bg-background px-1.5 py-0.5">
+                              <span key={sub} className="break-words rounded border bg-background px-1.5 py-0.5">
                                 {sub}
                               </span>
                             ))}
                           </div>
                         )}
                         {sec.table_headers.length > 0 && (
-                          <div className="mt-1 font-mono text-[11px] text-muted-foreground">
+                          <div className="mt-1 break-words font-mono text-[11px] text-muted-foreground">
                             ตารางบังคับ:{" "}
                             {sec.table_headers.map((cols, idx) => `[${idx + 1}] ${cols.join(" | ")}`).join(" · ")}
                           </div>

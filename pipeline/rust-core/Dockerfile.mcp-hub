@@ -1,0 +1,13 @@
+# Multi-stage ultra-slim Rust Unified MCP Hub (memory :8002 + specialist :8003 + search :8004)
+FROM rust:1-slim-bookworm AS builder
+WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY Cargo.toml Cargo.lock /src/
+COPY crates /src/crates
+RUN cargo build --release --bin malaria-mcp-hub
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /src/target/release/malaria-mcp-hub /usr/local/bin/malaria-mcp-hub
+EXPOSE 8002 8003 8004
+ENTRYPOINT ["/usr/local/bin/malaria-mcp-hub"]
