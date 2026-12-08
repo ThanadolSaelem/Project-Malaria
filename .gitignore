@@ -83,9 +83,8 @@ pipeline/artex/skills/learned-*/
 pipeline/skills/learned-*/
 pipeline/pomanderestore/
 
-# Rust compiled build artifacts & temporary rendering assets
+# Rust compiled build artifacts
 pipeline/rust-core/target/
-pipeline/reporting/_assets_dots.png
 
 
 
