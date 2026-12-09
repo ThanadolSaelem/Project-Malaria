@@ -557,7 +557,7 @@ def read_gguf_metadata(path_str: str) -> dict[str, Any]:
             info["kind"] = "lora"
         elif arch in ("clip", "projector"):
             info["kind"] = "mmproj"
-        elif arch in ("dflash", "dspark"):
+        elif arch in ("dflash", "dflash2", "dspark"):
             info["kind"] = "drafter"
 
     _GGUF_CACHE[str(path)] = (st.st_mtime, st.st_size, dict(info))
@@ -570,7 +570,7 @@ def _classify_gguf_kind(filename: str) -> str:
         return "mmproj"
     if any(tok in low for tok in ("lora", "adapter")):
         return "lora"
-    if any(tok in low for tok in ("dspark", "dflash", "eagle")):
+    if any(tok in low for tok in ("dspark", "dflash", "eagle")) or low.startswith(("mtp-", "mtp_")):
         return "drafter"
     return "model"
 
@@ -929,7 +929,7 @@ def estimate_slot_memory(slot: dict[str, Any], meta: Optional[dict[str, Any]] = 
             mmproj_gib = round(mp.stat().st_size / (1024 ** 3), 2)
 
     draft_gib = 0.0
-    if slot.get("speculative_mode") == "dspark" and slot.get("draft_model_path"):
+    if slot.get("speculative_mode") in ("dspark", "dflash2", "dflash", "mtp") and slot.get("draft_model_path"):
         dp = Path(slot["draft_model_path"])
         if dp.is_file():
             draft_gib = round(dp.stat().st_size / (1024 ** 3), 2)
@@ -1026,11 +1026,17 @@ def build_slot_argv(slot: dict[str, Any], include_sandbox: bool = True) -> list[
     spec_mode = str(slot.get("speculative_mode") or "auto")
     is_inkling = "inkling" in model_low or "inkling" in alias_low
 
-    if spec_mode == "dspark" and slot.get("draft_model_path"):
+    if spec_mode in ("dspark", "dflash2", "dflash", "mtp") and slot.get("draft_model_path"):
+        spec_type = (
+            "draft-mtp" if spec_mode == "mtp"
+            else ("draft-dflash2" if spec_mode == "dflash2"
+                  else ("draft-dflash" if spec_mode == "dflash" else "draft-dspark"))
+        )
+        default_n_max = 3 if spec_mode == "mtp" else (8 if spec_mode == "dflash2" else 2)
         argv.extend([
             "--model-draft", str(slot["draft_model_path"]),
-            "--spec-type", "draft-dspark",
-            "--spec-draft-n-max", str(int(slot.get("draft_n_max") or 2)),
+            "--spec-type", spec_type,
+            "--spec-draft-n-max", str(int(slot.get("draft_n_max") or default_n_max)),
             "--spec-draft-p-min", "0",
             "-ngld", str(int(slot.get("gpu_layers") or 99)),
         ])
@@ -1083,7 +1089,11 @@ def build_slot_argv(slot: dict[str, Any], include_sandbox: bool = True) -> list[
 
     argv.append("--jinja")
 
-    effort = str(slot.get("reasoning_effort") or "").strip()
+    effort = str(slot.get("reasoning_effort") or "").strip().lower()
+    is_qwen4_family = any(k in model_low for k in ("qwen4", "dark-frost", "cyber-frost"))
+    if is_qwen4_family and effort == "medium":
+        # Qwen4 / Frost Jinja templates only accept: xhigh, high, low, off (medium raises HTTP 500!)
+        effort = "high"
     if effort:
         argv.extend(["--chat-template-kwargs", json.dumps({"reasoning_effort": effort})])
 

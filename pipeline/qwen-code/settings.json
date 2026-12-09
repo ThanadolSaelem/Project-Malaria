@@ -14,7 +14,7 @@
           "modalities": {
             "image": true
           },
-          "contextWindowSize": 87381
+          "contextWindowSize": 131072
         }
       },
       {
@@ -29,7 +29,7 @@
           "modalities": {
             "image": true
           },
-          "contextWindowSize": 262144
+          "contextWindowSize": 131072
         }
       },
       {
@@ -83,6 +83,21 @@
         "envKey": "OPENAI_API_KEY",
         "generationConfig": {
           "contextWindowSize": 4096
+        }
+      },
+      {
+        "id": "dark-frost-35b-ud-iq4-xs-00001-of-00002",
+        "name": "Dark-Frost-35B-UD-IQ4_XS",
+        "baseUrl": "http://litellm:4000/v1",
+        "envKey": "OPENAI_API_KEY",
+        "capabilities": {
+          "vision": true
+        },
+        "generationConfig": {
+          "modalities": {
+            "image": true
+          },
+          "contextWindowSize": 131072
         }
       }
     ]

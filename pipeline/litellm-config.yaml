@@ -147,6 +147,13 @@ model_list:
       api_base: http://host.docker.internal:8095/v1
       api_key: "sk-local"
 
+  # ---- Dark-Frost-35B-UD-IQ4_XS ----
+  - model_name: dark-frost-35b-ud-iq4-xs-00001-of-00002
+    litellm_params:
+      model: openai/dark-frost-35b-ud-iq4-xs-00001-of-00002
+      api_base: http://host.docker.internal:8094/v1
+      api_key: "sk-local"
+
 general_settings:
   dangerously_permit_weak_or_unset_master_key: true
 

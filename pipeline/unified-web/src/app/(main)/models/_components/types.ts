@@ -80,7 +80,7 @@ export interface SlotConfig {
   ctx_size: number;
   gpu_layers: number;
   kv_cache_type: "f16" | "q8_0" | "q4_0";
-  speculative_mode: "auto" | "dspark" | "off";
+  speculative_mode: "auto" | "dspark" | "dflash2" | "mtp" | "off";
   draft_model_path: string;
   draft_n_max: number;
   parallel_slots: number;
@@ -146,7 +146,7 @@ export function estimateClientMemory(draft: SlotConfig, ggufs: GGUFInfo[]): Slot
   }
 
   let draft_gib = 0;
-  if (draft.speculative_mode === "dspark" && draft.draft_model_path) {
+  if ((draft.speculative_mode === "dspark" || draft.speculative_mode === "dflash2" || draft.speculative_mode === "mtp") && draft.draft_model_path) {
     const df = ggufs.find((g) => g.path === draft.draft_model_path || g.display_path === draft.draft_model_path);
     draft_gib = df?.size_gib ?? 0.45;
   }

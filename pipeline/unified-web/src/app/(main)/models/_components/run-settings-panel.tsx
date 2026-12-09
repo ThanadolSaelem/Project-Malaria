@@ -1099,13 +1099,24 @@ export function RunSettingsPanel({
                       <Label className="text-xs">Speculative Decoding</Label>
                       <Select
                         value={draft.speculative_mode}
-                        onValueChange={(v) => patch({ speculative_mode: v as SlotConfig["speculative_mode"] })}
+                        onValueChange={(v) => {
+                          const mode = v as SlotConfig["speculative_mode"];
+                          if (mode === "dflash2") {
+                            patch({ speculative_mode: mode, draft_n_max: Math.max(draft.draft_n_max || 0, 8) });
+                          } else if (mode === "mtp") {
+                            patch({ speculative_mode: mode, draft_n_max: 3 });
+                          } else {
+                            patch({ speculative_mode: mode });
+                          }
+                        }}
                       >
                         <SelectTrigger className="w-full min-w-0">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
                           <SelectItem value="auto">Auto (ngram-mod · เร็วสุดบน Mac)</SelectItem>
+                          <SelectItem value="mtp">MTP Drafter (Dark-Frost / Qwen4 · เร็วขึ้น ~1.8x)</SelectItem>
+                          <SelectItem value="dflash2">DFlash2 Drafter (Cyber-Frost / Qwen4 · เร็วขึ้น ~2x)</SelectItem>
                           <SelectItem value="dspark">DSpark Drafter (sidecar .gguf)</SelectItem>
                           <SelectItem value="off">Off</SelectItem>
                         </SelectContent>
@@ -1147,10 +1158,16 @@ export function RunSettingsPanel({
                     </div>
                   </div>
 
-                  {draft.speculative_mode === "dspark" && (
+                  {(draft.speculative_mode === "dspark" || draft.speculative_mode === "dflash2" || draft.speculative_mode === "mtp") && (
                     <div className="grid min-w-0 gap-3 rounded-lg border bg-muted/20 p-3 md:grid-cols-3">
                       <div className="grid min-w-0 gap-1.5 md:col-span-2">
-                        <Label className="text-xs">DSpark Drafter File (.gguf)</Label>
+                        <Label className="text-xs">
+                          {draft.speculative_mode === "mtp"
+                            ? "MTP Draft Head File (.gguf)"
+                            : draft.speculative_mode === "dflash2"
+                              ? "DFlash2 Drafter File (.gguf)"
+                              : "DSpark Drafter File (.gguf)"}
+                        </Label>
                         <Select
                           value={
                             drafterFiles.some(
