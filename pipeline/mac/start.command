@@ -212,7 +212,7 @@ fi
 export HOST_LAN_IP="$("$HERE/mobile-link.sh" --ip-only 2>/dev/null || true)"
 "$HERE/mobile-link.sh" --start-watcher 2>/dev/null || true
 
-COMPOSE_ARGS=(docker compose -f docker-compose.yml -f docker-compose.mac.yml --profile full up -d)
+COMPOSE_ARGS=(docker compose -f docker-compose.yml -f docker-compose.mac.yml -f docker-compose.rust.yml --profile full up -d)
 if [ "$DO_BUILD" = "1" ]; then
   COMPOSE_ARGS+=(--build)
 fi
@@ -271,7 +271,8 @@ echo ""
 echo "─── Docker Stack & Gateway Endpoints ───────────────────────────"
 check_status_line "Unified Web Portal (:3000)"       "http://127.0.0.1:3000/" '^(200|302|307)$'
 check_status_line "Model Studio via Gateway"         "http://127.0.0.1:3000/model-studio-api/state" '^200$'
-check_status_line "LiteLLM Router (:4000)"           "http://127.0.0.1:4000/health/liveliness" '^200$'
+check_status_line "Rust LLM Gateway (:4000)"         "http://127.0.0.1:4000/health/liveliness" '^200$'
+check_status_line "Rust MCP Hub (:8002-8004)"        "http://127.0.0.1:8002/hub/health" '^200$'
 check_status_line "Deep Agent IDE (:3080)"           "http://127.0.0.1:3080/" '^(200|302|401)$'
 check_status_line "ARTEX Pentest Core (:8787)"       "http://127.0.0.1:8787/api/health" '^200$'
 check_status_line "ScopeSentry ASM (:8082)"          "http://127.0.0.1:8082/" '^(200|302)$'

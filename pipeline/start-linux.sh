@@ -27,9 +27,9 @@ echo "[2/2] Building and starting Docker stack (Unified Web on http://127.0.0.1:
 cd "$SCRIPT_DIR"
 ARCH="$(uname -m)"
 if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
-  docker compose -f docker-compose.yml -f docker-compose.mac.yml --profile full up -d --build
+  docker compose -f docker-compose.yml -f docker-compose.mac.yml -f docker-compose.rust.yml --profile full up -d --build
 else
-  docker compose -f docker-compose.yml --profile full up -d --build
+  docker compose -f docker-compose.yml -f docker-compose.rust.yml --profile full up -d --build
 fi
 
 echo ""

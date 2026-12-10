@@ -2,17 +2,19 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 
 import {
   ArrowUpIcon,
   Bot,
   ChevronDownIcon,
   ChevronRightIcon,
+  ClockIcon,
+  DownloadIcon,
   FileTextIcon,
   FolderOpenIcon,
   FolderUpIcon,
   GlobeIcon,
+  HelpCircleIcon,
   ListChecksIcon,
   Loader2Icon,
   MoreHorizontalIcon,
@@ -25,10 +27,11 @@ import {
   RadarIcon,
   RefreshCwIcon,
   ShieldAlertIcon,
+  ShieldCheckIcon,
   SlidersHorizontalIcon,
   Square,
-  TerminalIcon,
   Trash2Icon,
+  UploadIcon,
   XIcon,
   ZapIcon,
 } from "lucide-react";
@@ -65,6 +68,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { useSideQuestions } from "@/hooks/use-side-questions";
+import { useSmartPoll } from "@/hooks/use-smart-poll";
 import { mergeActivities } from "@/lib/activity-merge";
 import { api } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
@@ -154,12 +158,21 @@ function LiveBadge() {
   );
 }
 
-// Composer is the shared bottom input (textarea grows to a cap, Enter sends,
-// Shift+Enter newlines) — the same affordance across DraftChat and ChatView.
+interface QueuedChatMessage {
+  id: number;
+  text: string;
+  attachments: ChatAttachment[];
+  createdAt: number;
+  urgent?: boolean;
+}
+
+// Composer is the shared bottom input (textarea grows to a cap, Enter sends or
+// queues while running, Shift+Enter newlines, Alt+Enter interrupts & sends now).
 function Composer({
   value,
   onChange,
   onSend,
+  onSendImmediate,
   disabled,
   placeholder,
   leftSlot,
@@ -173,10 +186,19 @@ function Composer({
   onRemoveAttachment,
   uploading,
   allowBtw,
+  queuedMessages,
+  onSendQueuedNow,
+  onEditQueued,
+  onRemoveQueued,
+  onClearQueue,
+  interrupting,
+  queuePaused,
+  onResumeQueue,
 }: {
   value: string;
   onChange: (v: string) => void;
   onSend: () => void;
+  onSendImmediate?: () => void;
   disabled: boolean;
   placeholder: string;
   leftSlot?: React.ReactNode;
@@ -191,6 +213,14 @@ function Composer({
   onRemoveAttachment?: (path: string) => void;
   uploading?: boolean;
   allowBtw?: boolean;
+  queuedMessages?: QueuedChatMessage[];
+  onSendQueuedNow?: (id: number) => void;
+  onEditQueued?: (id: number) => void;
+  onRemoveQueued?: (id: number) => void;
+  onClearQueue?: () => void;
+  interrupting?: boolean;
+  queuePaused?: boolean;
+  onResumeQueue?: () => void;
 }) {
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const folderInputRef = React.useRef<HTMLInputElement>(null);
@@ -203,22 +233,122 @@ function Composer({
   const [scanMode, setScanMode] = React.useState("full");
   const [bundleId, setBundleId] = React.useState<number>(0);
   const [bundles, setBundles] = React.useState<{ id: number; name: string; test_policy: string; auth_type: string }[]>([]);
+  const [activeTaskId, setActiveTaskId] = React.useState<number>(0);
+  const [complianceTemplate, setComplianceTemplate] = React.useState("adaptive_hunter");
+  const [complianceCategories, setComplianceCategories] = React.useState<string[]>([]);
+  const [complianceTemplates, setComplianceTemplates] = React.useState<
+    {
+      id: string;
+      name: string;
+      subtitle: string;
+      badge: string;
+      mode: "adaptive" | "standard";
+      builtin: boolean;
+      description: string;
+      item_count: number;
+      categories: { name: string; count: number }[];
+    }[]
+  >([]);
+  const [uploadingChecklist, setUploadingChecklist] = React.useState(false);
+  const [showUploadFormat, setShowUploadFormat] = React.useState(false);
+  const checklistUploadRef = React.useRef<HTMLInputElement>(null);
   const atts = attachments ?? [];
   // The send key binding comes from system settings (localStorage); Enter sends by default.
   const sendMode = useChatSendMode();
 
-  async function refreshPolicyState() {
+  const refreshPolicyState = React.useCallback(async () => {
     try {
-      const [ctx, bRes] = await Promise.all([
+      const [ctx, bRes, tRes] = await Promise.all([
         api.sharedContext().catch(() => null),
         api.enterpriseListBundles().catch(() => ({ ok: false, bundles: [] })),
+        fetch("/model-studio-api/compliance/templates", { cache: "no-store" })
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
       ]);
-      const rawCtx = ctx as unknown as { scan_mode?: string; bundle_id?: number } | null;
-      if (rawCtx?.scan_mode) setScanMode(rawCtx.scan_mode);
-      if (rawCtx?.bundle_id != null) setBundleId(Number(rawCtx.bundle_id) || 0);
+      if (ctx?.scan_mode) setScanMode(ctx.scan_mode);
+      if (ctx?.bundle_id != null) setBundleId(Number(ctx.bundle_id) || 0);
+      if (ctx?.task_id != null) setActiveTaskId(Number(ctx.task_id) || 0);
+      if (ctx?.compliance_template) setComplianceTemplate(ctx.compliance_template);
+      if (Array.isArray(ctx?.compliance_categories)) setComplianceCategories(ctx.compliance_categories);
       setBundles(bRes.bundles ?? []);
+      if (tRes?.ok && Array.isArray(tRes.templates)) {
+        setComplianceTemplates(tRes.templates);
+      }
     } catch {
       /* ignore */
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void refreshPolicyState();
+  }, [refreshPolicyState]);
+
+  async function applyCompliancePolicy(nextTemplate: string, nextCategories: string[]) {
+    setComplianceTemplate(nextTemplate);
+    setComplianceCategories(nextCategories);
+    try {
+      const saved = await api.setSharedContext({
+        compliance_template: nextTemplate,
+        compliance_categories: nextCategories,
+        source: "compliance_policy",
+      });
+      const tid = Number(saved?.task_id || activeTaskId || 0);
+      if (tid > 0) {
+        await fetch("/model-studio-api/compliance/task/apply", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            task_id: tid,
+            template_id: nextTemplate,
+            categories: nextCategories,
+            preserve_existing: true,
+          }),
+        }).catch(() => null);
+      }
+      const tplLabel = complianceTemplates.find((t) => t.id === nextTemplate)?.name || nextTemplate;
+      toast.success(
+        nextTemplate === "adaptive_hunter"
+          ? "สลับเป็นโหมด Adaptive Hunter (Autonomous Discovery)"
+          : `เลือกมาตรฐาน ${tplLabel}${nextCategories.length > 0 ? ` (${nextCategories.length} หมวด)` : ""}`,
+      );
+    } catch {
+      toast.error("บันทึก Assessment Policy ไม่สำเร็จ");
+    }
+  }
+
+  async function handleUploadChecklistFile(file: File) {
+    setUploadingChecklist(true);
+    try {
+      const b64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const s = String(reader.result || "");
+          const idx = s.indexOf(",");
+          resolve(idx >= 0 ? s.slice(idx + 1) : s);
+        };
+        reader.onerror = () => reject(new Error("อ่านไฟล์ไม่สำเร็จ"));
+        reader.readAsDataURL(file);
+      });
+      const res = await fetch("/model-studio-api/compliance/templates/upload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: file.name.replace(/\.(csv|xlsx)$/i, ""),
+          filename: file.name,
+          content_b64: b64,
+        }),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string; template?: { id: string; name: string; item_count: number } };
+      if (!res.ok || !data.ok || !data.template) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      await refreshPolicyState();
+      await applyCompliancePolicy(data.template.id, []);
+      toast.success(`นำเข้า ${data.template.name} (${data.template.item_count} ข้อ) สำเร็จ`);
+    } catch (err) {
+      toast.error("อัปโหลด Checklist ไม่สำเร็จ: " + (err as Error).message);
+    } finally {
+      setUploadingChecklist(false);
     }
   }
 
@@ -234,13 +364,171 @@ function Composer({
     }
   }
 
+  const queue = queuedMessages ?? [];
+  const hasDraft = Boolean(value.trim() || atts.length > 0);
+  const canQueueWhileRunning = Boolean(running && onSendImmediate);
+
   function onKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    // ArrowUp on an empty composer pops the last queued prompt back for quick editing (Qwen UX).
+    if (
+      e.key === "ArrowUp" &&
+      !value &&
+      queue.length > 0 &&
+      onEditQueued &&
+      e.currentTarget.selectionStart === 0 &&
+      e.currentTarget.selectionEnd === 0
+    ) {
+      e.preventDefault();
+      onEditQueued(queue[queue.length - 1].id);
+      return;
+    }
+    // Alt+Enter while running interrupts and sends immediately.
+    if (e.key === "Enter" && e.altKey && !e.shiftKey && running && onSendImmediate && hasDraft && !(allowBtw && isBtwCommand(value))) {
+      e.preventDefault();
+      onSendImmediate();
+      return;
+    }
     if (!shouldSubmitOnKey(e, sendMode)) return;
     e.preventDefault();
     onSend();
   }
   return (
-    <div className="border-t p-3">
+    <div className="shrink-0 border-t bg-background/80 p-3 backdrop-blur-sm">
+      {queue.length > 0 && (
+        <div className="mb-2.5 overflow-hidden rounded-xl border border-border/80 bg-muted/35 shadow-xs">
+          <div className="flex items-center justify-between gap-2 border-b border-border/60 bg-muted/50 px-3 py-1.5 text-[11px]">
+            <div className="flex items-center gap-1.5 font-medium text-foreground/90">
+              {interrupting ? (
+                <Loader2Icon className="size-3.5 animate-spin text-amber-500" />
+              ) : (
+                <ClockIcon className="size-3.5 text-primary" />
+              )}
+              <span>
+                {interrupting
+                  ? "กำลังหยุดรอบปัจจุบันเพื่อส่งข้อความทันที…"
+                  : queuePaused
+                    ? `Queue paused (${queue.length})`
+                    : `Queued messages (${queue.length})`}
+              </span>
+              {!interrupting && !queuePaused && running && (
+                <span className="hidden text-muted-foreground font-normal sm:inline">
+                  · ส่งต่ออัตโนมัติเมื่อ Agent ทำงานเสร็จ
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              {queuePaused && !running && onResumeQueue && (
+                <button
+                  type="button"
+                  onClick={onResumeQueue}
+                  className="text-[11px] font-medium text-primary transition-colors hover:underline"
+                >
+                  Resume queue
+                </button>
+              )}
+              {queue.length > 1 && onClearQueue && (
+                <button
+                  type="button"
+                  onClick={onClearQueue}
+                  className="text-[11px] text-muted-foreground transition-colors hover:text-destructive"
+                >
+                  Clear all
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="divide-y divide-border/50 max-h-40 overflow-y-auto">
+            {queue.map((item, idx) => (
+              <div
+                key={item.id}
+                className={cn(
+                  "group flex items-start gap-2 px-3 py-2 text-xs transition-colors hover:bg-muted/60",
+                  item.urgent && "bg-amber-500/10",
+                )}
+              >
+                <span
+                  className={cn(
+                    "mt-0.5 inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-medium",
+                    item.urgent
+                      ? "bg-amber-500/20 text-amber-600 dark:text-amber-400"
+                      : "bg-background/80 text-muted-foreground border border-border/60",
+                  )}
+                >
+                  {item.urgent ? (
+                    <>
+                      <ZapIcon className="size-2.5" />
+                      Next
+                    </>
+                  ) : (
+                    `#${idx + 1}`
+                  )}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p
+                    className="line-clamp-2 break-words text-foreground/90 leading-snug"
+                    title={item.text || `${item.attachments.length} attachment(s)`}
+                  >
+                    {item.text || <span className="italic text-muted-foreground">(แนบไฟล์อย่างเดียว)</span>}
+                  </p>
+                  {item.attachments.length > 0 && (
+                    <div className="mt-1 flex flex-wrap gap-1">
+                      {item.attachments.map((att) => (
+                        <span
+                          key={att.path}
+                          className="inline-flex items-center gap-1 rounded bg-background/80 px-1.5 py-0.5 text-[10px] text-muted-foreground border border-border/50"
+                        >
+                          <PaperclipIcon className="size-2.5" />
+                          <span className="max-w-[140px] truncate">{att.name}</span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {onSendQueuedNow && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={interrupting && item.urgent}
+                      onClick={() => onSendQueuedNow(item.id)}
+                      title="หยุดรอบปัจจุบันแล้วส่งข้อความนี้ทันที (Send immediately)"
+                      className="h-6 gap-1 rounded-md px-2 text-[11px] font-medium text-amber-600 hover:bg-amber-500/15 hover:text-amber-700 dark:text-amber-400 dark:hover:text-amber-300"
+                    >
+                      <ZapIcon className="size-3" />
+                      <span className="hidden sm:inline">Send now</span>
+                    </Button>
+                  )}
+                  {onEditQueued && (
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      onClick={() => onEditQueued(item.id)}
+                      title="ดึงกลับไปแก้ไข (Edit)"
+                      className="size-6 text-muted-foreground hover:text-foreground"
+                    >
+                      <PencilIcon className="size-3" />
+                    </Button>
+                  )}
+                  {onRemoveQueued && (
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      onClick={() => onRemoveQueued(item.id)}
+                      title="ลบออกจากคิว (Remove)"
+                      className="size-6 text-muted-foreground hover:text-destructive"
+                    >
+                      <XIcon className="size-3" />
+                    </Button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       {atts.length > 0 && (
         <div className="mb-2 flex flex-wrap gap-1.5">
           {atts.map((a) => (
@@ -292,7 +580,7 @@ function Composer({
               variant="ghost"
               onClick={() => fileInputRef.current?.click()}
               disabled={disabled || uploading}
-              title="แนบไฟล์ (Upload files)"
+              title="แนบไฟล์หรือรูปภาพ (Upload files & images — Native Multimodal)"
             >
               {uploading ? <Loader2Icon className="size-4 animate-spin" /> : <PaperclipIcon className="size-4" />}
             </Button>
@@ -321,7 +609,7 @@ function Composer({
               variant="ghost"
               onClick={() => folderInputRef.current?.click()}
               disabled={disabled || uploading}
-              title="อัปโหลดทั้งโฟลเดอร์เข้า Shared /workspace (แชร์กับ Deep Agent IDE อัตโนมัติ)"
+              title="อัปโหลดทั้งโฟลเดอร์เข้า Shared /workspace"
             >
               <FolderUpIcon className="size-4" />
             </Button>
@@ -340,7 +628,7 @@ function Composer({
                 size="icon"
                 variant="ghost"
                 disabled={disabled || uploading}
-                title="เลือกโฟลเดอร์จาก Shared /workspace (ใช้โฟลเดอร์เดียวกับ Deep Agent IDE)"
+                title="เลือกโฟลเดอร์จาก Shared /workspace"
               >
                 <FolderOpenIcon className="size-4" />
               </Button>
@@ -399,26 +687,194 @@ function Composer({
         >
           <PopoverTrigger asChild>
             <Button
-              size="icon"
-              variant={scanMode !== "full" || bundleId > 0 ? "secondary" : "ghost"}
+              size="sm"
+              variant={complianceTemplate !== "adaptive_hunter" || scanMode !== "full" || bundleId > 0 ? "secondary" : "outline"}
               disabled={disabled}
-              title={`Scan Mode: ${scanMode}${bundleId > 0 ? ` · Bundle #${bundleId}` : ""} (AppScan Scan Operations & Auth/OpenAPI Bundle)`}
+              className="h-9 shrink-0 gap-1.5 px-2.5 text-xs"
+              title="Assessment Policy, Standard Checklist & Context Bundle"
             >
-              <SlidersHorizontalIcon className="size-4" />
+              {complianceTemplate === "adaptive_hunter" ? (
+                <ZapIcon className="size-3.5 text-amber-500" />
+              ) : (
+                <ShieldCheckIcon className="size-3.5 text-emerald-500" />
+              )}
+              <span className="hidden max-w-[140px] truncate sm:inline">
+                {complianceTemplates.find((t) => t.id === complianceTemplate)?.name ||
+                  (complianceTemplate === "adaptive_hunter" ? "Adaptive Hunter" : complianceTemplate)}
+              </span>
+              <SlidersHorizontalIcon className="size-3 opacity-60" />
             </Button>
           </PopoverTrigger>
-          <PopoverContent align="start" className="w-72 space-y-3 p-3 text-xs">
-            <div className="font-medium text-foreground">Enterprise Scan Mode & Context Bundle</div>
+          <PopoverContent align="start" className="w-80 space-y-3 p-3 text-xs">
+            <div className="flex items-center justify-between">
+              <div className="font-medium text-foreground">Assessment Policy & Standard</div>
+              <Badge variant={complianceTemplate === "adaptive_hunter" ? "outline" : "secondary"} className="h-4 px-1.5 text-[10px]">
+                {complianceTemplates.find((t) => t.id === complianceTemplate)?.badge || "Autonomous"}
+              </Badge>
+            </div>
+
+            {/* 1. Assessment Standard / Policy Selector (Adaptive Hunter vs OWASP WSTG / Top 10 / Custom) */}
             <div className="grid gap-1.5">
+              <span className="text-[11px] text-muted-foreground">Assessment Template</span>
+              <Select
+                value={complianceTemplate}
+                onValueChange={(v) => {
+                  void applyCompliancePolicy(v, []);
+                }}
+              >
+                <SelectTrigger className="h-8 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {complianceTemplates.length > 0 ? (
+                    complianceTemplates.map((tpl) => (
+                      <SelectItem key={tpl.id} value={tpl.id}>
+                        {tpl.name} {tpl.item_count > 0 ? `(${tpl.item_count} ข้อ)` : "· Autonomous"}
+                      </SelectItem>
+                    ))
+                  ) : (
+                    <>
+                      <SelectItem value="adaptive_hunter">Adaptive Hunter · Autonomous</SelectItem>
+                      <SelectItem value="owasp_wstg_v42">OWASP WSTG v4.2 (97 ข้อ)</SelectItem>
+                      <SelectItem value="owasp_top10_2021">OWASP Top 10:2021 (10 ข้อ)</SelectItem>
+                      <SelectItem value="owasp_api_2023">OWASP API Top 10:2023 (10 ข้อ)</SelectItem>
+                    </>
+                  )}
+                </SelectContent>
+              </Select>
+              {(() => {
+                const curTpl = complianceTemplates.find((t) => t.id === complianceTemplate);
+                if (!curTpl) return null;
+                return (
+                  <div className="space-y-1.5">
+                    <p className="text-[10px] leading-relaxed text-muted-foreground">{curTpl.description}</p>
+                    {curTpl.mode === "standard" && curTpl.categories && curTpl.categories.length > 1 && (
+                      <div className="space-y-1 rounded-lg border bg-muted/30 p-2">
+                        <div className="flex items-center justify-between text-[10px]">
+                          <span className="font-medium text-foreground">
+                            ขอบเขตหมวดตรวจ ({complianceCategories.length === 0 ? `All ${curTpl.categories.length}` : `${complianceCategories.length} selected`})
+                          </span>
+                          {complianceCategories.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => void applyCompliancePolicy(complianceTemplate, [])}
+                              className="text-primary hover:underline"
+                            >
+                              เลือกทั้งหมด
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex max-h-28 flex-wrap gap-1 overflow-y-auto">
+                          {curTpl.categories.map((cat) => {
+                            const selected = complianceCategories.includes(cat.name);
+                            return (
+                              <button
+                                key={cat.name}
+                                type="button"
+                                onClick={() => {
+                                  const next = selected
+                                    ? complianceCategories.filter((c) => c !== cat.name)
+                                    : [...complianceCategories, cat.name];
+                                  void applyCompliancePolicy(complianceTemplate, next);
+                                }}
+                                className={cn(
+                                  "rounded border px-1.5 py-0.5 text-[10px] transition-colors",
+                                  selected
+                                    ? "border-primary bg-primary text-primary-foreground"
+                                    : "border-border bg-background text-muted-foreground hover:text-foreground",
+                                )}
+                              >
+                                {cat.name.replace(" Testing", "")} ({cat.count})
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+              <input
+                ref={checklistUploadRef}
+                type="file"
+                accept=".csv,.xlsx"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  e.target.value = "";
+                  if (f) void handleUploadChecklistFile(f);
+                }}
+              />
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={uploadingChecklist}
+                onClick={() => checklistUploadRef.current?.click()}
+                className="h-7 justify-start gap-1.5 text-[11px]"
+              >
+                {uploadingChecklist ? <Loader2Icon className="size-3 animate-spin" /> : <UploadIcon className="size-3" />}
+                <span>Upload Custom Checklist (.csv / .xlsx)</span>
+              </Button>
+              <div className="flex flex-wrap items-center justify-between gap-1 text-[10px]">
+                <button
+                  type="button"
+                  onClick={() => setShowUploadFormat((v) => !v)}
+                  className="inline-flex items-center gap-1 text-primary hover:underline"
+                >
+                  <HelpCircleIcon className="size-3" />
+                  <span>{showUploadFormat ? "ซ่อนรูปแบบไฟล์" : "ดูรูปแบบไฟล์ (.csv / .xlsx)"}</span>
+                </button>
+                <div className="flex items-center gap-2 text-muted-foreground">
+                  <a
+                    href="/model-studio-api/compliance/templates/sample?style=flat"
+                    className="inline-flex items-center gap-0.5 hover:text-foreground hover:underline"
+                  >
+                    <DownloadIcon className="size-2.5" />
+                    <span>ตัวอย่าง Flat</span>
+                  </a>
+                  <a
+                    href="/model-studio-api/compliance/templates/sample?style=wstg"
+                    className="inline-flex items-center gap-0.5 hover:text-foreground hover:underline"
+                  >
+                    <DownloadIcon className="size-2.5" />
+                    <span>ตัวอย่าง WSTG</span>
+                  </a>
+                </div>
+              </div>
+              {showUploadFormat && (
+                <div className="rounded-md border bg-muted/40 p-2 text-[10px] space-y-1 text-muted-foreground">
+                  <div className="font-medium text-foreground">
+                    รองรับ .csv (UTF-8) และ .xlsx (อ่าน Sheet แรก)
+                  </div>
+                  <div>
+                    <span className="font-medium text-foreground">1) Flat Table (แนะนำ — ASVS/NIST/ISO):</span>{" "}
+                    <code className="rounded bg-background px-1">Test ID, Category, Test Name, Objectives</code> หรือ 3 คอลัมน์{" "}
+                    <code className="rounded bg-background px-1">Category, Test Name, Objectives</code>
+                  </div>
+                  <div>
+                    <span className="font-medium text-foreground">2) WSTG Grouped:</span>{" "}
+                    แถวหัวหมวด <code className="rounded bg-background px-1">&lt;Category&gt;, Test Name, Objectives</code>{" "}
+                    ตามด้วยแถวรายการ <code className="rounded bg-background px-1">&lt;Test ID&gt;, &lt;Name&gt;, &lt;Objectives&gt;</code>
+                  </div>
+                  <div>
+                    <span className="font-medium text-foreground">Test ID:</span>{" "}
+                    ขึ้นต้นด้วยตัวอักษร ยาว 3-25 ตัว เช่น <code>WSTG-INFO-01</code>, <code>ASVS-2.1.1</code>, <code>NIST-AC-2</code>, <code>ISO-A.8.28</code>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="border-t pt-2 grid gap-1.5">
               <span className="text-[11px] text-muted-foreground">Scan Operation Mode</span>
               <Select
                 value={scanMode}
                 onValueChange={(v) => {
                   setScanMode(v);
                   void api
-                    .setSharedContext({ scan_mode: v, source: "chat_policy" } as unknown as Parameters<typeof api.setSharedContext>[0])
+                    .setSharedContext({ scan_mode: v, source: "chat_policy" })
                     .then(() => toast.success(`ตั้งค่า Scan Mode เป็น ${v}`))
-                    .catch(() => {});
+                    .catch(() => { });
                 }}
               >
                 <SelectTrigger className="h-8 text-xs">
@@ -443,7 +899,7 @@ function Composer({
                   void api
                     .enterpriseAttachBundle({ bundle_id: idNum })
                     .then(() => toast.success(idNum > 0 ? "ผูก Scan Bundle สำเร็จ" : "ยกเลิกการผูก Bundle แล้ว"))
-                    .catch(() => {});
+                    .catch(() => { });
                 }}
               >
                 <SelectTrigger className="h-8 text-xs">
@@ -469,18 +925,42 @@ function Composer({
           rows={1}
           placeholder={placeholder}
           value={value}
-          disabled={disabled && !(running && allowBtw)}
+          disabled={disabled && !canQueueWhileRunning && !(running && allowBtw)}
           onValueChange={onChange}
           onKeyDown={onKeyDown}
         />
-        {running && allowBtw && isBtwCommand(value) && (
+        {running && allowBtw && isBtwCommand(value) ? (
           <Button size="icon" onClick={onSend} aria-label="Send side question" title="Send side question">
             <ArrowUpIcon />
           </Button>
-        )}
+        ) : running && onSendImmediate && hasDraft ? (
+          <div className="flex shrink-0 items-center gap-1">
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              onClick={onSend}
+              title="เข้าคิวส่งอัตโนมัติเมื่อ Agent ทำงานเสร็จ (Enter)"
+              className="h-9 gap-1.5 rounded-lg px-2.5 text-xs font-medium"
+            >
+              <ClockIcon className="size-3.5" />
+              <span className="hidden sm:inline">Queue</span>
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              onClick={onSendImmediate}
+              disabled={interrupting}
+              title="หยุดรอบปัจจุบันแล้วส่งข้อความนี้ทันที (Alt+Enter)"
+              className="h-9 gap-1.5 rounded-lg bg-amber-600 px-2.5 text-xs font-medium text-white hover:bg-amber-700 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400"
+            >
+              {interrupting ? <Loader2Icon className="size-3.5 animate-spin" /> : <ZapIcon className="size-3.5" />}
+              <span className="hidden sm:inline">Send now</span>
+            </Button>
+          </div>
+        ) : null}
         {running ? (
-          // while a run is in flight the send button becomes a stop button —
-          // aborts just this session (the trigger queue keeps going).
+          // while a run is in flight keep a crisp stop button right beside queue/send-now.
           <Button size="icon" variant="destructive" onClick={onStop} disabled={stopDisabled} title="Stop this run">
             <Square className="size-3.5 fill-current" />
           </Button>
@@ -488,7 +968,7 @@ function Composer({
           <Button
             size="icon"
             onClick={onSend}
-            disabled={disabled || (!value.trim() && atts.length === 0)}
+            disabled={disabled || !hasDraft}
             title="Send message"
             aria-label="Send message"
           >
@@ -663,7 +1143,7 @@ function DraftChat({
       const folderLabel = wsPath.split("/").filter(Boolean).pop() || "workspace";
       const c = await api.createConversation(agentKey, `Workspace: ${folderLabel}`, llmProfileId);
       const r = await api.attachChatWorkspace(wsPath, c.id);
-      toast.success(`เชื่อมโฟลเดอร์ ${wsPath} ร่วมกับ Deep Agent IDE แล้ว`);
+      toast.success(`เชื่อมโฟลเดอร์ ${wsPath} เข้าสู่ Shared /workspace แล้ว`);
       onStarted(c, { input, attachments: [r.attachment] });
     } catch (e) {
       toast.error("Attach workspace failed: " + (e as Error).message);
@@ -738,9 +1218,16 @@ function PipelineMissionStrip({
   running: boolean;
   messageCount: number;
 }) {
-  const router = useRouter();
   const [links, setLinks] = React.useState<ConversationLink[]>([]);
   const [syncing, setSyncing] = React.useState(false);
+  const [liveSummary, setLiveSummary] = React.useState<{
+    task_id: number;
+    summary: string;
+    source: string;
+    model?: string;
+    active_workers: number;
+  } | null>(null);
+  const [loadingSummary, setLoadingSummary] = React.useState(false);
 
   const loadLinks = React.useCallback(
     async (liveSS = false) => {
@@ -762,6 +1249,55 @@ function PipelineMissionStrip({
     void loadLinks(false);
   }, [messageCount, running, loadLinks]);
 
+  const activeTask = React.useMemo(
+    () => links.find((l) => l.task_id && l.task_status === "running") ?? null,
+    [links],
+  );
+  const activeTaskId = activeTask?.task_id ?? 0;
+
+  const loadLiveSummary = React.useCallback(async () => {
+    if (!activeTaskId) {
+      setLiveSummary(null);
+      return;
+    }
+    setLoadingSummary(true);
+    try {
+      const r = await fetch(
+        `/model-studio-api/task/live-summary?task_id=${encodeURIComponent(String(activeTaskId))}&conv_id=${encodeURIComponent(String(convId))}`,
+        { cache: "no-store" },
+      );
+      if (!r.ok) return;
+      const data = (await r.json()) as {
+        ok?: boolean;
+        task_id?: number;
+        summary?: string;
+        source?: string;
+        model?: string;
+        active_workers?: number;
+      };
+      if (data.ok && data.summary) {
+        setLiveSummary({
+          task_id: data.task_id ?? activeTaskId,
+          summary: data.summary,
+          source: data.source ?? "llm",
+          model: data.model,
+          active_workers: data.active_workers ?? 0,
+        });
+      }
+    } catch {
+      /* best-effort summary */
+    } finally {
+      setLoadingSummary(false);
+    }
+  }, [activeTaskId, convId]);
+
+  React.useEffect(() => {
+    setLiveSummary(null);
+    if (activeTaskId > 0) void loadLiveSummary();
+  }, [activeTaskId, loadLiveSummary]);
+
+  useSmartPoll(loadLiveSummary, 15000, { enabled: activeTaskId > 0 });
+
   const hasActiveMission = React.useMemo(
     () =>
       running ||
@@ -774,11 +1310,7 @@ function PipelineMissionStrip({
     [running, links],
   );
 
-  React.useEffect(() => {
-    if (!hasActiveMission) return;
-    const t = setInterval(() => void loadLinks(true), 4500);
-    return () => clearInterval(t);
-  }, [hasActiveMission, loadLinks]);
+  useSmartPoll(() => loadLinks(true), 4500, { enabled: hasActiveMission });
 
   async function handleSync() {
     if (syncing) return;
@@ -834,11 +1366,16 @@ function PipelineMissionStrip({
               <>
                 <Link
                   href={`/function/tasks/detail?id=${l.task_id}`}
-                  className="bg-background hover:bg-accent inline-flex items-center gap-1 rounded-md border px-2 py-0.5 transition-colors"
-                  title={l.task_description || `Open ARTEX Task #${l.task_id} & Graph`}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 transition-colors",
+                    l.task_status === "running"
+                      ? "border-violet-500/50 bg-violet-500/10 text-violet-700 hover:bg-violet-500/20 dark:text-violet-300"
+                      : "bg-background hover:bg-accent",
+                  )}
+                  title={l.task_description || `Open Mission Control (Main Agent + Planner + Workers) for Task #${l.task_id}`}
                 >
                   <NetworkIcon className="size-3 text-violet-500" />
-                  <span className="font-medium">Task #{l.task_id}</span>
+                  <span className="font-medium">Mission Control · Task #{l.task_id}</span>
                   {l.task_status && (
                     <Badge
                       variant={l.task_status === "running" ? "default" : "secondary"}
@@ -870,25 +1407,6 @@ function PipelineMissionStrip({
                   <FileTextIcon className="size-3" />
                   <span>Report</span>
                 </Link>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void api
-                      .setSharedContext({
-                        task_id: l.task_id ?? 0,
-                        conversation_id: convId,
-                        target: l.target ?? "",
-                        source: "chat",
-                      })
-                      .catch(() => {})
-                      .finally(() => router.push("/ai"));
-                  }}
-                  className="bg-background hover:bg-accent inline-flex items-center gap-1 rounded-md border px-2 py-0.5 transition-colors"
-                  title={`Switch to Deep Agent IDE (/ai) on Task #${l.task_id}`}
-                >
-                  <TerminalIcon className="size-3 text-emerald-500" />
-                  <span>Deep Agent</span>
-                </button>
               </>
             ) : null}
           </React.Fragment>
@@ -901,11 +1419,51 @@ function PipelineMissionStrip({
         className="h-6 gap-1 px-2 text-[11px]"
         onClick={() => void handleSync()}
         disabled={syncing}
-        title="Sync ScopeSentry discoveries into ARTEX Assets, Tasks & Findings"
+        title="Sync ScopeSentry discoveries into Assets, Tasks & Findings"
       >
         <RefreshCwIcon className={cn("size-3", syncing && "animate-spin")} />
         {syncing ? "Syncing…" : "Sync Pipeline"}
       </Button>
+      {activeTask && (
+        <div className="flex w-full flex-wrap items-center justify-between gap-2 rounded-md border border-violet-500/30 bg-violet-500/5 px-2.5 py-1.5 text-[11px]">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-violet-500" />
+            <strong className="shrink-0 text-foreground">Task #{activeTask.task_id}</strong>
+            {liveSummary && liveSummary.active_workers > 0 && (
+              <Badge variant="secondary" className="h-4 shrink-0 px-1.5 py-0 text-[10px] tabular-nums">
+                {liveSummary.active_workers} workers
+              </Badge>
+            )}
+            <span className="min-w-0 flex-1 truncate text-muted-foreground" title={liveSummary?.summary || activeTask.task_description || ""}>
+              {liveSummary?.summary ? (
+                liveSummary.summary
+              ) : loadingSummary ? (
+                <span className="inline-flex items-center gap-1">
+                  <Loader2Icon className="size-3 animate-spin" />
+                  กำลังสรุปสถานะงานล่าสุด…
+                </span>
+              ) : (
+                activeTask.task_description || "กำลังดำเนินการภารกิจใน Mission Control"
+              )}
+            </span>
+            {liveSummary && (
+              <span
+                className="hidden shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground sm:inline"
+                title={liveSummary.source === "llm" && liveSummary.model ? `สรุปโดยโมเดล ${liveSummary.model}` : "Fallback จากคำสั่งล่าสุดของผู้ใช้"}
+              >
+                {liveSummary.source === "llm" ? "AI สรุป" : "คำสั่งล่าสุด"}
+              </span>
+            )}
+          </div>
+          <Link
+            href={`/function/tasks/detail?id=${activeTask.task_id}`}
+            className="inline-flex shrink-0 items-center gap-1 rounded-md bg-violet-600 px-2 py-0.5 font-medium text-white hover:bg-violet-700"
+          >
+            <NetworkIcon className="size-3" />
+            <span>เปิด Mission Control</span>
+          </Link>
+        </div>
+      )}
     </div>
   );
 }
@@ -936,6 +1494,15 @@ function ChatView({
   const [input, setInput] = React.useState(initial?.input ?? "");
   const [sending, setSending] = React.useState(false);
   const [stopping, setStopping] = React.useState(false);
+  const [queuedMessages, setQueuedMessages] = React.useState<QueuedChatMessage[]>([]);
+  const [interrupting, setInterrupting] = React.useState(false);
+  const [queuePaused, setQueuePaused] = React.useState(false);
+  const interruptingRef = React.useRef(false);
+  const drainingRef = React.useRef(false);
+  const activeConvIdRef = React.useRef(conv.id);
+  activeConvIdRef.current = conv.id;
+  const dispatchedIdsRef = React.useRef<Set<number>>(new Set());
+  const nextQueueIdRef = React.useRef(1);
   // Upload method 1: already-uploaded attachments (stored under sessions/conv-<id>/uploads/) are sent with the next message.
   const [attachments, setAttachments] = React.useState<ChatAttachment[]>(initial?.attachments ?? []);
   const [uploading, setUploading] = React.useState(false);
@@ -969,6 +1536,47 @@ function ChatView({
     }
     return null;
   }, [messages]);
+
+  React.useEffect(() => {
+    interruptingRef.current = interrupting;
+  }, [interrupting]);
+
+  // Restore/persist queued messages per conversation in sessionStorage so switching
+  // threads or refreshing the page never drops pending follow-up prompts.
+  React.useEffect(() => {
+    setInterrupting(false);
+    setQueuePaused(false);
+    drainingRef.current = false;
+    dispatchedIdsRef.current.clear();
+    try {
+      const raw = window.sessionStorage.getItem(`malaria_chat_queue_v1_${conv.id}`);
+      if (raw) {
+        const parsed = JSON.parse(raw) as QueuedChatMessage[];
+        if (Array.isArray(parsed)) {
+          const maxId = parsed.reduce((m, item) => Math.max(m, Number(item.id) || 0), 0);
+          nextQueueIdRef.current = Math.max(nextQueueIdRef.current, maxId + 1);
+          setQueuedMessages(parsed.map((item) => ({ ...item, urgent: false })));
+          return;
+        }
+      }
+    } catch {
+      /* ignore storage errors */
+    }
+    setQueuedMessages([]);
+  }, [conv.id]);
+
+  React.useEffect(() => {
+    try {
+      const key = `malaria_chat_queue_v1_${conv.id}`;
+      if (queuedMessages.length === 0) {
+        window.sessionStorage.removeItem(key);
+      } else {
+        window.sessionStorage.setItem(key, JSON.stringify(queuedMessages));
+      }
+    } catch {
+      /* ignore storage errors */
+    }
+  }, [conv.id, queuedMessages]);
 
   // reset + load whenever the selected conversation changes. Load only the LATEST
   // page on open — a long thread's final answer sits at the very end, so the newest
@@ -1033,7 +1641,8 @@ function ChatView({
         /* transient — keep polling */
       } finally {
         // Slow responses must not overlap another poll with the same cursor.
-        if (live && keepPolling) timer = setTimeout(() => void tick(), 1000);
+        // Poll faster (250ms) when waiting for a cancelled turn to unwind for "Send now".
+        if (live && keepPolling) timer = setTimeout(() => void tick(), interruptingRef.current ? 250 : 1000);
       }
     };
     void tick();
@@ -1041,7 +1650,7 @@ function ChatView({
       live = false;
       clearTimeout(timer);
     };
-  }, [running, conv.id, onTitleMaybeChanged]);
+  }, [running, interrupting, conv.id, onTitleMaybeChanged]);
 
   const loadFocusPage = React.useCallback((before: number) => api.conversationHistory(conv.id, before, HISTORY_PAGE), [conv.id]);
   const mergeFocusPage = React.useCallback((page: { items: Activity[]; hasMore: boolean }) => {
@@ -1178,7 +1787,7 @@ function ChatView({
     try {
       const r = await api.attachChatWorkspace(wsPath, conv.id);
       setAttachments((prev) => (prev.some((x) => x.path === r.attachment.path) ? prev : [...prev, r.attachment]));
-      toast.success(`แนบโฟลเดอร์ ${wsPath} (แชร์กับ Deep Agent IDE) แล้ว`);
+      toast.success(`แนบโฟลเดอร์ ${wsPath} จาก Shared /workspace แล้ว`);
     } catch (e) {
       toast.error("Attach workspace failed: " + (e as Error).message);
     } finally {
@@ -1186,34 +1795,178 @@ function ChatView({
     }
   }
 
+  const dispatchConversationMessage = React.useCallback(
+    async (msg: string, atts: ChatAttachment[], max409Retries = 0): Promise<boolean> => {
+      setSending(true);
+      try {
+        for (let attempt = 0; attempt <= max409Retries; attempt++) {
+          try {
+            await api.sendConversationMessage(conv.id, msg, atts.length ? atts : undefined);
+            // The live loop pulls the persisted human turn immediately. Sharing that
+            // fetch avoids racing a separate post-send request against the poller.
+            setRunning(true);
+            return true;
+          } catch (e) {
+            const errMsg = (e as Error).message || "";
+            const is409 = errMsg.includes("409") || errMsg.toLowerCase().includes("still processing");
+            if (is409 && attempt < max409Retries) {
+              await new Promise((r) => setTimeout(r, 350));
+              continue;
+            }
+            throw e;
+          }
+        }
+        return false;
+      } finally {
+        setSending(false);
+      }
+    },
+    [conv.id],
+  );
+
+  // Auto-drain the head of the queue whenever the agent becomes idle.
+  // NOTE: Do NOT gate post-await cleanup on an effect-local `cancelled` flag, because
+  // `dispatchConversationMessage` flips `sending` -> true and re-runs this effect's
+  // cleanup while the POST is still in flight; instead guard with `activeConvIdRef`
+  // + `dispatchedIdsRef` so each queued message is guaranteed at-most-once delivery.
+  React.useEffect(() => {
+    if (running || sending || !historyLoaded || queuePaused || queuedMessages.length === 0) return;
+    if (drainingRef.current) return;
+    const head = queuedMessages[0];
+    if (dispatchedIdsRef.current.has(head.id)) {
+      setQueuedMessages((prev) => prev.filter((item) => item.id !== head.id));
+      return;
+    }
+    const targetConvId = conv.id;
+    drainingRef.current = true;
+    dispatchedIdsRef.current.add(head.id);
+    // Remove from the visible queue immediately as soon as dispatch begins, and
+    // restore + pause only if the HTTP send truly fails.
+    setQueuedMessages((prev) => prev.filter((item) => item.id !== head.id));
+    void (async () => {
+      try {
+        await dispatchConversationMessage(head.text, head.attachments, 10);
+        if (activeConvIdRef.current === targetConvId) {
+          setInterrupting(false);
+        }
+      } catch (e) {
+        dispatchedIdsRef.current.delete(head.id);
+        if (activeConvIdRef.current === targetConvId) {
+          setInterrupting(false);
+          setQueuePaused(true);
+          setQueuedMessages((prev) => (prev.some((x) => x.id === head.id) ? prev : [{ ...head, urgent: false }, ...prev]));
+          toast.error("Queued send failed: " + (e as Error).message);
+        }
+      } finally {
+        drainingRef.current = false;
+      }
+    })();
+  }, [running, sending, historyLoaded, queuePaused, queuedMessages, conv.id, dispatchConversationMessage]);
+
   async function send() {
     const msg = input.trim();
     const atts = attachments;
     if (side.handleCommand(msg, () => setInput(""))) return;
-    if ((!msg && atts.length === 0) || sending || running) return;
-    setSending(true);
+    if (!msg && atts.length === 0) return;
+    if (running || sending) {
+      const id = nextQueueIdRef.current++;
+      setQueuedMessages((prev) => [...prev, { id, text: msg, attachments: atts, createdAt: Date.now() }]);
+      setQueuePaused(false);
+      setInput("");
+      setAttachments([]);
+      return;
+    }
     setInput("");
     setAttachments([]);
     try {
-      await api.sendConversationMessage(conv.id, msg, atts.length ? atts : undefined);
-      // The live loop pulls the persisted human turn immediately. Sharing that
-      // fetch avoids racing a separate post-send request against the poller.
-      setRunning(true);
+      await dispatchConversationMessage(msg, atts, 0);
     } catch (e) {
       toast.error("Send failed: " + (e as Error).message);
       setInput(msg); // restore so the user doesn't lose their text
       setAttachments(atts); // and their attachments
-    } finally {
-      setSending(false);
     }
   }
 
-  // stop aborts the in-flight run for this conversation. running flips to false on
-  // the next 1s poll once the backend unwinds the agent; the trigger queue is not
-  // affected — the agent's next queued fire still starts.
+  async function sendImmediate() {
+    const msg = input.trim();
+    const atts = attachments;
+    if (side.handleCommand(msg, () => setInput(""))) return;
+    if (!msg && atts.length === 0) return;
+    if (!running && !sending) {
+      await send();
+      return;
+    }
+    const id = nextQueueIdRef.current++;
+    const urgentItem: QueuedChatMessage = { id, text: msg, attachments: atts, createdAt: Date.now(), urgent: true };
+    setQueuedMessages((prev) => [urgentItem, ...prev.map((x) => ({ ...x, urgent: false }))]);
+    setQueuePaused(false);
+    setInterrupting(true);
+    setInput("");
+    setAttachments([]);
+    try {
+      await api.stopConversation(conv.id);
+    } catch (e) {
+      // If the turn already finished just before stop landed, the auto-drain effect will send it.
+      const m = (e as Error).message || "";
+      if (!m.includes("404") && !m.toLowerCase().includes("not running")) {
+        toast.error("Stop before immediate send failed: " + m);
+      }
+    }
+  }
+
+  async function sendQueuedNow(id: number) {
+    setQueuedMessages((prev) => {
+      const target = prev.find((x) => x.id === id);
+      if (!target) return prev;
+      const rest = prev.filter((x) => x.id !== id).map((x) => ({ ...x, urgent: false }));
+      return [{ ...target, urgent: true }, ...rest];
+    });
+    setQueuePaused(false);
+    if (running) {
+      setInterrupting(true);
+      try {
+        await api.stopConversation(conv.id);
+      } catch (e) {
+        const m = (e as Error).message || "";
+        if (!m.includes("404") && !m.toLowerCase().includes("not running")) {
+          toast.error("Stop failed: " + m);
+        }
+      }
+    }
+  }
+
+  function editQueued(id: number) {
+    const target = queuedMessages.find((x) => x.id === id);
+    if (!target) return;
+    setQueuedMessages((prev) => prev.filter((x) => x.id !== id));
+    setInput((prev) => (prev.trim() ? `${target.text}\n${prev}` : target.text));
+    if (target.attachments.length > 0) {
+      setAttachments((prev) => {
+        const seen = new Set(prev.map((a) => a.path));
+        return [...prev, ...target.attachments.filter((a) => !seen.has(a.path))];
+      });
+    }
+  }
+
+  function removeQueued(id: number) {
+    setQueuedMessages((prev) => prev.filter((x) => x.id !== id));
+  }
+
+  function clearQueue() {
+    setQueuedMessages([]);
+    setInterrupting(false);
+    setQueuePaused(false);
+  }
+
+  // stop aborts the in-flight run for this conversation. If messages are queued,
+  // pause auto-drain so manual Stop doesn't immediately fire the next queued prompt.
   async function stop() {
     if (stopping) return;
     setStopping(true);
+    setInterrupting(false);
+    if (queuedMessages.length > 0) {
+      setQueuePaused(true);
+    }
     try {
       await api.stopConversation(conv.id);
     } catch (e) {
@@ -1226,7 +1979,7 @@ function ChatView({
   return (
     <SideQuestionWorkspace side={side} label={agent?.name ?? conv.agent_key} composerLayout="inline">
       {/* header: which agent + live + token meta */}
-      <div className="flex min-w-0 flex-wrap items-center gap-2 border-b px-4 py-2.5">
+      <div className="flex min-w-0 shrink-0 flex-wrap items-center gap-2 border-b px-4 py-2.5">
         <Bot className="text-muted-foreground size-4 shrink-0" />
         <span className="min-w-0 max-w-48 truncate text-sm font-medium">{agent?.name ?? conv.agent_key}</span>
         <span className="text-muted-foreground hidden shrink-0 font-mono text-xs sm:inline">{conv.agent_key}</span>
@@ -1280,9 +2033,14 @@ function ChatView({
         value={input}
         onChange={setInput}
         onSend={send}
+        onSendImmediate={sendImmediate}
         disabled={running || sending}
         allowBtw
-        placeholder={running ? "Agent is replying; type /btw to ask a side question…" : "พิมพ์คำสั่ง, @ อ้างอิงข้อมูล, หรือแนบโฟลเดอร์/Shared Workspace (Enter เพื่อส่ง)"}
+        placeholder={
+          running
+            ? "Agent กำลังทำงาน — พิมพ์เพื่อเข้าคิว (Enter), ส่งทันที (Alt+Enter), หรือ /btw ถามแทรก…"
+            : "พิมพ์คำสั่ง, @ อ้างอิงข้อมูล, หรือแนบโฟลเดอร์/Shared Workspace (Enter เพื่อส่ง)"
+        }
         running={running}
         onStop={stop}
         stopDisabled={stopping}
@@ -1292,6 +2050,14 @@ function ChatView({
         onAttachWorkspace={attachWorkspace}
         onRemoveAttachment={(path) => setAttachments((p) => p.filter((x) => x.path !== path))}
         uploading={uploading}
+        queuedMessages={queuedMessages}
+        onSendQueuedNow={sendQueuedNow}
+        onEditQueued={editQueued}
+        onRemoveQueued={removeQueued}
+        onClearQueue={clearQueue}
+        interrupting={interrupting}
+        queuePaused={queuePaused}
+        onResumeQueue={() => setQueuePaused(false)}
       />
       <LLMProfileRow
         profiles={profiles}
@@ -1816,11 +2582,11 @@ export default function ChatPage() {
   return (
     <div
       data-content-padding="false"
-      className="flex h-[calc(100svh-5.75rem)] min-w-0 flex-col overflow-hidden p-3 sm:p-4 md:p-5"
+      className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden p-3 sm:p-4 md:p-5"
     >
-      <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 grid-rows-[minmax(10rem,15rem)_minmax(0,1fr)] gap-3 md:grid-cols-[18rem_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)] md:gap-4">
+      <div className="grid h-full min-h-0 min-w-0 flex-1 grid-cols-1 grid-rows-[minmax(10rem,15rem)_minmax(0,1fr)] gap-3 md:grid-cols-[18rem_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)] md:gap-4">
         {/* left: conversation list */}
-        <div className="bg-card flex flex-col overflow-hidden rounded-lg border">
+        <div className="bg-card flex h-full min-h-0 flex-col overflow-hidden rounded-lg border">
           <div className="flex flex-col gap-2 border-b p-2">
             <Button size="sm" className="w-full" onClick={() => selectConversation(null)}>
               <PlusIcon /> New conversation
@@ -1972,7 +2738,7 @@ export default function ChatPage() {
         </div>
 
         {/* right: chat view */}
-        <div className="bg-card flex min-w-0 flex-col overflow-hidden rounded-lg border">
+        <div className="bg-card flex h-full min-h-0 min-w-0 flex-col overflow-hidden rounded-lg border">
           {selected ? (
             <ChatView
               key={selected.id}

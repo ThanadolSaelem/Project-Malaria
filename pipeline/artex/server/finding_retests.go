@@ -153,6 +153,7 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 					return actool.Errorf("the current session is not associated with a retest record; start a retest from the finding details"), nil
 				}
 				var constraints []db.Constraint
+				var cveIntel map[string]any
 				f, err := s.m.pg.GetFinding(r.FindingID)
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
@@ -164,8 +165,17 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 							return actool.Errorf(err.Error()), nil
 						}
 					}
+					title := f.Name
+					if title == "" {
+						title = f.VulnClass
+					}
+					cveIntel = s.buildRetestCVEContext(*f.TaskID, f.ID, title)
 				}
-				return jsonResult(map[string]any{"retest": r, "current_constraints": constraints})
+				res := map[string]any{"retest": r, "current_constraints": constraints}
+				if cveIntel != nil {
+					res["cve_cwe_intelligence"] = cveIntel
+				}
+				return jsonResult(res)
 			}),
 		wrTool("record_finding_retest_result", "Save the single conclusion for the current retest session; the original vulnerability evidence and report stay unchanged. When the session ends successfully with a fixed verdict, the system automatically sets the vulnerability status to Fixed; other verdicts keep the original status. Evidence from this actual check is required; when it cannot be confirmed, state the blocking reason.",
 			objSchema(map[string]any{
@@ -218,8 +228,8 @@ func (s *Server) seedFindingRetester() error {
 		return nil
 	}
 	var id int64
-	err = tx.QueryRow(`INSERT INTO agents(key,name,description,role,builtin,enabled)
-	VALUES ($1,'Vulnerability Retest','Started manually from finding details; reads the original evidence and saves an independent retest conclusion.','assistant',false,true)
+	err = tx.QueryRow(`INSERT INTO agents(key,name,description,role,builtin,enabled,web_search)
+	VALUES ($1,'Vulnerability Retest','Started manually from finding details; reads the original evidence and saves an independent retest conclusion.','assistant',false,true,true)
 	ON CONFLICT (key) DO NOTHING RETURNING id`, db.FindingRetestAgentKey).Scan(&id)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err

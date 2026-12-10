@@ -511,9 +511,14 @@ func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL st
 		ToStatus:   snap.ToStatus,
 	}
 	if baseURL != "" {
-		// The detail page route is in web/src/app/(main)/function/findings/detail/page.tsx;
-		// it reads the finding id from the `id` query parameter.
-		item.DetailURL = fmt.Sprintf("%s/function/findings/detail?id=%d", baseURL, snap.FindingID)
+		if snap.Kind == notify.EventOperatorInputRequested && snap.TaskID > 0 {
+			// Direct link to the Task detail page where the operator can reply and resume the paused intent.
+			item.DetailURL = fmt.Sprintf("%s/function/tasks/detail?id=%d", baseURL, snap.TaskID)
+		} else {
+			// The detail page route is in web/src/app/(main)/function/findings/detail/page.tsx;
+			// it reads the finding id from the `id` query parameter.
+			item.DetailURL = fmt.Sprintf("%s/function/findings/detail?id=%d", baseURL, snap.FindingID)
+		}
 	}
 	return item, nil
 }

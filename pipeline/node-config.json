@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "updated_at": "2026-11-27T10:34:44.103740+07:00",
+  "updated_at": "2026-12-11T02:10:41.952931+07:00",
   "harnesses": {
     "qwen-code": {
       "enabled": true,
@@ -256,6 +256,36 @@
       "dsh_display_name": "OpenRouter (GLM-5.3 Cloud)",
       "sensitive_safe": false,
       "supports_vision": false
+    },
+    "embedding": {
+      "enabled": true,
+      "label": "Embedding (Qwen3-0.6B · RAG)",
+      "type": "local_llama",
+      "alias": "embedding",
+      "aliases": [
+        "embedding",
+        "qwen3-embedding",
+        "qwen3-embedding-0.6b"
+      ],
+      "port": 8095,
+      "api_base": "http://host.docker.internal:8095/v1",
+      "api_key": "sk-local",
+      "target_model": "openai/embedding",
+      "supports_vision": false
+    },
+    "dark-frost-35b-ud-iq4-xs-00001-of-00002": {
+      "enabled": true,
+      "label": "Dark-Frost-35B-UD-IQ4_XS",
+      "type": "local_llama",
+      "alias": "dark-frost-35b-ud-iq4-xs-00001-of-00002",
+      "aliases": [
+        "dark-frost-35b-ud-iq4-xs-00001-of-00002"
+      ],
+      "port": 8094,
+      "api_base": "http://host.docker.internal:8094/v1",
+      "api_key": "sk-local",
+      "target_model": "openai/dark-frost-35b-ud-iq4-xs-00001-of-00002",
+      "supports_vision": true
     }
   },
   "mcp_servers": {
@@ -440,5 +470,92 @@
       "auto"
     ],
     "auto_fallback": true
-  }
+  },
+  "ide_mcp_servers": {
+    "ScopeSentry": {
+      "enabled": true,
+      "transport": "http",
+      "url": "http://scope-sentry:8082/mcp",
+      "command": "",
+      "args": [],
+      "env": {},
+      "headers": {
+        "X-API-Key": "ssk_project_malaria_scopesentry_mcp_key_2026"
+      }
+    },
+    "browser": {
+      "enabled": true,
+      "transport": "stdio",
+      "url": "",
+      "command": "npx",
+      "args": [
+        "@playwright/mcp",
+        "--headless",
+        "--no-sandbox",
+        "--executable-path",
+        "/usr/bin/chromium",
+        "--proxy-server",
+        "http://127.0.0.1:8788"
+      ],
+      "env": {
+        "NODE_EXTRA_CA_CERTS": "/app/data/traffic/_ca/mitmproxy-ca-cert.pem"
+      },
+      "headers": {}
+    },
+    "hexstrike": {
+      "enabled": true,
+      "transport": "http",
+      "url": "http://hexstrike-mcp:8001/mcp",
+      "command": "",
+      "args": [],
+      "env": {},
+      "headers": {}
+    },
+    "rea": {
+      "enabled": true,
+      "transport": "http",
+      "url": "http://rea-mcp:8007/mcp",
+      "command": "",
+      "args": [],
+      "env": {},
+      "headers": {}
+    },
+    "memory": {
+      "enabled": true,
+      "transport": "http",
+      "url": "http://memory-mcp:8002/mcp",
+      "command": "",
+      "args": [],
+      "env": {},
+      "headers": {}
+    },
+    "cve": {
+      "enabled": true,
+      "transport": "http",
+      "url": "http://cve-mcp:8009/mcp",
+      "command": "",
+      "args": [],
+      "env": {},
+      "headers": {}
+    },
+    "search": {
+      "enabled": true,
+      "transport": "http",
+      "url": "http://search-mcp:8004/mcp",
+      "command": "",
+      "args": [],
+      "env": {},
+      "headers": {}
+    },
+    "specialist": {
+      "enabled": true,
+      "transport": "http",
+      "url": "http://specialist-mcp:8003/mcp",
+      "command": "",
+      "args": [],
+      "env": {},
+      "headers": {}
+    }
+  },
+  "ide_mcp_disabled": []
 }

@@ -5,6 +5,155 @@ Keeps everything from TEMPLATE (headers, footers, TLP badges, embedded Sarabun f
 and replaces only the body. TEMPLATE = the latest approved report .docx (preferred) or template.docx.
 """
 import os, re, shutil, struct, zipfile
+import xml.etree.ElementTree as ET
+
+
+_ILLEGAL_XML_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x84\x86-\x9f\ud800-\udfff\ufffe\uffff]"
+)
+
+_PPR_ORDER = {
+    name: idx
+    for idx, name in enumerate([
+        "pStyle", "keepNext", "keepLines", "pageBreakBefore", "framePr",
+        "widowControl", "numPr", "suppressLineNumbers", "pBdr", "shd", "tabs",
+        "suppressAutoHyphens", "kinsoku", "wordWrap", "overflowPunct",
+        "topLinePunct", "autoSpaceDE", "autoSpaceDN", "bidi", "adjustRightInd",
+        "snapToGrid", "spacing", "ind", "contextualSpacing", "mirrorIndents",
+        "suppressOverlap", "jc", "textDirection", "textAlignment",
+        "textboxTightWrap", "outlineLvl", "divId", "cnfStyle", "rPr", "sectPr",
+        "pPrChange",
+    ])
+}
+
+_WP_WRAP_RE = re.compile(
+    r"<wp:(?:wrapNone|wrapSquare|wrapTight|wrapThrough|wrapTopAndBottom)\b"
+)
+
+
+def _split_top_level_xml(fragment):
+    """Split an XML fragment into top-level child element chunks without altering prefixes."""
+    chunks = []
+    pos, n = 0, len(fragment)
+    while pos < n:
+        lt = fragment.find("<", pos)
+        if lt < 0:
+            break
+        if fragment.startswith("<!--", lt):
+            end = fragment.find("-->", lt + 4)
+            if end < 0:
+                return None
+            pos = end + 3
+            continue
+        m = re.match(r"<([A-Za-z0-9_:-]+)(?:\s[^<>]*?)?(/?)>", fragment[lt:])
+        if not m:
+            return None
+        tag_full, self_close = m.group(1), m.group(2)
+        if self_close == "/":
+            end = lt + m.end()
+            chunks.append((tag_full.split(":")[-1], fragment[lt:end]))
+            pos = end
+            continue
+        depth = 1
+        scan = lt + m.end()
+        open_pat = re.compile(r"<(/?)" + re.escape(tag_full) + r"(?=[\s/>])[^<>]*?(/?)>")
+        while depth > 0:
+            nm = open_pat.search(fragment, scan)
+            if not nm:
+                return None
+            if nm.group(1) == "/":
+                depth -= 1
+            elif nm.group(2) != "/":
+                depth += 1
+            scan = nm.end()
+        chunks.append((tag_full.split(":")[-1], fragment[lt:scan]))
+        pos = scan
+    return chunks
+
+
+def _sort_ppr_children(xml_text):
+    """Reorder direct children inside <w:pPr>...</w:pPr> to strict OOXML XSD sequence order."""
+    def _fix_ppr(match):
+        inner = match.group(1)
+        chunks = _split_top_level_xml(inner)
+        if not chunks or len(chunks) <= 1:
+            return match.group(0)
+        indexed = list(enumerate(chunks))
+        sorted_chunks = sorted(
+            indexed,
+            key=lambda item: (_PPR_ORDER.get(item[1][0], 999), item[0]),
+        )
+        if [c[1][1] for c in sorted_chunks] == [c[1] for c in chunks]:
+            return match.group(0)
+        return "<w:pPr>" + "".join(c[1][1] for c in sorted_chunks) + "</w:pPr>"
+
+    return re.sub(r"<w:pPr>(.*?)</w:pPr>", _fix_ppr, xml_text, flags=re.S)
+
+
+def _fix_wp_anchors(xml_text):
+    """Ensure every <wp:anchor> has required EG_WrapType (<wp:wrapNone/>) and <a:avLst/>."""
+    def _fix_anchor(match):
+        block = match.group(0)
+        if not _WP_WRAP_RE.search(block) and "<wp:docPr" in block:
+            insert = (
+                "" if "<wp:effectExtent" in block
+                else '<wp:effectExtent l="0" t="0" r="0" b="0"/>'
+            ) + "<wp:wrapNone/>"
+            block = block.replace("<wp:docPr", insert + "<wp:docPr", 1)
+        block = re.sub(
+            r'<a:prstGeom\s+prst="([^"]+)"\s*/>',
+            r'<a:prstGeom prst="\1"><a:avLst/></a:prstGeom>',
+            block,
+        )
+        return block
+
+    return re.sub(r"<wp:anchor\b.*?</wp:anchor>", _fix_anchor, xml_text, flags=re.S)
+
+
+def _dedup_docpr_ids(xml_text):
+    """Ensure every <wp:docPr id="..."/> in an XML part has a unique positive integer id."""
+    seen = set()
+    next_id = 1
+    existing_nums = [int(x) for x in re.findall(r'<wp:docPr\b[^>]*\bid="(\d+)"', xml_text)]
+    if existing_nums:
+        next_id = max(existing_nums) + 1
+
+    def _fix_id(match):
+        nonlocal next_id
+        tag = match.group(0)
+        im = re.search(r'\bid="(\d+)"', tag)
+        if not im:
+            return tag
+        val = int(im.group(1))
+        if val > 0 and val not in seen:
+            seen.add(val)
+            return tag
+        while next_id in seen or next_id <= 0:
+            next_id += 1
+        new_id = next_id
+        seen.add(new_id)
+        next_id += 1
+        return re.sub(r'\bid="\d+"', f'id="{new_id}"', tag, count=1)
+
+    return re.sub(r"<wp:docPr\b[^>]*/?>", _fix_id, xml_text)
+
+
+def sanitize_ooxml_part(xml_text, part_name=""):
+    """Prefix-preserving OOXML sanitizer for Microsoft Word strict compatibility."""
+    if not xml_text:
+        return xml_text
+    cleaned = _ILLEGAL_XML_RE.sub("", xml_text)
+    cleaned = _fix_wp_anchors(cleaned)
+    cleaned = _sort_ppr_children(cleaned)
+    cleaned = _dedup_docpr_ids(cleaned)
+    # WordprocessingML requires hdr/ftr/tc containers not to end directly on </w:tbl>
+    trailing_p = '<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr></w:p>'
+    if part_name.endswith(".xml") and ("/header" in part_name or "/footer" in part_name):
+        cleaned = re.sub(r"</w:tbl>(\s*</w:(?:hdr|ftr)>)", "</w:tbl>" + trailing_p + r"\1", cleaned)
+    cleaned = re.sub(r"</w:tbl>(\s*</w:tc>)", "</w:tbl><w:p/>" + r"\1", cleaned)
+    # Only accept sanitized output if it still parses cleanly
+    ET.fromstring(cleaned.encode("utf-8"))
+    return cleaned
 
 
 def _read_image_dims(path):
@@ -58,35 +207,137 @@ PGMAR = ('<w:pgMar w:top="1123" w:right="1134" w:bottom="648" w:left="1701" '
          'w:header="680" w:footer="680" w:gutter="0"/>')
 RF = ('<w:rFonts w:ascii="Sarabun" w:eastAsia="Sarabun" '
       'w:hAnsi="Sarabun" w:cs="Sarabun"/>')
-MONO = ('<w:rFonts w:ascii="Courier New" w:eastAsia="Courier New" '
-        'w:hAnsi="Courier New" w:cs="Sarabun"/>')
+RF_NCSA = ('<w:rFonts w:ascii="TH SarabunPSK" w:eastAsia="Sarabun" '
+           'w:hAnsi="TH SarabunPSK" w:cs="TH SarabunPSK"/>')
+RF_TH = ('<w:rFonts w:ascii="TH Sarabun New" w:eastAsia="TH Sarabun New" '
+         'w:hAnsi="TH Sarabun New" w:cs="TH Sarabun New"/>')
+MONO = ('<w:rFonts w:ascii="Menlo" w:eastAsia="Menlo" '
+        'w:hAnsi="Menlo" w:cs="TH Sarabun New"/>')
+MONO_NCSA = ('<w:rFonts w:ascii="Courier New" w:eastAsia="Courier New" '
+             'w:hAnsi="Courier New" w:cs="TH SarabunPSK"/>')
 IMG_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+_CJK_RUN_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+")
+
+_SEVERITY_STYLES = {
+    # Thai & English severity badges -> (fill_hex, text_hex)
+    "สูงมาก": ("FEE2E2", "991B1B"),
+    "วิกฤต": ("FEE2E2", "991B1B"),
+    "critical": ("FEE2E2", "991B1B"),
+    "สูง": ("FFEDD5", "9A3412"),
+    "high": ("FFEDD5", "9A3412"),
+    "ปานกลาง": ("FEF3C7", "92400E"),
+    "กลาง": ("FEF3C7", "92400E"),
+    "medium": ("FEF3C7", "92400E"),
+    "ต่ำ": ("DCFCE7", "166534"),
+    "low": ("DCFCE7", "166534"),
+    "ข้อมูล": ("E0F2FE", "075985"),
+    "info": ("E0F2FE", "075985"),
+    "informational": ("E0F2FE", "075985"),
+}
+
+
+def _match_severity_badge(cell_text):
+    raw = " ".join(str(cell_text or "").strip().split())
+    if not raw or len(raw) > 26:
+        return None
+    low = raw.lower()
+    if low in _SEVERITY_STYLES:
+        return _SEVERITY_STYLES[low]
+    # Handle "สูงมาก (Critical)" or "Critical (9.8)"
+    head = re.split(r"[\s(/]+", low)[0]
+    if head in _SEVERITY_STYLES:
+        return _SEVERITY_STYLES[head]
+    return None
+
+
+def _auto_table_widths(rows, total_w):
+    """Compute proportional column widths so narrow ID/Risk columns stay compact and descriptions expand."""
+    if not rows:
+        return [total_w]
+    ncol = max(len(r) for r in rows)
+    if ncol <= 1:
+        return [total_w]
+
+    col_weights = []
+    hdr_row = rows[0] if rows else []
+    for c in range(ncol):
+        hdr_txt = str(hdr_row[c] if c < len(hdr_row) else "").strip()
+        hdr_low = hdr_txt.lower()
+        body_lens = [len(str(r[c])) for r in rows[1:] if c < len(r)]
+        avg_len = (sum(body_lens) / len(body_lens)) if body_lens else max(len(hdr_txt), 8)
+        max_len = max(body_lens + [len(hdr_txt), 4])
+
+        # Heuristic clamps for well-known narrow columns
+        if any(k in hdr_low for k in ("ลำดับ", "ข้อ", "#", "no.")):
+            w = 8.0
+        elif any(k in hdr_low for k in ("ระดับเสี่ยง", "ความรุนแรง", "severity", "risk")):
+            w = 15.5
+        elif any(k in hdr_low for k in ("ประเภท", "สถานะ", "tactic", "แหล่งหลักฐาน", "status")):
+            w = min(22.0, max(13.0, avg_len * 0.75))
+        else:
+            w = min(72.0, max(16.0, avg_len * 0.85 + min(max_len, 80) * 0.22))
+        col_weights.append(w)
+
+    total_weight = sum(col_weights) or float(ncol)
+    min_col_w = max(640, int(total_w * 0.08))
+    widths = [max(min_col_w, int(round(total_w * w / total_weight))) for w in col_weights]
+    # Normalize exact sum == total_w by adjusting the widest column
+    diff = total_w - sum(widths)
+    widest_idx = max(range(ncol), key=lambda idx: widths[idx])
+    widths[widest_idx] += diff
+    return widths
+
+
+def _rescale_widths(widths, total_w):
+    if not widths:
+        return [total_w]
+    cur = sum(widths)
+    if cur <= 0:
+        base = total_w // len(widths)
+        return [base] * (len(widths) - 1) + [total_w - base * (len(widths) - 1)]
+    if abs(cur - total_w) <= 4:
+        out = list(widths)
+        out[-1] += total_w - sum(out)
+        return out
+    scaled = [max(560, int(round(w * total_w / float(cur)))) for w in widths]
+    widest = max(range(len(scaled)), key=lambda i: scaled[i])
+    scaled[widest] += total_w - sum(scaled)
+    return scaled
 
 
 def _esc(t):
-    return str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    s = _ILLEGAL_XML_RE.sub("", str(t))
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _run(text="", b=False, sz=32, color="000000", tab=False, font=RF):
+def _run(text="", b=False, sz=32, color="111111", tab=False, font=RF):
     bb = "<w:b/><w:bCs/>" if b else ""
     t = f'<w:t xml:space="preserve">{_esc(text)}</w:t>' if text != "" else ""
     return (f'<w:r><w:rPr>{font}{bb}<w:color w:val="{color}"/><w:sz w:val="{sz}"/>'
             f'<w:szCs w:val="{sz}"/></w:rPr>{"<w:tab/>" if tab else ""}{t}</w:r>')
 
 
-def _p(runs, jc="both", before=0, after=0, ind="", keep=False, pbb=False, sz=32, font=RF, line=240):
+def _p(runs, jc="both", before=0, after=0, ind="", keep=False, pbb=False, sz=32, font=RF, line=276, line_rule="auto", tabs="", p_bdr=""):
     j = f'<w:jc w:val="{jc}"/>' if jc else ""
     k = "<w:keepNext/>" if keep else ""
     pb = "<w:pageBreakBefore/>" if pbb else ""
-    return (f'<w:p><w:pPr>{k}{pb}<w:spacing w:before="{before}" w:after="{after}" '
-            f'w:line="{line}" w:lineRule="auto"/>{ind}{j}<w:rPr>{font}<w:sz w:val="{sz}"/>'
+    # Strict OOXML CT_PPrBase sequence: keepNext, pageBreakBefore, pBdr, tabs, spacing, ind, jc, rPr
+    return (f'<w:p><w:pPr>{k}{pb}{p_bdr}{tabs}<w:spacing w:before="{before}" w:after="{after}" '
+            f'w:line="{line}" w:lineRule="{line_rule}"/>{ind}{j}<w:rPr>{font}<w:sz w:val="{sz}"/>'
             f'<w:szCs w:val="{sz}"/></w:rPr></w:pPr>{runs}</w:p>')
 
 
 class Report:
-    def __init__(self, template, fig_numbering="continuous"):
-        """fig_numbering: 'continuous' (approved: 1..N across the whole report) or 'per_section'."""
+    def __init__(self, template, fig_numbering="continuous", style_profile="auto"):
+        """fig_numbering: 'continuous' (approved: 1..N across the whole report) or 'per_section'.
+        style_profile:
+          - 'ncsa_amber': exact NCSA สกมช. TLP:AMBER house style (TH SarabunPSK 16pt, thaiDistribute,
+            whole-bold continuous figure captions, BFBFBF/E7E6E6 grey tables, F7F7F7 code frames, zero em-dashes).
+          - 'modern': analyst visual style (TH Sarabun New, macOS code cards, severity badges, warm callouts).
+          - 'auto': selects 'ncsa_amber' for official NCSA template.docx and 'modern' for TH Sarabun New shells.
+        """
         self.template = os.path.abspath(template)
+        header_xml_concat = ""
         with zipfile.ZipFile(self.template) as z:
             self._names = z.namelist()
             doc = z.read("word/document.xml").decode("utf-8")
@@ -95,16 +346,61 @@ class Report:
             for n in self._names:  # media still used by headers/footers
                 if re.match(r"word/_rels/(header|footer)\d*\.xml\.rels$", n):
                     keep |= {"word/" + m for m in re.findall(r'Target="(media/[^"]+)"', z.read(n).decode())}
+                if re.match(r"word/(header|footer)\d*\.xml$", n):
+                    header_xml_concat += z.read(n).decode("utf-8", errors="ignore")
+
+        # Detect whether template uses TH Sarabun New layout (modern analyst reports) vs official NCSA TLP:AMBER
+        self._use_th_sarabun = ("TH Sarabun New" in header_xml_concat) or ("TH Sarabun New" in doc[:4000])
+        prof = str(style_profile or "auto").strip().lower()
+        if prof == "ncsa_amber":
+            self._ncsa_amber = True
+        elif prof == "modern":
+            self._ncsa_amber = False
+        else:
+            self._ncsa_amber = (not self._use_th_sarabun) and (
+                os.path.basename(self.template).lower() == "template.docx"
+                or "ฝ่ายปฏิบัติการทางไซเบอร์" in header_xml_concat
+                or "TLP : AMBER" in header_xml_concat
+                or "TLP:AMBER" in header_xml_concat
+            )
+        self.style_profile = "ncsa_amber" if self._ncsa_amber else "modern"
+
+        if self._ncsa_amber:
+            self._font = RF_NCSA
+            self._mono = MONO_NCSA
+            self._body_sz = 32
+            self._tbl_sz = 32
+            self._h1_sz = 32
+            self._h2_sz = 32
+        else:
+            self._font = RF_TH if self._use_th_sarabun else RF
+            self._mono = MONO
+            self._body_sz = 30 if self._use_th_sarabun else 32
+            self._tbl_sz = 26 if self._use_th_sarabun else 28
+            self._h1_sz = 32
+            self._h2_sz = 30
+
         self._head = doc[:doc.index("<w:body>") + len("<w:body>")]
         sects = re.findall(r"<w:sectPr[ >].*?</w:sectPr>", doc, re.S)
+        self.content_w = CONTENT_W
         if sects:
             sect = sects[-1]
-            if "<w:pgMar " in sect:
+            # Preserve template margins if it's a custom TH Sarabun New template with wider printable area
+            w_m = re.search(r'<w:pgSz[^>]*\bw:w="(\d+)"', sect)
+            l_m = re.search(r'<w:pgMar[^>]*\bw:left="(\d+)"', sect)
+            r_m = re.search(r'<w:pgMar[^>]*\bw:right="(\d+)"', sect)
+            if (not self._ncsa_amber) and self._use_th_sarabun and w_m and l_m and r_m:
+                self._sectpr = sect
+                avail = int(w_m.group(1)) - int(l_m.group(1)) - int(r_m.group(1))
+                self.content_w = max(8600, min(9750, avail - 180))
+            elif "<w:pgMar " in sect:
                 self._sectpr = re.sub(r"<w:pgMar [^>]*/>", PGMAR, sect)
             else:
                 self._sectpr = sect
         else:
             self._sectpr = f"<w:sectPr>{PGMAR}</w:sectPr>"
+
+        self.img_w = int(self.content_w * 635)  # 1 twip = 635 EMU
         # drop the template's body images (relationships + media) so they do not bloat the output
         self._drop = set()
         for m in re.finditer(r'<Relationship [^>]*Type="' + re.escape(IMG_REL) + r'"[^>]*/>', self._rels):
@@ -113,139 +409,656 @@ class Report:
                 self._drop.add("word/" + tgt)
         self._rels = re.sub(r'<Relationship [^>]*Type="' + re.escape(IMG_REL) + r'"[^>]*/>', "", self._rels)
         self.blocks, self._images = [], []
-        self._rid, self._did = 900, 900
+        existing_rids = [int(x) for x in re.findall(r'Id="rId(\d+)"', self._rels)]
+        self._rid = max([900] + existing_rids) + 1 if existing_rids else 900
+        self._did = 900
         self.fig_numbering, self._fig = fig_numbering, 0
+        self._tbl = 0
+        self._dots_rid = None
+        self._temp_assets = []
+
+    def _register_image(self, image_path, prefix="rpt_fig"):
+        n = len(self._images) + 1
+        rid, did = f"rId{self._rid}", self._did
+        self._rid += 1
+        self._did += 1
+        ext = os.path.splitext(image_path)[1].lower() or ".png"
+        arc = f"{prefix}{n}{ext}"
+        self._images.append((arc, os.path.abspath(image_path), rid))
+        return arc, rid, did, n
+
+    def _inline_drawing_xml(self, rid, did, name, cx, cy):
+        A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+        return (
+            f'<w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/>'
+            f'<wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{did}" name="{_esc(name)}"/>'
+            f'<wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="{A}" noChangeAspect="1"/></wp:cNvGraphicFramePr>'
+            f'<a:graphic xmlns:a="{A}"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+            f'<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr>'
+            f'<pic:cNvPr id="{did}" name="{_esc(name)}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill>'
+            f'<a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr>'
+            f'<a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect">'
+            f'<a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>'
+        )
 
     # ---------------- text ----------------
+    def _clean(self, text):
+        s = str(text if text is not None else "")
+        if self._ncsa_amber:
+            # Strict NCSA house rule: zero em-dashes, zero internal platform jargon, zero blank CJK holes in TH SarabunPSK
+            s = s.replace("—", " - ").replace("–", "-")
+            s = re.sub(r"ภายใต้ภารกิจ\s*ARTEX\s*Task\s*#\d+", "ตามการแจ้งเหตุและขอบเขตการตรวจสอบ", s, flags=re.IGNORECASE)
+            s = re.sub(r"\s*\(\s*(?:ARTEX(?:\s+Task\s*#\d+)?|Finding\s*(?:ID|#)\s*:?\s*\d+|Control\s+Plane)\s*\)", "", s, flags=re.IGNORECASE)
+            s = re.sub(r"\bARTEX\s+Task\s*#\d+\b", "การตรวจสอบครั้งนี้", s, flags=re.IGNORECASE)
+            s = re.sub(r"ในโหมด\s*TestOnly\b", "เพิ่มเติมเชิงลึก", s, flags=re.IGNORECASE)
+            s = re.sub(r"\bOSiint\b", "OSINT", s, flags=re.IGNORECASE)
+            if _CJK_RUN_RE.search(s):
+                s = _CJK_RUN_RE.sub("อักษรภาษาต่างประเทศ", s)
+            s = re.sub(r"  +", " ", s)
+        return s
+
     def title(self, text):
-        self.blocks.append(_p(_run(text, b=True), jc=""))
+        t = self._clean(text)
+        if self._ncsa_amber:
+            self.blocks.append(_p(_run(t, b=True, sz=32, color="000000", font=self._font),
+                                  jc="", before=0, after=0, sz=32, font=self._font, line=240))
+            return
+        self.blocks.append(_p(_run(t, b=True, sz=self._h1_sz, font=self._font),
+                              jc="left", before=0, after=20, sz=self._h1_sz, font=self._font, line=276))
 
     def date(self, text):
-        self.blocks.append(_p(_run(text), jc="", after=220))
+        t = self._clean(text)
+        if self._ncsa_amber:
+            self.blocks.append(_p(_run(t, sz=32, color="000000", font=self._font),
+                                  jc="", before=0, after=220, sz=32, font=self._font, line=240))
+            return
+        self.blocks.append(_p(_run(t, sz=self._body_sz, color="333333", font=self._font),
+                              jc="left", before=0, after=160, sz=self._body_sz, font=self._font, line=260))
 
     def heading(self, text, new_page=False):
+        t = self._clean(text)
         if self.fig_numbering == "per_section":
             self._fig = 0
-        self.blocks.append(_p(_run(text, b=True), jc="both", before=180, after=60, keep=True, pbb=new_page))
+        if self._ncsa_amber:
+            self.blocks.append(_p(
+                _run(t, b=True, sz=32, color="000000", font=self._font),
+                jc="both", before=180, after=60, keep=True, pbb=new_page, sz=32, font=self._font, line=240,
+            ))
+            return
+        self.blocks.append(_p(
+            _run(t, b=True, sz=self._h1_sz, color="111111", font=self._font),
+            jc="left", before=200, after=60, keep=True, pbb=new_page, sz=self._h1_sz, font=self._font, line=276,
+        ))
 
     def sub(self, text, new_page=False):
+        t = self._clean(text)
         if self.fig_numbering == "per_section":
             self._fig = 0
-        self.blocks.append(_p(_run(text, b=True), jc="both", before=100, after=40, keep=True, pbb=new_page))
+        if self._ncsa_amber:
+            self.blocks.append(_p(
+                _run(t, b=True, sz=32, color="000000", font=self._font),
+                jc="both", before=100, after=40, keep=True, pbb=new_page, sz=32, font=self._font, line=240,
+            ))
+            return
+        self.blocks.append(_p(
+            _run(t, b=True, sz=self._h2_sz, color="1F2937", font=self._font),
+            jc="left", before=140, after=40, keep=True, pbb=new_page, sz=self._h2_sz, font=self._font, line=264,
+        ))
 
     def plain(self, text, tab=True):
-        self.blocks.append(_p(_run(text, tab=tab)))
+        t = self._clean(text)
+        if self._ncsa_amber:
+            self.blocks.append(_p(
+                _run(t, sz=32, color="000000", tab=tab, font=self._font),
+                jc="thaiDistribute", before=0, after=0, sz=32, font=self._font, line=240,
+            ))
+            return
+        ind = '<w:ind w:firstLine="510"/>' if tab else ""
+        self.blocks.append(_p(
+            _run(t, sz=self._body_sz, font=self._font),
+            jc="both", before=40, after=40, ind=ind, sz=self._body_sz, font=self._font, line=276,
+        ))
 
     def lead(self, label, text):
-        self.blocks.append(_p(_run(label.rstrip() + " ", b=True, tab=True) + _run(text)))
+        lbl = self._clean(label).rstrip() + " "
+        t = self._clean(text)
+        if self._ncsa_amber:
+            self.blocks.append(_p(
+                _run(lbl, b=True, sz=32, color="000000", tab=True, font=self._font)
+                + _run(t, sz=32, color="000000", font=self._font),
+                jc="thaiDistribute", before=0, after=0, sz=32, font=self._font, line=240,
+            ))
+            return
+        self.blocks.append(_p(
+            _run(lbl, b=True, sz=self._body_sz, font=self._font)
+            + _run(t, sz=self._body_sz, font=self._font),
+            jc="both", before=40, after=40, ind='<w:ind w:firstLine="510"/>', sz=self._body_sz, font=self._font,
+        ))
 
     def bullet(self, text):
-        self.blocks.append(_p(_run("•  " + text, tab=True)))
+        clean_txt = re.sub(r"^[▪•\-\*]\s*", "", self._clean(text)).strip()
+        if self._ncsa_amber:
+            # Hanging indent matching approved baseline; short items left-aligned so thaiDistribute never stretches 2-word lead-ins
+            jc_val = "left" if len(clean_txt) < 75 else "thaiDistribute"
+            self.blocks.append(_p(
+                _run("•  " + clean_txt, sz=32, color="000000", tab=False, font=self._font),
+                jc=jc_val, before=0, after=0, ind='<w:ind w:left="851" w:hanging="284"/>',
+                sz=32, font=self._font, line=240,
+            ))
+            return
+        # Clean hanging-indent square bullet (▪) matching the approved analyst report typography
+        tabs = '<w:tabs><w:tab w:pos="624" w:val="left"/></w:tabs>'
+        ind = '<w:ind w:left="624" w:hanging="274"/>'
+        runs = (
+            _run("▪", sz=max(22, self._body_sz - 6), color="374151", font=self._font)
+            + _run(clean_txt, tab=True, sz=self._body_sz, font=self._font)
+        )
+        self.blocks.append(_p(
+            runs, jc="both", before=36, after=24, ind=ind, tabs=tabs, sz=self._body_sz, font=self._font, line=270,
+        ))
 
     def dash(self, text):
-        self.blocks.append(_p(_run("- " + text, tab=True)))
+        clean_txt = re.sub(r"^[\-–•]\s*", "", self._clean(text)).strip()
+        if self._ncsa_amber:
+            # Indented sub-bullet under bullet (e.g. host breakdown under a DevOps network bullet)
+            jc_val = "left" if len(clean_txt) < 75 else "thaiDistribute"
+            self.blocks.append(_p(
+                _run("- " + clean_txt, sz=32, color="000000", tab=False, font=self._font),
+                jc=jc_val, before=0, after=0, ind='<w:ind w:left="1247" w:hanging="227"/>',
+                sz=32, font=self._font, line=240,
+            ))
+            return
+        tabs = '<w:tabs><w:tab w:pos="624" w:val="left"/></w:tabs>'
+        ind = '<w:ind w:left="624" w:hanging="274"/>'
+        runs = (
+            _run("–", sz=self._body_sz, color="374151", font=self._font)
+            + _run(clean_txt, tab=True, sz=self._body_sz, font=self._font)
+        )
+        self.blocks.append(_p(
+            runs, jc="both", before=30, after=20, ind=ind, tabs=tabs, sz=self._body_sz, font=self._font, line=270,
+        ))
 
     def numbered(self, n, text):
-        self.blocks.append(_p(_run(f"{n}) {text}", tab=True)))
+        clean_txt = self._clean(text).strip()
+        if self._ncsa_amber:
+            self.blocks.append(_p(
+                _run(f"{n}) {clean_txt}", sz=32, color="000000", tab=True, font=self._font),
+                jc="thaiDistribute", before=0, after=0, sz=32, font=self._font, line=240,
+            ))
+            return
+        tabs = '<w:tabs><w:tab w:pos="624" w:val="left"/></w:tabs>'
+        ind = '<w:ind w:left="624" w:hanging="274"/>'
+        runs = (
+            _run(f"{n})", b=True, sz=self._body_sz, font=self._font)
+            + _run(clean_txt, tab=True, sz=self._body_sz, font=self._font)
+        )
+        self.blocks.append(_p(
+            runs, jc="both", before=36, after=24, ind=ind, tabs=tabs, sz=self._body_sz, font=self._font, line=270,
+        ))
 
     def status(self, value):
-        self.blocks.append(_p(_run("สถานะ: ", b=True) + _run(value), jc="both", before=20, after=60))
+        v = self._clean(value)
+        if self._ncsa_amber:
+            self.blocks.append(_p(
+                _run("สถานะ: ", b=True, sz=32, color="000000", font=self._font)
+                + _run(v, sz=32, color="000000", font=self._font),
+                jc="both", before=20, after=60, sz=32, font=self._font, line=240,
+            ))
+            return
+        self.blocks.append(_p(
+            _run("สถานะ: ", b=True, sz=self._body_sz, font=self._font)
+            + _run(v, sz=self._body_sz, font=self._font),
+            jc="left", before=20, after=60, sz=self._body_sz, font=self._font,
+        ))
+
+    def callout(self, text, label="หมายเหตุ: ", fill="FAF9F0", accent="D97706"):
+        """Warm shaded note/callout box (modern) or NCSA bold label + indented thaiDistribute paragraph (ncsa_amber)."""
+        clean = self._clean(text).strip()
+        eff_label = self._clean(label or "")
+        # Avoid double labels like "หมายเหตุ: ข้อสังเกต:" or "หมายเหตุ: ข้อจำกัด:"
+        m_pre = re.match(r"^(หมายเหตุ|ข้อสังเกตสำคัญ|ข้อสังเกต|ข้อจำกัด|ข้อแนะนำ|คำเตือน|Note)\s*[:：]\s*", clean)
+        if m_pre:
+            eff_label = m_pre.group(1) + ": "
+            clean = clean[m_pre.end():].strip()
+        if self._ncsa_amber:
+            lbl_final = eff_label or "หมายเหตุ: "
+            self.blocks.append(_p(_run(lbl_final, b=True, sz=32, color="000000", font=self._font),
+                                  jc="", before=120, after=0, keep=True, sz=32, font=self._font, line=240))
+            self.blocks.append(_p(_run(clean, sz=32, color="000000", font=self._font),
+                                  jc="thaiDistribute", before=0, after=0, ind='<w:ind w:firstLine="720"/>',
+                                  sz=32, font=self._font, line=240))
+            return
+        w = self.content_w
+        bdr = (
+            f'<w:top w:val="single" w:sz="4" w:space="0" w:color="D4D4D8"/>'
+            f'<w:left w:val="single" w:sz="18" w:space="0" w:color="{accent}"/>'
+            f'<w:bottom w:val="single" w:sz="4" w:space="0" w:color="D4D4D8"/>'
+            f'<w:right w:val="single" w:sz="4" w:space="0" w:color="D4D4D8"/>'
+        )
+        runs = (
+            (_run(eff_label, b=True, sz=self._tbl_sz, color="111111", font=self._font) if eff_label else "")
+            + _run(clean, sz=self._tbl_sz, color="1F2937", font=self._font)
+        )
+        inner_p = _p(runs, jc="both", before=30, after=30, sz=self._tbl_sz, font=self._font, line=260)
+        tbl = (
+            f'<w:tbl><w:tblPr><w:tblW w:w="{w}" w:type="dxa"/><w:jc w:val="center"/>'
+            f'<w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="60" w:type="dxa"/>'
+            f'<w:left w:w="140" w:type="dxa"/><w:bottom w:w="60" w:type="dxa"/><w:right w:w="120" w:type="dxa"/>'
+            f'</w:tblCellMar><w:tblLook w:val="04A0"/></w:tblPr><w:tblGrid><w:gridCol w:w="{w}"/></w:tblGrid>'
+            f'<w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc><w:tcPr><w:tcW w:w="{w}" w:type="dxa"/>'
+            f'<w:tcBorders>{bdr}</w:tcBorders><w:shd w:val="clear" w:color="auto" w:fill="{fill}"/>'
+            f'<w:vAlign w:val="center"/></w:tcPr>{inner_p}</w:tc></w:tr></w:tbl>'
+        )
+        self.blocks.append(tbl + _p("", jc="", before=0, after=60, sz=16, font=self._font))
 
     def note(self, text):
-        self.blocks.append(_p(_run("หมายเหตุ: ", b=True), jc="", before=120, keep=True))
-        self.blocks.append(_p(_run(text), ind='<w:ind w:firstLine="720"/>'))
+        self.callout(text, label="หมายเหตุ: ")
 
     def signature(self, date_text, unit="ฝ่ายปฏิบัติการทางไซเบอร์ สำนักปฏิบัติการ"):
-        self.blocks.append(_p("", jc=""))
-        self.blocks.append(_p(_run(unit), jc="both"))
-        self.blocks.append(_p(_run(date_text), jc="both"))
+        u = self._clean(unit)
+        d = re.sub(r"^วันที่จัดทำรายงาน\s*", "", self._clean(date_text)).strip()
+        if self._ncsa_amber:
+            self.blocks.append(_p("", jc="", before=0, after=0, sz=32, font=self._font, line=240))
+            self.blocks.append(_p(_run(u, sz=32, color="000000", font=self._font),
+                                  jc="both", before=0, after=0, sz=32, font=self._font, line=240))
+            self.blocks.append(_p(_run(d, sz=32, color="000000", font=self._font),
+                                  jc="both", before=0, after=0, sz=32, font=self._font, line=240))
+            return
+        self.blocks.append(_p("", jc="", before=120, after=0, sz=20, font=self._font))
+        self.blocks.append(_p(_run(u, sz=self._body_sz, font=self._font),
+                              jc="right", before=40, after=0, sz=self._body_sz, font=self._font))
+        self.blocks.append(_p(_run(d, sz=self._body_sz, font=self._font),
+                              jc="right", before=0, after=40, sz=self._body_sz, font=self._font))
 
     def spacer(self):
-        self.blocks.append(_p("", jc=""))
+        self.blocks.append(_p("", jc="", before=0, after=40, sz=18, font=self._font))
 
     def page_break(self):
         self.blocks.append('<w:p><w:r><w:br w:type="page"/></w:r></w:p>')
 
-    def code_block(self, lines, sz=18):
-        """monospace box (e.g. source tree); Thai falls back to Sarabun."""
-        paras = "".join(_p(_run(ln if ln.strip() else " ", sz=sz, color="333333", font=MONO),
-                           jc="left", ind='<w:ind w:left="120"/>', sz=sz, font=MONO) for ln in lines)
-        self.blocks.append(self._frame(paras, border="BFBFBF", bsz=4, fill="F7F7F7", height=None) + _p("", jc=""))
+    def _ensure_dots_image(self):
+        if self._dots_rid:
+            return self._dots_rid
+        try:
+            from diagram_renderer import ensure_traffic_dots_png
+            dots_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_assets_dots.png")
+            ensure_traffic_dots_png(dots_path)
+            _, rid, _, _ = self._register_image(dots_path, prefix="ui_dots")
+            self._dots_rid = rid
+            return rid
+        except Exception:
+            return None
 
-    # ---------------- figures ----------------
-    def _frame(self, inner, border="808080", bsz=8, fill=None, height=3000):
+    def _ncsa_code_frame(self, lines, title="", caption="", sz=18):
+        """Official NCSA light-grey monospace evidence frame (F7F7F7 fill, BFBFBF 0.5pt border, Courier New 9pt)."""
+        rendered_lines = []
+        if title and str(title).strip() and str(title).strip() not in ("Code / Command Output", "Command / Evidence Snippet", "หลักฐานโค้ด / คำสั่ง (Code & Command Evidence)"):
+            rendered_lines.append("# " + self._clean(title).strip())
+        for item in (lines or []):
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                rendered_lines.append(f"{str(item[0]):>3s} | {self._clean(item[1])}")
+            else:
+                rendered_lines.append(self._clean(item))
+        if not rendered_lines:
+            rendered_lines = [" "]
+        paras = "".join(
+            _p(_run(ln if ln.strip() else " ", sz=sz, color="333333", font=self._mono),
+               jc="left", before=0, after=0, ind='<w:ind w:left="120"/>', sz=sz, font=self._mono, line=240)
+            for ln in rendered_lines
+        )
+        self.blocks.append(self._frame(paras, border="BFBFBF", bsz=4, fill="F7F7F7", height=None))
+        if caption:
+            return self._caption(caption)
+        self.blocks.append(_p("", jc="", before=0, after=0, sz=32, font=self._font, line=240))
+        return None
+
+    def code_card(self, title, lines, source="", caption="", sz=18):
+        """macOS terminal-style Code Evidence Card (modern) or NCSA light-grey code frame (ncsa_amber)."""
+        if self._ncsa_amber:
+            return self._ncsa_code_frame(lines, title=title, caption=caption, sz=sz)
+        w = self.content_w
+        gutter_w = 500
+        code_w = w - gutter_w
+        dots_rid = self._ensure_dots_image()
+        dots_xml = ""
+        if dots_rid:
+            did = self._did
+            self._did += 1
+            # 108x24 px @ ~1.35 cm wide = 486000 x 108000 EMU
+            dots_xml = f'<w:r><w:rPr><w:noProof/></w:rPr>{self._inline_drawing_xml(dots_rid, did, "dots", 460000, 102000)}</w:r>'
+
+        src_label = str(source or "").strip()
+        right_tab = f'<w:tabs><w:tab w:pos="{code_w - 160}" w:val="right"/></w:tabs>'
+        hdr_runs = (
+            dots_xml
+            + _run("  " + str(title or "evidence_snippet").strip(), b=True, sz=19, color="111827", font=MONO)
+            + (_run(src_label, tab=True, sz=20, color="6B7280", font=self._font) if src_label else "")
+        )
+        hdr_p = _p(hdr_runs, jc="left", before=20, after=20, tabs=right_tab, sz=19, font=MONO, line=260)
+
+        outer_bdr = "".join(
+            f'<w:{s} w:val="single" w:sz="14" w:space="0" w:color="1E293B"/>'
+            for s in ("top", "left", "bottom", "right")
+        ) + '<w:insideH w:val="nil"/><w:insideV w:val="nil"/>'
+
+        hdr_bdr = (
+            '<w:top w:val="nil"/><w:left w:val="nil"/>'
+            '<w:bottom w:val="single" w:sz="6" w:space="0" w:color="CBD5E1"/><w:right w:val="nil"/>'
+        )
+        rows_xml = [
+            f'<w:tbl><w:tblPr><w:tblW w:w="{w}" w:type="dxa"/><w:jc w:val="center"/>'
+            f'<w:tblBorders>{outer_bdr}</w:tblBorders><w:tblLayout w:type="fixed"/>'
+            f'<w:tblCellMar><w:top w:w="24" w:type="dxa"/><w:left w:w="80" w:type="dxa"/>'
+            f'<w:bottom w:w="24" w:type="dxa"/><w:right w:w="80" w:type="dxa"/></w:tblCellMar>'
+            f'<w:tblLook w:val="04A0"/></w:tblPr>'
+            f'<w:tblGrid><w:gridCol w:w="{gutter_w}"/><w:gridCol w:w="{code_w}"/></w:tblGrid>',
+            f'<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="340" w:hRule="atLeast"/></w:trPr>'
+            f'<w:tc><w:tcPr><w:tcW w:w="{w}" w:type="dxa"/><w:gridSpan w:val="2"/>'
+            f'<w:tcBorders>{hdr_bdr}</w:tcBorders>'
+            f'<w:shd w:val="clear" w:color="auto" w:fill="F1F5F9"/><w:vAlign w:val="center"/></w:tcPr>'
+            f'{hdr_p}</w:tc></w:tr>',
+        ]
+
+        norm_entries = []
+        for idx, item in enumerate(lines or [], 1):
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                ln_no, code_txt = str(item[0]), str(item[1])
+            else:
+                s_it = str(item)
+                m_ln = re.match(r"^\s*(\d{1,4})\s*[|:\t]\s?(.*)$", s_it)
+                if m_ln:
+                    ln_no, code_txt = m_ln.group(1), m_ln.group(2)
+                else:
+                    ln_no, code_txt = str(idx), s_it
+            norm_entries.append((ln_no, code_txt))
+
+        if not norm_entries:
+            norm_entries = [("1", "# (ไม่มีบรรทัดโค้ด)")]
+
+        gutter_bdr = (
+            '<w:top w:val="nil"/><w:left w:val="nil"/><w:bottom w:val="nil"/>'
+            '<w:right w:val="single" w:sz="4" w:space="0" w:color="E2E8F0"/>'
+        )
+        nil_bdr = '<w:top w:val="nil"/><w:left w:val="nil"/><w:bottom w:val="nil"/><w:right w:val="nil"/>'
+
+        for ln_no, code_txt in norm_entries:
+            is_comment = code_txt.lstrip().startswith(("#", "//", "--"))
+            code_color = "475569" if is_comment else "0F172A"
+            p_num = _p(
+                _run(ln_no, sz=max(16, sz - 2), color="64748B", font=MONO),
+                jc="right", before=10, after=10, sz=max(16, sz - 2), font=MONO, line=230,
+            )
+            p_code = _p(
+                _run(code_txt if code_txt else " ", sz=sz, color=code_color, font=MONO),
+                jc="left", before=10, after=10, sz=sz, font=MONO, line=230,
+            )
+            rows_xml.append(
+                f'<w:tr><w:trPr><w:cantSplit/></w:trPr>'
+                f'<w:tc><w:tcPr><w:tcW w:w="{gutter_w}" w:type="dxa"/><w:tcBorders>{gutter_bdr}</w:tcBorders>'
+                f'<w:shd w:val="clear" w:color="auto" w:fill="F8FAFC"/><w:vAlign w:val="top"/></w:tcPr>{p_num}</w:tc>'
+                f'<w:tc><w:tcPr><w:tcW w:w="{code_w}" w:type="dxa"/><w:tcBorders>{nil_bdr}</w:tcBorders>'
+                f'<w:shd w:val="clear" w:color="auto" w:fill="FFFFFF"/><w:vAlign w:val="top"/></w:tcPr>{p_code}</w:tc>'
+                f'</w:tr>'
+            )
+
+        rows_xml.append("</w:tbl>")
+        self.blocks.append("".join(rows_xml))
+        if caption:
+            return self._caption(caption)
+        self.blocks.append(_p("", jc="", before=0, after=60, sz=16, font=self._font))
+        return None
+
+    def code_block(self, lines, sz=18, title="", caption=""):
+        """Monospace evidence box: NCSA grey frame in ncsa_amber mode, macOS code_card in modern mode."""
+        if self._ncsa_amber:
+            return self._ncsa_code_frame(lines, title=title, caption=caption, sz=sz)
+        if title or caption:
+            return self.code_card(title or "Code / Command Output", lines, caption=caption, sz=sz)
+        return self.code_card("Command / Evidence Snippet", lines, caption="", sz=sz)
+
+    # ---------------- figures & diagrams ----------------
+    def _frame(self, inner, border="CBD5E1", bsz=6, fill=None, height=3000):
+        w = self.content_w
         bd = "".join((f'<w:{s} w:val="single" w:sz="{bsz}" w:space="0" w:color="{border}"/>' if border
                       else f'<w:{s} w:val="nil"/>') for s in ("top", "left", "bottom", "right"))
         shd = f'<w:shd w:val="clear" w:color="auto" w:fill="{fill}"/>' if fill else ""
         h = f'<w:trHeight w:val="{height}" w:hRule="atLeast"/>' if height else ""
-        return (f'<w:tbl><w:tblPr><w:tblW w:w="{CONTENT_W}" w:type="dxa"/><w:jc w:val="center"/>'
+        return (f'<w:tbl><w:tblPr><w:tblW w:w="{w}" w:type="dxa"/><w:jc w:val="center"/>'
                 f'<w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="60" w:type="dxa"/>'
                 f'<w:left w:w="60" w:type="dxa"/><w:bottom w:w="60" w:type="dxa"/><w:right w:w="60" w:type="dxa"/>'
-                f'</w:tblCellMar><w:tblLook w:val="04A0"/></w:tblPr><w:tblGrid><w:gridCol w:w="{CONTENT_W}"/>'
+                f'</w:tblCellMar><w:tblLook w:val="04A0"/></w:tblPr><w:tblGrid><w:gridCol w:w="{w}"/>'
                 f'</w:tblGrid><w:tr><w:trPr><w:cantSplit/>{h}<w:jc w:val="center"/></w:trPr><w:tc><w:tcPr>'
-                f'<w:tcW w:w="{CONTENT_W}" w:type="dxa"/><w:tcBorders>{bd}</w:tcBorders>{shd}'
+                f'<w:tcW w:w="{w}" w:type="dxa"/><w:tcBorders>{bd}</w:tcBorders>{shd}'
                 f'<w:vAlign w:val="center"/></w:tcPr>{inner}</w:tc></w:tr></w:tbl>')
 
     def _caption(self, text):
         self._fig += 1
-        self.blocks.append(_p(_run(f"รูปภาพที่ {self._fig}", b=True) + _run(" " + text),
-                              jc="center", before=40, after=120))
+        clean_cap = re.sub(r"^รูป(?:ภาพ)?ที่\s*\d+\s*[:\-]?\s*", "", self._clean(text)).strip()
+        if self._ncsa_amber:
+            # Whole caption line bold, 16pt TH SarabunPSK per ncsa-tlp-report/SKILL.md
+            full = f"รูปภาพที่ {self._fig}" + ((" " + clean_cap) if clean_cap else "")
+            self.blocks.append(_p(
+                _run(full, b=True, sz=32, color="000000", font=self._font),
+                jc="center", before=40, after=120, sz=32, font=self._font, line=240,
+            ))
+            return self._fig
+        cap_sz = max(24, self._body_sz - 4)
+        self.blocks.append(_p(
+            _run(f"รูปภาพที่ {self._fig}", b=True, sz=cap_sz, font=self._font)
+            + _run((" " + clean_cap) if clean_cap else "", sz=cap_sz, font=self._font),
+            jc="center", before=44, after=110, sz=cap_sz, font=self._font, line=250,
+        ))
         return self._fig
 
+    def _table_caption(self, text):
+        self._tbl += 1
+        cap_sz = max(24, self._body_sz - 4)
+        clean_cap = re.sub(r"^ตารางที่\s*\d+\s*[:\-]?\s*", "", self._clean(text)).strip()
+        self.blocks.append(_p(
+            _run(f"ตารางที่ {self._tbl}", b=True, sz=cap_sz, font=self._font)
+            + _run((" " + clean_cap) if clean_cap else "", sz=cap_sz, font=self._font),
+            jc="center", before=36, after=100, sz=cap_sz, font=self._font, line=250,
+        ))
+        return self._tbl
+
     def figure(self, image_path, caption, width_cm=None, border=True):
-        """inline image 16 cm wide (or width_cm) in a framed cell, caption below. Returns figure number."""
-        n = len(self._images) + 1
-        rid, did = f"rId{self._rid}", self._did
-        self._rid += 1; self._did += 1
-        ext = os.path.splitext(image_path)[1].lower() or ".png"
-        arc = f"rpt_fig{n}{ext}"
-        self._images.append((arc, os.path.abspath(image_path), rid))
+        """inline image full content width (or width_cm) in a framed cell, caption below. Returns figure number."""
+        _, rid, did, n = self._register_image(image_path, prefix="rpt_fig")
         w, h = _read_image_dims(image_path)
-        cx = int(width_cm * 360000) if width_cm else IMG_W
-        cy = int(cx * h / w)
+        cx = int(width_cm * 360000) if width_cm else (IMG_W if self._ncsa_amber else (self.img_w - (120 * 635 if border else 0)))
+        cy = int(cx * h / max(1, w))
         if cy > IMG_MAX_H:
             cx, cy = int(cx * IMG_MAX_H / cy), IMG_MAX_H
-        A = "http://schemas.openxmlformats.org/drawingml/2006/main"
-        drawing = (f'<w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/>'
-                   f'<wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{did}" name="figure{n}"/>'
-                   f'<wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="{A}" noChangeAspect="1"/></wp:cNvGraphicFramePr>'
-                   f'<a:graphic xmlns:a="{A}"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
-                   f'<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr>'
-                   f'<pic:cNvPr id="{did}" name="figure{n}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill>'
-                   f'<a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr>'
-                   f'<a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect">'
-                   f'<a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>')
-        cell = _p(f'<w:r><w:rPr><w:noProof/></w:rPr>{drawing}</w:r>', jc="center", keep=True)
-        self.blocks.append(self._frame(cell, border="808080" if border else None, height=None))
+        drawing = self._inline_drawing_xml(rid, did, f"figure{n}", cx, cy)
+        cell = _p(f'<w:r><w:rPr><w:noProof/></w:rPr>{drawing}</w:r>', jc="center", keep=True, sz=32 if self._ncsa_amber else 20, font=self._font, line=240 if self._ncsa_amber else 276)
+        b_col = ("808080" if self._ncsa_amber else "94A3B8") if border else None
+        b_sz = 8 if self._ncsa_amber else 6
+        self.blocks.append(self._frame(cell, border=b_col, bsz=b_sz, height=None))
         return self._caption(caption)
 
-    def placeholder(self, caption, note="[ พื้นที่สำหรับแนบภาพหน้าจอ ]", height=3000):
-        cell = _p(_run(note, color="808080"), jc="center", keep=True)
-        self.blocks.append(self._frame(cell, height=height))
+    def diagram(self, diagram_spec, caption="เส้นทางการโจมตีและความเชื่อมโยงของระบบที่สรุปจากหลักฐาน", out_png_path=None):
+        """Render an Attack Path / Architecture diagram spec into high-DPI PNG and embed as a figure."""
+        from diagram_renderer import render_attack_path_png
+        if not out_png_path:
+            import tempfile
+            fd, out_png_path = tempfile.mkstemp(prefix="rpt_diag_", suffix=".png")
+            os.close(fd)
+            self._temp_assets.append(out_png_path)
+        render_attack_path_png(diagram_spec or {}, out_png_path)
+        if os.path.isfile(out_png_path) and os.path.getsize(out_png_path) > 500:
+            return self.figure(out_png_path, caption, border=self._ncsa_amber)
+        return self.placeholder(caption)
+
+    def placeholder(self, caption, note="[ พื้นที่สำหรับแนบภาพหน้าจอ ]", height=2400):
+        cell = _p(_run(self._clean(note), sz=self._tbl_sz, color="64748B", font=self._font), jc="center", keep=True, sz=self._tbl_sz, font=self._font)
+        self.blocks.append(self._frame(cell, border="808080" if self._ncsa_amber else "CBD5E1", bsz=8 if self._ncsa_amber else 6, height=height))
         return self._caption(caption)
 
     # ---------------- tables ----------------
-    def table(self, rows, widths, header=True):
-        """data table: 16 cm, BFBFBF 0.5 pt borders, grey bold header row repeated on each page."""
-        assert abs(sum(widths) - CONTENT_W) <= 5, f"widths must sum to {CONTENT_W}, got {sum(widths)}"
-        bd = "".join(f'<w:{s} w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/>'
-                     for s in ("top", "left", "bottom", "right", "insideH", "insideV"))
-        out = [f'<w:tbl><w:tblPr><w:tblW w:w="{CONTENT_W}" w:type="dxa"/><w:jc w:val="center"/>'
-               f'<w:tblBorders>{bd}</w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar>'
-               f'<w:top w:w="100" w:type="dxa"/><w:left w:w="100" w:type="dxa"/><w:bottom w:w="100" w:type="dxa"/>'
-               f'<w:right w:w="100" w:type="dxa"/></w:tblCellMar><w:tblLook w:val="04A0"/></w:tblPr><w:tblGrid>'
-               + "".join(f'<w:gridCol w:w="{w}"/>' for w in widths) + "</w:tblGrid>"]
+    def table(self, rows, widths=None, header=True, caption=""):
+        """Data table: official NCSA grey-header 16pt 1.5-spacing table in ncsa_amber mode, or modern color-badged table."""
+        if not rows:
+            return
+        w_total = self.content_w
+        if not widths:
+            col_widths = _auto_table_widths(rows, w_total)
+        else:
+            col_widths = _rescale_widths(widths, w_total)
+
+        if self._ncsa_amber:
+            bd = "".join(
+                f'<w:{s} w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/>'
+                for s in ("top", "left", "bottom", "right", "insideH", "insideV")
+            )
+            out = [
+                f'<w:tbl><w:tblPr><w:tblW w:w="{w_total}" w:type="dxa"/><w:jc w:val="center"/>'
+                f'<w:tblBorders>{bd}</w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar>'
+                f'<w:top w:w="100" w:type="dxa"/><w:left w:w="100" w:type="dxa"/><w:bottom w:w="100" w:type="dxa"/>'
+                f'<w:right w:w="100" w:type="dxa"/></w:tblCellMar><w:tblLook w:val="04A0"/></w:tblPr><w:tblGrid>'
+                + "".join(f'<w:gridCol w:w="{cw}"/>' for cw in col_widths)
+                + "</w:tblGrid>"
+            ]
+            ncol = len(col_widths)
+            for i, row in enumerate(rows):
+                hd = header and i == 0
+                trpr = "<w:cantSplit/>" + ("<w:tblHeader/>" if hd else "")
+                norm_row = list(row)
+                if len(norm_row) < ncol:
+                    norm_row.extend([""] * (ncol - len(norm_row)))
+                elif len(norm_row) > ncol:
+                    norm_row = norm_row[:ncol - 1] + [" ".join(str(x) for x in norm_row[ncol - 1:])]
+                cells = ""
+                for j, c in enumerate(norm_row):
+                    c_str = self._clean(c if c is not None else "")
+                    shd = '<w:shd w:val="clear" w:color="auto" w:fill="E7E6E6"/>' if hd else ""
+                    cell_p = _p(
+                        _run(c_str, b=hd, sz=32, color="000000", font=self._font),
+                        jc="center" if hd else "left", before=0, after=0, sz=32, font=self._font, line=360,
+                    )
+                    cells += (
+                        f'<w:tc><w:tcPr><w:tcW w:w="{col_widths[j]}" w:type="dxa"/>{shd}<w:vAlign w:val="center"/>'
+                        f'</w:tcPr>{cell_p}</w:tc>'
+                    )
+                out.append(f'<w:tr><w:trPr>{trpr}<w:jc w:val="center"/></w:trPr>{cells}</w:tr>')
+            out.append("</w:tbl>")
+            self.blocks.append("".join(out) + _p("", jc="", before=0, after=0, sz=32, font=self._font, line=240))
+            return
+
+        bd = "".join(
+            f'<w:{s} w:val="single" w:sz="6" w:space="0" w:color="888888"/>'
+            for s in ("top", "left", "bottom", "right", "insideH", "insideV")
+        )
+        out = [
+            f'<w:tbl><w:tblPr><w:tblW w:w="{w_total}" w:type="dxa"/><w:jc w:val="center"/>'
+            f'<w:tblBorders>{bd}</w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar>'
+            f'<w:top w:w="72" w:type="dxa"/><w:left w:w="108" w:type="dxa"/><w:bottom w:w="72" w:type="dxa"/>'
+            f'<w:right w:w="108" w:type="dxa"/></w:tblCellMar><w:tblLook w:val="04A0"/></w:tblPr><w:tblGrid>'
+            + "".join(f'<w:gridCol w:w="{cw}"/>' for cw in col_widths)
+            + "</w:tblGrid>"
+        ]
+        ncol = len(col_widths)
         for i, row in enumerate(rows):
             hd = header and i == 0
             trpr = "<w:cantSplit/>" + ("<w:tblHeader/>" if hd else "")
+            norm_row = list(row)
+            if len(norm_row) < ncol:
+                norm_row.extend([""] * (ncol - len(norm_row)))
+            elif len(norm_row) > ncol:
+                norm_row = norm_row[:ncol - 1] + [" ".join(str(x) for x in norm_row[ncol - 1:])]
             cells = ""
-            for j, c in enumerate(row):
-                shd = '<w:shd w:val="clear" w:color="auto" w:fill="E7E6E6"/>' if hd else ""
-                cells += (f'<w:tc><w:tcPr><w:tcW w:w="{widths[j]}" w:type="dxa"/>{shd}<w:vAlign w:val="center"/>'
-                          f'</w:tcPr>{_p(_run(c, b=hd), jc="center" if hd else "left", line=360)}</w:tc>')
+            for j, c in enumerate(norm_row):
+                c_str = str(c if c is not None else "")
+                sev = None if hd else _match_severity_badge(c_str)
+                if hd:
+                    fill_hex = "E8E8E8"
+                    txt_color = "111111"
+                    is_bold = True
+                    align = "center"
+                elif sev:
+                    fill_hex, txt_color = sev
+                    is_bold = True
+                    align = "center"
+                else:
+                    fill_hex = "FAFAFC" if (i % 2 == 0) else "FFFFFF"
+                    txt_color = "111111"
+                    is_bold = False
+                    # Center narrow index columns (e.g., "1", "2")
+                    align = "center" if (col_widths[j] <= 950 and len(c_str.strip()) <= 6) else "left"
+                shd = f'<w:shd w:val="clear" w:color="auto" w:fill="{fill_hex}"/>'
+                cell_p = _p(
+                    _run(c_str, b=is_bold, sz=self._tbl_sz, color=txt_color, font=self._font),
+                    jc=align, before=16, after=16, sz=self._tbl_sz, font=self._font, line=260,
+                )
+                cells += (
+                    f'<w:tc><w:tcPr><w:tcW w:w="{col_widths[j]}" w:type="dxa"/>{shd}<w:vAlign w:val="center"/>'
+                    f'</w:tcPr>{cell_p}</w:tc>'
+                )
             out.append(f'<w:tr><w:trPr>{trpr}<w:jc w:val="center"/></w:trPr>{cells}</w:tr>')
         out.append("</w:tbl>")
-        self.blocks.append("".join(out) + _p("", jc=""))
+        self.blocks.append("".join(out))
+        if caption:
+            self._table_caption(caption)
+        else:
+            self.blocks.append(_p("", jc="", before=0, after=70, sz=16, font=self._font))
+
+    def hash_grid(self, items, caption=""):
+        """4-column SHA256 inventory table: official NCSA grey-header table in ncsa_amber mode, borderless monospace in modern mode."""
+        if not items:
+            return
+        pairs = []
+        for it in items:
+            if isinstance(it, (list, tuple)) and len(it) >= 2:
+                pairs.append((str(it[0]), str(it[1])))
+            elif isinstance(it, dict):
+                pairs.append((str(it.get("file") or it.get("name") or "-"), str(it.get("sha256") or it.get("hash") or "-")))
+        if not pairs:
+            return
+        half = (len(pairs) + 1) // 2
+        if self._ncsa_amber:
+            total_n = len(pairs)
+            rows = [[
+                f"ชื่อไฟล์ Script (1 - {half})",
+                "SHA256 (16 อักขระแรก)",
+                f"ชื่อไฟล์ Script ({half + 1} - {total_n})" if total_n > half else "ชื่อไฟล์ Script",
+                "SHA256 (16 อักขระแรก)",
+            ]]
+            for r_idx in range(half):
+                lp = pairs[r_idx]
+                rp = pairs[r_idx + half] if (r_idx + half) < total_n else ("", "")
+                lh = lp[1].rstrip("….")
+                rh = rp[1].rstrip("….")
+                rows.append([lp[0], lh, rp[0], rh])
+            self.table(rows, [2280, 2255, 2280, 2256], header=True, caption=caption)
+            return
+        w_total = self.content_w
+        w_name = int(w_total * 0.27)
+        w_hash = (w_total - 2 * w_name) // 2
+        col_w = [w_name, w_hash, w_name, w_total - 2 * w_name - w_hash]
+        nil_bd = '<w:top w:val="nil"/><w:left w:val="nil"/><w:bottom w:val="nil"/><w:right w:val="nil"/>'
+        out = [
+            f'<w:tbl><w:tblPr><w:tblW w:w="{w_total}" w:type="dxa"/><w:jc w:val="center"/>'
+            f'<w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="18" w:type="dxa"/><w:left w:w="60" w:type="dxa"/>'
+            f'<w:bottom w:w="18" w:type="dxa"/><w:right w:w="60" w:type="dxa"/></w:tblCellMar>'
+            f'<w:tblLook w:val="04A0"/></w:tblPr><w:tblGrid>'
+            + "".join(f'<w:gridCol w:w="{cw}"/>' for cw in col_w)
+            + "</w:tblGrid>"
+        ]
+        for r_idx in range(half):
+            left_pair = pairs[r_idx]
+            right_pair = pairs[r_idx + half] if (r_idx + half) < len(pairs) else ("", "")
+            row_vals = [left_pair[0], left_pair[1], right_pair[0], right_pair[1]]
+            cells = ""
+            for j, val in enumerate(row_vals):
+                color = "111827" if (j % 2 == 0) else "475569"
+                cp = _p(_run(val, sz=17, color=color, font=MONO), jc="left", before=8, after=8, sz=17, font=MONO, line=230)
+                cells += f'<w:tc><w:tcPr><w:tcW w:w="{col_w[j]}" w:type="dxa"/><w:tcBorders>{nil_bd}</w:tcBorders></w:tcPr>{cp}</w:tc>'
+            out.append(f'<w:tr><w:trPr><w:cantSplit/></w:trPr>{cells}</w:tr>')
+        out.append("</w:tbl>")
+        self.blocks.append("".join(out))
+        if caption:
+            self._table_caption(caption)
+        else:
+            self.blocks.append(_p("", jc="", before=0, after=60, sz=16, font=self._font))
 
     # ---------------- save ----------------
     def save(self, out_path):
@@ -262,8 +1075,22 @@ class Report:
             p = os.path.join(tmp, n)
             if os.path.exists(p):
                 os.remove(p)
+        doc = sanitize_ooxml_part(doc, "word/document.xml")
         open(os.path.join(tmp, "word/document.xml"), "w", encoding="utf-8").write(doc)
         open(os.path.join(tmp, "word/_rels/document.xml.rels"), "w", encoding="utf-8").write(rels)
+        # Sanitize template header/footer XML parts (fixes missing wp:wrapNone, pPr order, trailing tbl in ftr/hdr)
+        word_dir = os.path.join(tmp, "word")
+        if os.path.isdir(word_dir):
+            for fn in os.listdir(word_dir):
+                if re.match(r"^(header|footer)\d*\.xml$", fn):
+                    hp = os.path.join(word_dir, fn)
+                    try:
+                        raw_part = open(hp, encoding="utf-8").read()
+                        fixed_part = sanitize_ooxml_part(raw_part, f"word/{fn}")
+                        if fixed_part != raw_part:
+                            open(hp, "w", encoding="utf-8").write(fixed_part)
+                    except Exception:
+                        pass
         os.makedirs(os.path.join(tmp, "word/media"), exist_ok=True)
         for arc, path, _ in self._images:
             shutil.copy(path, os.path.join(tmp, "word/media", arc))
@@ -279,7 +1106,16 @@ class Report:
         with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
             for root, _, files in os.walk(tmp):
                 for fn in files:
+                    if fn == ".DS_Store":
+                        continue
                     fp = os.path.join(root, fn)
                     z.write(fp, os.path.relpath(fp, tmp))
         shutil.rmtree(tmp)
+        for tp in getattr(self, "_temp_assets", []):
+            try:
+                if os.path.exists(tp):
+                    os.remove(tp)
+            except Exception:
+                pass
+        self._temp_assets = []
         return out_path

@@ -245,6 +245,37 @@ html {
   color: var(--qwen-foreground);
 }
 
+/* Keep Deep Agent IDE (/ai) bounded inside the pinned host shell so only the
+   internal chat transcript scrolls rather than stretching the entire page. */
+[data-web-shell-host] {
+  display: flex;
+  flex-direction: column;
+  height: 100% !important;
+  min-height: 0 !important;
+  overflow: hidden !important;
+}
+
+[data-web-shell-host] > [data-web-shell-root] {
+  flex: 1 1 0%;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Extensions, MCP, Skills, and Agents are unified into the top-level Agents & Tools
+   tab bar; hide the redundant inner IDE Plugins sub-tab bar inside /ai/plugins. */
+[data-web-shell-host] div:has(> div > [role="tablist"][aria-label="Plugin sections"]),
+[data-web-shell-host] div:has(> div > [role="tablist"][aria-label="插件分类"]) {
+  display: none !important;
+}
+
+/* Keep IDE BranchPicker HEAD star monochrome (matching app theme instead of yellow #f59e0b). */
+[data-web-shell-host] [class*="itemStar"],
+[data-web-shell-host] svg.lucide-star {
+  color: var(--foreground) !important;
+  fill: var(--foreground) !important;
+}
+
 .disable-transitions * {
   transition: none !important;
 }

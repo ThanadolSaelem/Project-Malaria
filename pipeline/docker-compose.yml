@@ -370,6 +370,9 @@ services:
       ARTEX_JWT_KEY_DIR: /app/keys
       ARTEX_BIND_ADDR: 0.0.0.0
       ARTEX_MCP_KEY: ${ARTEX_MCP_KEY:-ak_project_malaria_artex_mcp_key_2026}
+      ARTEX_EMBED_URL: ${ARTEX_EMBED_URL:-http://host.docker.internal:8095/v1/embeddings}
+      ARTEX_EMBED_MODEL: ${ARTEX_EMBED_MODEL:-embedding}
+      ARTEX_EMBED_DIM: ${ARTEX_EMBED_DIM:-1024}
     ports:
       - "127.0.0.1:8787:8787"
       - "127.0.0.1:8788:8788"

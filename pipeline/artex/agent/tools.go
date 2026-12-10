@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
@@ -1495,13 +1498,77 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 
 // --- worker write tools ---
 
+// evaluateVisualEvidenceStatus checks whether a web/HTTP/UI finding has verified
+// visual screenshot evidence attached. Findings without verified screenshots are
+// explicitly flagged as UNVERIFIED_MISSING_SCREENSHOT so the agent captures proof
+// immediately while its session is still active.
+func evaluateVisualEvidenceStatus(taskID, findingID int64, screenshotID, target, vulnClass, summary, evidence string) (string, string) {
+	if strings.TrimSpace(screenshotID) != "" {
+		return "verified", ""
+	}
+	blob := strings.ToLower(strings.Join([]string{target, vulnClass, summary, evidence}, " "))
+	webSignals := []string{
+		"http://", "https://", "xss", "sqli", "ssrf", "idor", "bola", "bfla", "csrf",
+		"login", "console", "panel", "admin", "dashboard", "web", "api", "endpoint",
+		"header", "cors", "csp", "cookie", "session", "redirect", "upload", "c2",
+		"html", "javascript", "swagger", "openapi", "graphql", "exposed",
+	}
+	isWeb := false
+	for _, sig := range webSignals {
+		if strings.Contains(blob, sig) {
+			isWeb = true
+			break
+		}
+	}
+	if !isWeb {
+		return "not_applicable", ""
+	}
+	if taskID > 0 && os.Getenv("ARTEX_SKIP_SCREENSHOT_CHECK") != "1" {
+		base := strings.TrimRight(strings.TrimSpace(os.Getenv("ARTEX_SCREENSHOTS_URL")), "/")
+		if base == "" {
+			base = "http://host.docker.internal:8010/api/model-studio/screenshots"
+		}
+		checkURL := fmt.Sprintf("%s/check?task_id=%d&finding_id=%d", base, taskID, findingID)
+		client := &http.Client{Timeout: 800 * time.Millisecond}
+		if resp, err := client.Get(checkURL); err == nil {
+			defer resp.Body.Close()
+			var chk struct {
+				HasVerifiedFinding bool `json:"has_verified_finding_evidence"`
+				FindingVerified    int  `json:"finding_verified_screenshots"`
+				TaskVerified       int  `json:"task_verified_screenshots"`
+			}
+			if json.NewDecoder(resp.Body).Decode(&chk) == nil && (chk.HasVerifiedFinding || chk.FindingVerified > 0) {
+				return "verified", ""
+			}
+		}
+	}
+	warn := fmt.Sprintf(
+		"CRITICAL RELIABILITY WARNING: Finding #%d has NO verified visual screenshot attached and is treated as UNRELIABLE/INCOMPLETE. "+
+			"Immediately call capture_evidence_screenshot(url=..., finding_id=%d, caption=..., cookies/authorization/headers=..., expected_text=...) "+
+			"RIGHT NOW while your session is active (or pass local_image_path from your live browser session) and verify verification_status=='verified' — NEVER accept a login redirect or WAF block screen!",
+		findingID, findingID,
+	)
+	return "UNVERIFIED_MISSING_SCREENSHOT", warn
+}
+
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", "Record a confirmed finding, with evidence providing verifiable proof such as command output and logs. In a task context, pass the current intent_id. Outside a task context (/chat), also saves directly into the unified findings store (pass target and/or asset_ids to link affected assets, and optional task_id to attribute to an existing task). The returned finding_id is the standalone finding record ID; finding_node_id is the exploration node ID (0 for standalone chat findings).", obj(map[string]any{
+	return writeTool("report_finding", "Record a confirmed finding, with evidence providing verifiable proof such as command output, logs, AND verified visual screenshot evidence (capture_evidence_screenshot). For any web/HTTP/UI finding, capture a verified screenshot IMMEDIATELY upon discovery (passing active cookies/authorization/headers + expected_text so it never lands on a /login page) and pass its screenshot_id here — findings without verified screenshots are flagged UNVERIFIED_MISSING_SCREENSHOT. In a task context, pass the current intent_id. Outside a task context (/chat), also saves directly into the unified findings store (pass target and/or asset_ids to link affected assets, and optional task_id to attribute to an existing task). The returned finding_id is the standalone finding record ID; finding_node_id is the exploration node ID (0 for standalone chat findings).", obj(map[string]any{
 		"vulnclass": str("vulnerability class"), "name": str("vulnerability name"), "severity": str("critical|high|medium|low"), "summary": str("finding summary"),
-		"target":    str("optional: affected target URL, domain, or IP (if asset_ids is empty, automatically creates/links the matching asset)"),
-		"task_id":   idp("optional when called from /chat outside a task: existing task id to associate with this finding"),
-		"intent_id": idp("the current task's intent id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "affected asset ids"},
-		"evidence":         str("evidence/PoC text"),
+		"target":        str("optional: affected target URL, domain, or IP (if asset_ids is empty, automatically creates/links the matching asset)"),
+		"task_id":       idp("optional when called from /chat outside a task: existing task id to associate with this finding"),
+		"intent_id":     idp("the current task's intent id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "affected asset ids"},
+		"evidence":      str("evidence/PoC text"),
+		"screenshot_id": str("STRONGLY RECOMMENDED for all web/HTTP/UI findings: verified screenshot ID returned by capture_evidence_screenshot proving the real page/endpoint (not a login redirect)"),
+		"credentials": map[string]any{
+			"type":        "array",
+			"description": "MANDATORY whenever this finding involves any leaked/discovered password, token, API key, cookie, or private key: list every literal secret value discovered so Report Studio's Exact Credential Registry can accurately redact it (partial/full/none) without brittle regex guesswork.",
+			"items": obj(map[string]any{
+				"username": str("account or username (if applicable)"),
+				"secret":   str("exact literal password, token, API key, or secret value discovered"),
+				"type":     str("password|token|api_key|private_key|cookie"),
+				"service":  str("target service/system (e.g. SSH, vCenter, GitLab, AWS, GCP)"),
+			}, "secret"),
+		},
 		"evidence_hint_id": idp("optional: the hint node ID in this task corresponding to this finding; automatically carries its structured traffic_refs; cannot reference an inherited hint or another finding's hint"),
 		"traffic_refs": map[string]any{"type": "array", "description": "optional; for HTTP/HTTPS findings, first search and verify entry by entry that the requests/responses actually support the finding's conclusion, then fill in real IDs in reproduction order. For TCP and other non-HTTP findings, or when nothing was captured or no exact record is found, omit or pass [] — it does not block reporting; explain why in evidence and provide other verifiable evidence. Don't guess IDs, infer association by domain/time, or re-probe just to pad the packet count. Roles: baseline = normal control / proof = vulnerability proof / verification = supplementary verification / supporting = auxiliary evidence.",
 			"items": obj(map[string]any{"traffic_id": str("a real traffic ID returned by traffic_search"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("how this traffic supports the finding's conclusion")}, "traffic_id")},
@@ -1510,8 +1577,10 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 	}, "vulnclass", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string
-			Target                                       string            `json:"target"`
-			TaskID                                       json.RawMessage   `json:"task_id"`
+			Target                                       string                 `json:"target"`
+			ScreenshotID                                 string                 `json:"screenshot_id"`
+			Credentials                                  []db.FindingCredential `json:"credentials"`
+			TaskID                                       json.RawMessage        `json:"task_id"`
 			Counterevidence                              string            `json:"counterevidence"`
 			ConfidenceRationale                          string            `json:"confidence_rationale"`
 			IntentID                                     json.RawMessage   `json:"intent_id"`
@@ -1588,6 +1657,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				AssetIDs:            assetIDs,
 				Counterevidence:     strings.TrimSpace(a.Counterevidence),
 				ConfidenceRationale: strings.TrimSpace(a.ConfidenceRationale),
+				Credentials:         a.Credentials,
 			}
 			var recorded *db.RecordedFinding
 			var err error
@@ -1598,6 +1668,9 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			} else {
 				fid, addErr := t.pg.AddFinding(taskID, 0, input.VulnClass, input.Name, input.Severity, input.Summary, input.Evidence, input.Worker, input.AssetIDs)
 				err = addErr
+				if err == nil && len(a.Credentials) > 0 {
+					_ = t.pg.SetFindingCredentials(fid, a.Credentials)
+				}
 				recorded = &db.RecordedFinding{FindingID: fid, NodeID: 0}
 			}
 			if err != nil {
@@ -1610,17 +1683,22 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				recorded.Traffic.Bindings[i].Snapshot.ReqHead = ""
 				recorded.Traffic.Bindings[i].Snapshot.RespHead = ""
 			}
+			visStatus, visWarn := evaluateVisualEvidenceStatus(taskID, recorded.FindingID, a.ScreenshotID, a.Target, input.VulnClass, input.Summary, input.Evidence)
 			result := struct {
 				*db.RecordedFinding
-				TaskID         int64   `json:"task_id,omitempty"`
-				AssetIDs       []int64 `json:"asset_ids,omitempty"`
-				EvidenceStatus string  `json:"evidence_status"`
-				EvidenceNote   string  `json:"evidence_note,omitempty"`
+				TaskID                int64   `json:"task_id,omitempty"`
+				AssetIDs              []int64 `json:"asset_ids,omitempty"`
+				EvidenceStatus        string  `json:"evidence_status"`
+				EvidenceNote          string  `json:"evidence_note,omitempty"`
+				VisualEvidenceStatus  string  `json:"visual_evidence_status,omitempty"`
+				VisualEvidenceWarning string  `json:"visual_evidence_warning,omitempty"`
 			}{
-				RecordedFinding: recorded,
-				TaskID:          taskID,
-				AssetIDs:        assetIDs,
-				EvidenceStatus:  "bound",
+				RecordedFinding:       recorded,
+				TaskID:                taskID,
+				AssetIDs:              assetIDs,
+				EvidenceStatus:        "bound",
+				VisualEvidenceStatus:  visStatus,
+				VisualEvidenceWarning: visWarn,
 			}
 			if len(recorded.Traffic.Bindings) == 0 {
 				result.EvidenceStatus = "not_bound"
@@ -1647,7 +1725,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				assetIDs = []int64{id}
 			}
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: assetIDs, Counterevidence: a.Counterevidence, ConfidenceRationale: a.ConfidenceRationale}
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: assetIDs, Counterevidence: a.Counterevidence, ConfidenceRationale: a.ConfidenceRationale, Credentials: a.Credentials}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
 			recorded, err = t.findingRecorder.Record(ctx, input, refs)
@@ -1674,11 +1752,19 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			recorded.Traffic.Bindings[i].Snapshot.ReqHead = ""
 			recorded.Traffic.Bindings[i].Snapshot.RespHead = ""
 		}
+		visStatus, visWarn := evaluateVisualEvidenceStatus(t.taskID, recorded.FindingID, a.ScreenshotID, a.Target, input.VulnClass, input.Summary, input.Evidence)
 		result := struct {
 			*db.RecordedFinding
-			EvidenceStatus string `json:"evidence_status"`
-			EvidenceNote   string `json:"evidence_note,omitempty"`
-		}{RecordedFinding: recorded, EvidenceStatus: "bound"}
+			EvidenceStatus        string `json:"evidence_status"`
+			EvidenceNote          string `json:"evidence_note,omitempty"`
+			VisualEvidenceStatus  string `json:"visual_evidence_status,omitempty"`
+			VisualEvidenceWarning string `json:"visual_evidence_warning,omitempty"`
+		}{
+			RecordedFinding:       recorded,
+			EvidenceStatus:        "bound",
+			VisualEvidenceStatus:  visStatus,
+			VisualEvidenceWarning: visWarn,
+		}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
 			result.EvidenceNote = "Finding saved without bound traffic. TCP/no-packet cases can proceed normally; if you already have verified HTTP traffic, bind it via the available bind_finding_traffic or the findings page before finishing the evidence handover. Do not create the finding again."

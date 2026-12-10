@@ -93,6 +93,19 @@ func Match(f Filter, s Snapshot) bool {
 	// in. Default is off, because the vast majority of users expect "push" to
 	// mean "a new vulnerability was found", not a running log of every status
 	// transition.
+	// Operator confirmation prompts (e.g. discovered scripts/programs/C2 artifacts
+	// awaiting human decision) should always reach enabled channels unless explicitly
+	// filtered out by task_ids or vulnclass_exclude — never silently dropped by
+	// vulnclass_include filters tuned for vulnerability findings.
+	if s.Kind == EventOperatorInputRequested {
+		if len(f.TaskIDs) > 0 && !slices.Contains(f.TaskIDs, s.TaskID) {
+			return false
+		}
+		if len(f.VulnClassExclude) > 0 && containsAnyFold(s.VulnClass, f.VulnClassExclude) {
+			return false
+		}
+		return true
+	}
 	if s.Kind == EventFindingStatusChanged && !f.OnStatusChange {
 		return false
 	}

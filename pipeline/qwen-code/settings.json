@@ -6,42 +6,108 @@
         "id": "orchestrator",
         "name": "Inkling-2-Mini-abliterated-Mix-12G (:8090)",
         "baseUrl": "http://litellm:4000/v1",
-        "envKey": "OPENAI_API_KEY"
+        "envKey": "OPENAI_API_KEY",
+        "capabilities": {
+          "vision": true
+        },
+        "generationConfig": {
+          "modalities": {
+            "image": true
+          },
+          "contextWindowSize": 131072
+        }
       },
       {
         "id": "cyber-model",
         "name": "Cyber-Model (Cyber Security)",
         "baseUrl": "http://litellm:4000/v1",
-        "envKey": "OPENAI_API_KEY"
+        "envKey": "OPENAI_API_KEY",
+        "capabilities": {
+          "vision": true
+        },
+        "generationConfig": {
+          "modalities": {
+            "image": true
+          },
+          "contextWindowSize": 131072
+        }
       },
       {
         "id": "summarizer",
         "name": "Summarizer (Intent & Observer)",
         "baseUrl": "http://litellm:4000/v1",
-        "envKey": "OPENAI_API_KEY"
+        "envKey": "OPENAI_API_KEY",
+        "generationConfig": {
+          "contextWindowSize": 8192
+        }
       },
       {
         "id": "vision",
         "name": "Vision (Qwen2.5-VL)",
         "baseUrl": "http://litellm:4000/v1",
-        "envKey": "OPENAI_API_KEY"
+        "envKey": "OPENAI_API_KEY",
+        "capabilities": {
+          "vision": true
+        },
+        "generationConfig": {
+          "modalities": {
+            "image": true
+          },
+          "contextWindowSize": 65536
+        }
       },
       {
         "id": "nim",
         "name": "NVIDIA NIM (Nemotron VL 120B Cloud)",
         "baseUrl": "http://litellm:4000/v1",
-        "envKey": "OPENAI_API_KEY"
+        "envKey": "OPENAI_API_KEY",
+        "capabilities": {
+          "vision": true
+        },
+        "generationConfig": {
+          "modalities": {
+            "image": true
+          }
+        }
       },
       {
         "id": "or-nemo",
         "name": "OpenRouter (GLM-5.3 Cloud)",
         "baseUrl": "http://litellm:4000/v1",
         "envKey": "OPENAI_API_KEY"
+      },
+      {
+        "id": "embedding",
+        "name": "Embedding (Qwen3-0.6B · RAG)",
+        "baseUrl": "http://litellm:4000/v1",
+        "envKey": "OPENAI_API_KEY",
+        "generationConfig": {
+          "contextWindowSize": 4096
+        }
+      },
+      {
+        "id": "dark-frost-35b-ud-iq4-xs-00001-of-00002",
+        "name": "Dark-Frost-35B-UD-IQ4_XS",
+        "baseUrl": "http://litellm:4000/v1",
+        "envKey": "OPENAI_API_KEY",
+        "capabilities": {
+          "vision": true
+        },
+        "generationConfig": {
+          "modalities": {
+            "image": true
+          },
+          "contextWindowSize": 131072
+        }
       }
     ]
   },
   "model": {
     "name": "orchestrator"
+  },
+  "memory": {
+    "enableManagedAutoMemory": false,
+    "enableManagedAutoDream": false
   },
   "context": {
     "fileName": "AGENTS.md"
@@ -51,32 +117,32 @@
   },
   "mcpServers": {
     "hexstrike": {
-      "httpUrl": "http://hexstrike-mcp:8001/mcp",
-      "trust": true
+      "trust": true,
+      "httpUrl": "http://hexstrike-mcp:8001/mcp"
     },
     "rea": {
-      "httpUrl": "http://rea-mcp:8007/mcp",
-      "trust": true
+      "trust": true,
+      "httpUrl": "http://rea-mcp:8007/mcp"
     },
     "memory": {
-      "httpUrl": "http://memory-mcp:8002/mcp",
-      "trust": true
+      "trust": true,
+      "httpUrl": "http://memory-mcp:8002/mcp"
     },
     "cve": {
-      "httpUrl": "http://cve-mcp:8009/mcp",
-      "trust": true
+      "trust": true,
+      "httpUrl": "http://cve-mcp:8009/mcp"
     },
     "search": {
-      "httpUrl": "http://search-mcp:8004/mcp",
-      "trust": true
+      "trust": true,
+      "httpUrl": "http://search-mcp:8004/mcp"
     },
     "specialist": {
-      "httpUrl": "http://specialist-mcp:8003/mcp",
-      "trust": true
+      "trust": true,
+      "httpUrl": "http://specialist-mcp:8003/mcp"
     },
     "scopesentry": {
-      "httpUrl": "http://scope-sentry:8082/mcp",
       "trust": true,
+      "httpUrl": "http://scope-sentry:8082/mcp",
       "headers": {
         "X-API-Key": "ssk_project_malaria_scopesentry_mcp_key_2026"
       }
@@ -86,6 +152,22 @@
       "trust": true,
       "headers": {
         "X-API-Key": "ak_project_malaria_artex_mcp_key_2026"
+      }
+    },
+    "browser": {
+      "trust": true,
+      "command": "npx",
+      "args": [
+        "@playwright/mcp",
+        "--headless",
+        "--no-sandbox",
+        "--executable-path",
+        "/usr/bin/chromium",
+        "--proxy-server",
+        "http://127.0.0.1:8788"
+      ],
+      "env": {
+        "NODE_EXTRA_CA_CERTS": "/app/data/traffic/_ca/mitmproxy-ca-cert.pem"
       }
     }
   },
@@ -98,6 +180,19 @@
             "name": "artex-shared-context",
             "command": "node /app/hooks/artex-context-hook.mjs prompt",
             "timeout": 8000
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "name": "malaria-loop-breaker",
+            "command": "node /app/hooks/artex-context-hook.mjs pretool",
+            "timeout": 3000
           }
         ]
       }

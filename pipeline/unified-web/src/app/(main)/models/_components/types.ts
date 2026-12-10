@@ -5,7 +5,7 @@ export interface GGUFInfo {
   exists: boolean;
   size_bytes: number;
   size_gib: number;
-  kind: "model" | "mmproj" | "drafter";
+  kind: "model" | "mmproj" | "drafter" | "lora";
   architecture: string;
   model_name: string;
   block_count: number | null;
@@ -62,6 +62,7 @@ export interface SlotLiveInfo {
 export interface SlotConfig {
   id: string;
   node_config_key?: string;
+  custom?: boolean;
   label: string;
   role: string;
   port: number;
@@ -74,10 +75,12 @@ export interface SlotConfig {
   model_path: string;
   mmproj_enabled: boolean;
   mmproj_path: string;
+  lora_path?: string;
+  lora_scale?: number | null;
   ctx_size: number;
   gpu_layers: number;
   kv_cache_type: "f16" | "q8_0" | "q4_0";
-  speculative_mode: "auto" | "dspark" | "off";
+  speculative_mode: "auto" | "dspark" | "dflash2" | "mtp" | "off";
   draft_model_path: string;
   draft_n_max: number;
   parallel_slots: number;
@@ -89,10 +92,17 @@ export interface SlotConfig {
   reasoning_preserve: boolean;
   reasoning_budget: number;
   ctx_checkpoints: number;
+  cache_ram_mib?: number;
   context_shift: boolean;
   flash_attn: boolean;
   sandbox: boolean;
   n_predict: number;
+  temperature?: number | null;
+  top_k?: number | null;
+  top_p?: number | null;
+  min_p?: number | null;
+  presence_penalty?: number | null;
+  repeat_penalty?: number | null;
   extra_args: string;
   presets: Record<string, Partial<SlotConfig>>;
   live: SlotLiveInfo;
@@ -136,7 +146,7 @@ export function estimateClientMemory(draft: SlotConfig, ggufs: GGUFInfo[]): Slot
   }
 
   let draft_gib = 0;
-  if (draft.speculative_mode === "dspark" && draft.draft_model_path) {
+  if ((draft.speculative_mode === "dspark" || draft.speculative_mode === "dflash2" || draft.speculative_mode === "mtp") && draft.draft_model_path) {
     const df = ggufs.find((g) => g.path === draft.draft_model_path || g.display_path === draft.draft_model_path);
     draft_gib = df?.size_gib ?? 0.45;
   }

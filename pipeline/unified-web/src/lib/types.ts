@@ -809,6 +809,11 @@ export interface SharedContextResponse {
   task_id: number;
   conversation_id?: number;
   target?: string;
+  workspace_path?: string;
+  bundle_id?: number;
+  scan_mode?: string;
+  compliance_template?: string;
+  compliance_categories?: string[];
   source?: string;
   updated_at?: string;
   task_description?: string;

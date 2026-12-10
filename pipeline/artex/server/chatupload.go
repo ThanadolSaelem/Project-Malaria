@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -424,14 +425,14 @@ func previewDirectoryFiles(dirPath string, maxFiles int) []string {
 }
 
 // composeAgentMessage appends an attachment manifest (including directory trees for shared
-// /workspace folders) so both Graph Chat and Deep Agent IDE know exact file locations.
+// /workspace folders and native multimodal markers for directly attached image files).
 func composeAgentMessage(msg string, atts []chatAttachment, baseDir string) string {
 	if len(atts) == 0 {
 		return msg
 	}
 	var b strings.Builder
 	b.WriteString(msg)
-	b.WriteString("\n\n[User-uploaded / Shared Workspace Attachments] (absolute paths; directly accessible via Read/Bash in both Graph Chat and Deep Agent IDE):")
+	b.WriteString("\n\n[User-uploaded / Shared Workspace Attachments] (absolute paths; directly accessible via Read/Bash):")
 	for _, a := range atts {
 		resolved := a.Path
 		if !filepath.IsAbs(resolved) {
@@ -443,6 +444,8 @@ func composeAgentMessage(msg string, atts []chatAttachment, baseDir string) stri
 			if len(files) > 0 {
 				fmt.Fprintf(&b, "\n  Files inside %s:\n    • %s", resolved, strings.Join(files, "\n    • "))
 			}
+		} else if agent.IsImagePath(resolved) {
+			fmt.Fprintf(&b, "\n- %s (%s) [native multimodal image attached]\n%s", resolved, humanBytes(a.Size), agent.FormatImageMarker(resolved))
 		} else {
 			fmt.Fprintf(&b, "\n- %s (%s)", resolved, humanBytes(a.Size))
 		}

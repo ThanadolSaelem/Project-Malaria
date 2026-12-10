@@ -56,6 +56,11 @@ sys.path.insert(0, str(HERE))
 import model_studio
 import report_studio
 import sandbox_manager
+import bugtrace_upgrades
+import skill_crystallizer
+import screenshot_manager
+import pentagi_observability
+import compliance_templates
 _LOCK = threading.Lock()
 
 
@@ -277,17 +282,46 @@ def sync_qwen_settings(cfg: dict) -> str:
     models = cfg.get("models") or {}
     mcps = cfg.get("mcp_servers") or {}
 
+    # Load Model Studio slots to enrich Qwen Code provider entries with real vision (mmproj)
+    # and contextWindowSize capabilities so `read_file` accepts image files natively.
+    studio_slots_by_key: dict[str, dict] = {}
+    try:
+        scfg = model_studio.load_studio_config()
+        for sl in scfg.get("slots") or []:
+            for k in (sl.get("id"), sl.get("alias"), sl.get("node_config_key")):
+                if k:
+                    studio_slots_by_key[str(k)] = sl
+    except Exception:
+        pass
+
+    def _build_qwen_model_entry(model_id: str, display_name: str, m_cfg: dict, lookup_keys: tuple[str, ...]) -> dict:
+        entry: dict = {
+            "id": model_id,
+            "name": display_name,
+            "baseUrl": "http://litellm:4000/v1",
+            "envKey": "OPENAI_API_KEY",
+        }
+        sl = next((studio_slots_by_key[k] for k in lookup_keys if k in studio_slots_by_key), None)
+        has_vision = bool(m_cfg.get("supports_vision")) or bool(sl and sl.get("mmproj_enabled"))
+        ctx_size = int(sl.get("ctx_size") or 0) if sl else 0
+        n_parallel = max(1, int(sl.get("parallel_slots") or 1)) if sl else 1
+        per_slot_ctx = ctx_size // n_parallel if ctx_size > 0 else 0
+        gen_cfg: dict = {}
+        if has_vision:
+            entry["capabilities"] = {"vision": True}
+            gen_cfg["modalities"] = {"image": True}
+        if per_slot_ctx >= 4096:
+            gen_cfg["contextWindowSize"] = per_slot_ctx
+        if gen_cfg:
+            entry["generationConfig"] = gen_cfg
+        return entry
+
     openai_models = []
     seen_ids = {"orchestrator", "gpt-oss-120b", "flint"}
 
     orch_m = models.get("gpt-oss-120b") or {}
     orch_name = orch_m.get("dsh_display_name") or orch_m.get("label") or "Orchestrator (Inkling-2-Mini :8090)"
-    openai_models.append({
-        "id": default_model,
-        "name": orch_name,
-        "baseUrl": "http://litellm:4000/v1",
-        "envKey": "OPENAI_API_KEY",
-    })
+    openai_models.append(_build_qwen_model_entry(default_model, orch_name, orch_m, (default_model, "orchestrator", "gpt-oss-120b")))
 
     for mkey, m in models.items():
         if not m.get("enabled", True):
@@ -298,15 +332,19 @@ def sync_qwen_settings(cfg: dict) -> str:
         seen_ids.add(alias)
         seen_ids.add(mkey)
         dname = m.get("dsh_display_name") or m.get("label") or alias
-        openai_models.append({
-            "id": alias,
-            "name": dname,
-            "baseUrl": "http://litellm:4000/v1",
-            "envKey": "OPENAI_API_KEY",
-        })
+        openai_models.append(_build_qwen_model_entry(alias, dname, m, (alias, mkey)))
+
+    ide_disabled = {
+        str(k).strip().lower()
+        for k in (cfg.get("ide_mcp_disabled") or [])
+        if str(k).strip()
+    }
+    ide_overrides = cfg.get("ide_mcp_servers") or {}
 
     mcp_servers = {}
     for mcp_id in connected_mcps:
+        if mcp_id.lower() in ide_disabled:
+            continue
         m = mcps.get(mcp_id)
         if m and not m.get("enabled", True):
             continue
@@ -323,13 +361,81 @@ def sync_qwen_settings(cfg: dict) -> str:
                 entry["headers"] = {header_auth: api_key}
         mcp_servers[mcp_id] = entry
 
-    settings = {
+    # Merge unified MCP servers explicitly configured from Agents & Tools -> MCP Servers (/system/mcp)
+    if isinstance(ide_overrides, dict):
+        for raw_name, spec in ide_overrides.items():
+            if not isinstance(spec, dict):
+                continue
+            key = str(raw_name).strip()
+            if not key or key.lower() in ide_disabled:
+                continue
+            if not spec.get("enabled", True):
+                # Remove matching built-in entry if explicitly disabled
+                for existing in list(mcp_servers.keys()):
+                    if existing.lower() == key.lower():
+                        mcp_servers.pop(existing, None)
+                continue
+            # Deduplicate case-insensitively (e.g. ScopeSentry <-> scopesentry)
+            target_key = key
+            for existing in list(mcp_servers.keys()):
+                if existing.lower() == key.lower():
+                    target_key = existing
+                    break
+            transport = str(spec.get("transport") or "http").strip().lower()
+            entry: dict = {"trust": True}
+            if transport == "stdio":
+                cmd = str(spec.get("command") or "").strip()
+                if not cmd:
+                    continue
+                entry["command"] = cmd
+                args_val = spec.get("args") or []
+                if isinstance(args_val, list) and args_val:
+                    entry["args"] = [str(a) for a in args_val]
+                env_map = spec.get("env") if isinstance(spec.get("env"), dict) else {}
+                if env_map:
+                    entry["env"] = {str(k): str(v) for k, v in env_map.items() if str(k).strip()}
+            elif transport == "sse":
+                u = str(spec.get("url") or "").strip()
+                if not u:
+                    continue
+                entry["url"] = u
+                headers_map = spec.get("headers") if isinstance(spec.get("headers"), dict) else (spec.get("env") if isinstance(spec.get("env"), dict) else {})
+                if headers_map:
+                    entry["headers"] = {str(k): str(v) for k, v in headers_map.items() if str(k).strip()}
+            else:
+                u = str(spec.get("url") or spec.get("httpUrl") or "").strip()
+                if not u:
+                    continue
+                entry["httpUrl"] = u
+                headers_map = spec.get("headers") if isinstance(spec.get("headers"), dict) else (spec.get("env") if isinstance(spec.get("env"), dict) else {})
+                if headers_map:
+                    entry["headers"] = {str(k): str(v) for k, v in headers_map.items() if str(k).strip()}
+            mcp_servers[target_key] = entry
+
+    # Pick fastModel="summarizer" automatically when local Summarizer (:8092) is actively listening,
+    # and disable Qwen Code's redundant 22k-token per-turn managed-auto-memory-extractor / dream agents
+    # (Project-Malaria already stores persistent memory in ARTEX + memory-mcp :8002) so local GPUs
+    # never waste 60s+ after every chat turn or evict main-session KV caches.
+    fast_model = ""
+    try:
+        sum_slot = studio_slots_by_key.get("summarizer")
+        if sum_slot and model_studio._listening_pids(int(sum_slot.get("port") or 8092)):
+            fast_model = str(sum_slot.get("alias") or "summarizer")
+    except Exception:
+        fast_model = ""
+
+    settings: dict = {
         "$schema": "https://json.schemastore.org/qwen-settings.json",
         "modelProviders": {
             "openai": openai_models
         },
         "model": {
             "name": default_model
+        },
+        **({"fastModel": fast_model} if fast_model else {}),
+        "memory": {
+            "enableManagedAutoMemory": False,
+            "enableManagedAutoDream": False,
         },
         "context": {
             "fileName": "AGENTS.md"
@@ -347,6 +453,19 @@ def sync_qwen_settings(cfg: dict) -> str:
                             "name": "artex-shared-context",
                             "command": "node /app/hooks/artex-context-hook.mjs prompt",
                             "timeout": 8000,
+                        }
+                    ]
+                }
+            ],
+            "PreToolUse": [
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "name": "malaria-loop-breaker",
+                            "command": "node /app/hooks/artex-context-hook.mjs pretool",
+                            "timeout": 3000,
                         }
                     ]
                 }
@@ -410,6 +529,252 @@ def sync_all_configs(cfg: dict) -> dict:
     }
 
 
+def _find_qwen_container() -> str:
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        return ""
+    try:
+        out = subprocess.check_output(
+            [docker_bin, "ps", "--filter", "name=qwen-code", "--format", "{{.Names}}"],
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        ).decode("utf-8", errors="replace").strip().splitlines()
+        return out[0].strip() if out else ""
+    except Exception:
+        return ""
+
+
+def _push_qwen_settings_live(restart_qwen: bool = False) -> dict:
+    """Pushes pipeline/qwen-code/settings.json into running qwen-code container's /root/.qwen/settings.json."""
+    container = _find_qwen_container()
+    if not container:
+        return {"container": "", "live_pushed": False, "restarted": False}
+    docker_bin = shutil.which("docker") or "docker"
+    pushed = False
+    restarted = False
+    try:
+        raw = QWEN_SETTINGS_FILE.read_bytes()
+        subprocess.run(
+            [docker_bin, "exec", "-i", container, "sh", "-c", "mkdir -p /root/.qwen && cat > /root/.qwen/settings.json"],
+            input=raw,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=True,
+        )
+        pushed = True
+    except Exception:
+        pushed = False
+    if restart_qwen:
+        try:
+            subprocess.run(
+                [docker_bin, "restart", container],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+                check=True,
+            )
+            restarted = True
+        except Exception:
+            restarted = False
+    return {"container": container, "live_pushed": pushed, "restarted": restarted}
+
+
+def _normalize_qwen_mcp_entry(name: str, raw: dict) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    if raw.get("command"):
+        transport = "stdio"
+        url = ""
+    elif raw.get("url") and not raw.get("httpUrl"):
+        transport = "sse"
+        url = str(raw.get("url") or "")
+    else:
+        transport = "http"
+        url = str(raw.get("httpUrl") or raw.get("url") or "")
+    return {
+        "name": name,
+        "transport": transport,
+        "url": url,
+        "command": str(raw.get("command") or ""),
+        "args": [str(a) for a in (raw.get("args") or [])] if isinstance(raw.get("args"), list) else [],
+        "headers": raw.get("headers") if isinstance(raw.get("headers"), dict) else {},
+        "env": raw.get("env") if isinstance(raw.get("env"), dict) else {},
+        "trust": bool(raw.get("trust", True)),
+        "protected": name.lower() == "artex",
+    }
+
+
+def get_unified_ide_mcp_status() -> dict:
+    """Returns live IDE (Qwen Code) mcpServers state for the unified /system/mcp console."""
+    ide_servers: dict[str, dict] = {}
+    if QWEN_SETTINGS_FILE.exists():
+        try:
+            data = json.loads(QWEN_SETTINGS_FILE.read_text(encoding="utf-8"))
+            raw_map = data.get("mcpServers") or {}
+            if isinstance(raw_map, dict):
+                for k, v in raw_map.items():
+                    norm = _normalize_qwen_mcp_entry(str(k), v)
+                    if norm:
+                        ide_servers[str(k)] = norm
+        except Exception:
+            pass
+    cfg = load_node_config()
+    container = _find_qwen_container()
+    return {
+        "ok": True,
+        "ide_servers": ide_servers,
+        "ide_disabled": sorted(str(x) for x in (cfg.get("ide_mcp_disabled") or [])),
+        "qwen_container": container,
+        "qwen_running": bool(container),
+        "settings_path": str(QWEN_SETTINGS_FILE),
+    }
+
+
+def sync_unified_ide_mcp(body: dict) -> dict:
+    """Unified sync from /system/mcp -> node-config.json -> qwen-code/settings.json -> live container."""
+    cfg = load_node_config()
+    overrides = cfg.get("ide_mcp_servers")
+    if not isinstance(overrides, dict):
+        overrides = {}
+    disabled_set = {
+        str(x).strip().lower()
+        for x in (cfg.get("ide_mcp_disabled") or [])
+        if str(x).strip()
+    }
+
+    action = str(body.get("action") or "upsert").strip().lower()
+    restart_qwen = bool(body.get("restart_qwen", False))
+
+    if action == "restart_only":
+        live = _push_qwen_settings_live(restart_qwen=True)
+        out = get_unified_ide_mcp_status()
+        out["live"] = live
+        return out
+
+    remove_names = body.get("remove_names") if isinstance(body.get("remove_names"), list) else []
+    for raw_rm in remove_names:
+        rk = str(raw_rm or "").strip()
+        if not rk or rk.lower() == "artex":
+            continue
+        disabled_set.add(rk.lower())
+        for existing in list(overrides.keys()):
+            if existing.lower() == rk.lower():
+                overrides.pop(existing, None)
+
+    servers_list = body.get("servers")
+    if isinstance(servers_list, list):
+        for item in servers_list:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            lname = name.lower()
+            ide_enabled = bool(item.get("ide_enabled", item.get("enabled", True)))
+            if not ide_enabled:
+                if lname != "artex":
+                    disabled_set.add(lname)
+                for existing in list(overrides.keys()):
+                    if existing.lower() == lname:
+                        overrides.pop(existing, None)
+                continue
+            disabled_set.discard(lname)
+            # Deduplicate key case-insensitively inside overrides
+            for existing in list(overrides.keys()):
+                if existing.lower() == lname and existing != name:
+                    overrides.pop(existing, None)
+            overrides[name] = {
+                "enabled": True,
+                "transport": str(item.get("transport") or "http").strip().lower(),
+                "url": str(item.get("url") or "").strip(),
+                "command": str(item.get("command") or "").strip(),
+                "args": [str(a) for a in (item.get("args") or [])] if isinstance(item.get("args"), list) else [],
+                "env": item.get("env") if isinstance(item.get("env"), dict) else {},
+                "headers": item.get("headers") if isinstance(item.get("headers"), dict) else {},
+            }
+
+    cfg["ide_mcp_servers"] = overrides
+    cfg["ide_mcp_disabled"] = sorted(disabled_set)
+    save_node_config(cfg)
+    sync_qwen_settings(cfg)
+    live = _push_qwen_settings_live(restart_qwen=restart_qwen)
+    out = get_unified_ide_mcp_status()
+    out["live"] = live
+    return out
+
+
+def list_ide_subagents() -> dict:
+    """Lists IDE (Qwen Code) subagent markdown files from pipeline/qwen-code/agents/*.md."""
+    agents_dir = HERE / "qwen-code" / "agents"
+    items: list[dict] = []
+    if agents_dir.is_dir():
+        for p in sorted(agents_dir.glob("*.md")):
+            try:
+                raw = p.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            meta = {"name": p.stem, "description": "", "model": ""}
+            body = raw
+            if raw.startswith("---"):
+                parts = raw.split("---", 2)
+                if len(parts) >= 3:
+                    fm, body = parts[1], parts[2].lstrip("\n")
+                    for line in fm.splitlines():
+                        if ":" in line and not line.startswith(" ") and not line.startswith("-"):
+                            k, v = line.split(":", 1)
+                            k = k.strip().lower()
+                            v = v.strip().strip('"').strip("'")
+                            if k in ("name", "description", "model") and v:
+                                meta[k] = v
+            items.append({
+                "filename": p.name,
+                "name": meta["name"] or p.stem,
+                "description": meta["description"],
+                "model": meta["model"],
+                "content": raw,
+                "body": body,
+            })
+    return {"ok": True, "agents": items}
+
+
+def save_ide_subagent(body: dict) -> dict:
+    """Saves an IDE subagent markdown file and pushes it live into qwen-code container."""
+    fname = Path(str(body.get("filename") or "")).name
+    content = str(body.get("content") or "")
+    if not fname or not fname.endswith(".md") or "/" in fname or ".." in fname:
+        return {"ok": False, "error": "invalid subagent filename"}
+    if not content.strip():
+        return {"ok": False, "error": "empty subagent content"}
+    agents_dir = HERE / "qwen-code" / "agents"
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    target = agents_dir / fname
+    target.write_text(content, encoding="utf-8")
+
+    ws_agents_dir = HERE / "dsh-workspace" / ".qwen" / "agents"
+    if ws_agents_dir.parent.exists():
+        ws_agents_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(target, ws_agents_dir / fname)
+
+    live_pushed = False
+    container = _find_qwen_container()
+    if container:
+        docker_bin = shutil.which("docker") or "docker"
+        try:
+            subprocess.run(
+                [docker_bin, "exec", "-i", container, "sh", "-c", f"mkdir -p /workspace/.qwen/agents && cat > '/workspace/.qwen/agents/{fname}'"],
+                input=content.encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=True,
+            )
+            live_pushed = True
+        except Exception:
+            live_pushed = False
+    return {"ok": True, "filename": fname, "live_pushed": live_pushed}
+
+
 # ── Dual-Brain Auto-Relay & Watchdog Engine (Orchestrator ⇄ Cyber-Model) ────
 
 def _call_llm_quick(model: str, system_prompt: str, user_prompt: str, max_tokens: int = 600, timeout: int = 25) -> str | None:
@@ -452,6 +817,222 @@ def _call_llm_quick(model: str, system_prompt: str, user_prompt: str, max_tokens
         except Exception:
             continue
     return None
+
+
+_TASK_LIVE_SUMMARY_CACHE: dict[int, dict] = {}
+_TASK_LIVE_SUMMARY_LOCK = threading.Lock()
+
+
+def _clean_user_prompt_preview(raw: str, max_len: int = 140) -> str:
+    txt = (raw or "").strip()
+    if not txt:
+        return ""
+    # Strip appended attachment manifest if present
+    idx = txt.find("[User-uploaded")
+    if idx > 0:
+        txt = txt[:idx].strip()
+    txt = re.sub(r"\s+", " ", txt).strip()
+    if len(txt) > max_len:
+        txt = txt[: max_len - 1].rstrip() + "…"
+    return txt
+
+
+def _pick_idle_summary_endpoint() -> tuple[str, str] | None:
+    """Pick the best listening local LLM for fast 1-line summarization without blocking busy slots."""
+    try:
+        studio = model_studio.load_studio_config()
+        slots = studio.get("slots") or []
+    except Exception:
+        slots = []
+
+    candidates: list[tuple[int, int, str]] = []  # (priority, port, alias)
+    for sl in slots:
+        role = str(sl.get("role") or "").lower()
+        alias = str(sl.get("target_alias") or sl.get("alias") or sl.get("id") or "model")
+        port = int(sl.get("port") or 0)
+        if port <= 0 or role in ("embedding", "vision") or "embedding" in alias.lower():
+            continue
+        if not model_studio._listening_pids(port):
+            continue
+        prio = 0 if (role == "summarizer" or port == 8092) else (1 if port == 8090 else 2)
+        candidates.append((prio, port, alias))
+    candidates.sort(key=lambda x: x[0])
+
+    for prio, port, alias in candidates:
+        # Dedicated summarizer (:8092) is always preferred; for larger models check /slots so we
+        # never queue behind an active pentest generation.
+        if prio > 0:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/slots", timeout=1.2) as r:
+                    sl_info = json.loads(r.read())
+                if isinstance(sl_info, list) and sl_info and not any(not bool(s.get("is_processing")) for s in sl_info):
+                    continue
+            except Exception:
+                pass
+        return (f"http://127.0.0.1:{port}/v1/chat/completions", alias)
+    return None
+
+
+def _summarize_task_with_llm(context_text: str) -> tuple[str, str]:
+    """Ask the fastest idle local model to summarize current task work in 1 concise Thai sentence."""
+    picked = _pick_idle_summary_endpoint()
+    if not picked:
+        return ("", "")
+    url, alias = picked
+    body = {
+        "model": alias,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "คุณคือผู้ช่วยสรุปสถานะงาน Pentest แบบเรียลไทม์ "
+                    "ตอบกลับเป็นภาษาไทยกระชับเพียง 1 ประโยค (ไม่เกิน 140 ตัวอักษร) "
+                    "ระบุให้ชัดว่าตอนนี้ระบบกำลังตรวจสอบ/ทดสอบเรื่องอะไรอยู่ "
+                    "ห้ามใส่ Markdown, ห้ามใส่หัวข้อนำหน้า, ห้ามใส่เครื่องหมายคำพูดครอบ"
+                ),
+            },
+            {"role": "user", "content": context_text},
+        ],
+        "temperature": 0.1,
+        "max_tokens": 110,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    try:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": "Bearer sk-local"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5.5) as r:
+            d = json.loads(r.read())
+        msg = (d.get("choices") or [{}])[0].get("message") or {}
+        text = str(msg.get("content") or "").strip()
+        text = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE).strip()
+        text = re.sub(r"^[\-\*•\s\"'“”]+|[\"'“”\s]+$", "", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        if len(text) > 180:
+            text = text[:179].rstrip() + "…"
+        if len(text) >= 8:
+            return (text, alias)
+    except Exception:
+        pass
+    return ("", "")
+
+
+def get_task_live_summary(task_id: int, conv_id: int = 0) -> dict:
+    """Return a dynamic 1-line live work summary for a running Task (LLM primary, latest user prompt fallback)."""
+    tid = max(0, int(task_id or 0))
+    cid = max(0, int(conv_id or 0))
+    if tid <= 0:
+        return {"ok": False, "error": "missing task_id"}
+
+    sql = f"""
+WITH t AS (
+    SELECT id, name, description, goal, status, exploration_id
+    FROM tasks WHERE id = {tid} LIMIT 1
+)
+SELECT
+    t.id AS task_id,
+    coalesce(t.name, '') AS task_name,
+    coalesce(t.description, '') AS task_desc,
+    coalesce(t.goal, '') AS task_goal,
+    coalesce(t.status, '') AS task_status,
+    coalesce((SELECT max(id) FROM activity a WHERE a.exploration_id = t.exploration_id), 0) AS latest_act_id,
+    coalesce((
+        SELECT json_agg(x.intent) FROM (
+            SELECT left(coalesce(n.payload->>'summary', n.payload->>'intent', n.payload->>'title', n.payload::text), 140) AS intent
+            FROM exploration_nodes n
+            WHERE n.exploration_id = t.exploration_id AND n.kind = 'intent' AND n.state = 'running'
+            ORDER BY n.id DESC LIMIT 4
+        ) x
+    ), '[]'::json) AS running_intents,
+    coalesce((
+        SELECT json_agg(json_build_object('worker', y.worker, 'kind', y.kind, 'tool', y.tool, 'summary', y.summary)) FROM (
+            SELECT worker, kind, coalesce(tool, '') AS tool, left(coalesce(summary, ''), 160) AS summary
+            FROM activity a
+            WHERE a.exploration_id = t.exploration_id AND a.kind IN ('text', 'tool_use') AND length(coalesce(a.summary, '')) > 3
+            ORDER BY a.id DESC LIMIT 6
+        ) y
+    ), '[]'::json) AS recent_actions,
+    coalesce((
+        SELECT a.summary FROM activity a
+        WHERE a.exploration_id = t.exploration_id AND a.kind = 'user' AND length(trim(coalesce(a.summary, ''))) > 0
+        ORDER BY a.id DESC LIMIT 1
+    ), '') AS task_user_prompt,
+    coalesce((
+        SELECT ca.summary FROM conversation_activities ca
+        WHERE {cid} > 0 AND ca.conversation_id = {cid} AND ca.kind = 'user' AND length(trim(coalesce(ca.summary, ''))) > 0
+        ORDER BY ca.id DESC LIMIT 1
+    ), '') AS conv_user_prompt
+FROM t
+"""
+    rows = pentagi_observability._psql_json(sql, timeout=5)
+    if not rows:
+        return {"ok": False, "error": f"task {tid} not found"}
+    row = rows[0]
+    latest_act_id = int(row.get("latest_act_id") or 0)
+    running_intents = row.get("running_intents") or []
+    recent_actions = row.get("recent_actions") or []
+    latest_prompt = _clean_user_prompt_preview(row.get("task_user_prompt") or row.get("conv_user_prompt") or "")
+    fallback_goal = _clean_user_prompt_preview(row.get("task_goal") or row.get("task_desc") or row.get("task_name") or "")
+
+    now = time.time()
+    with _TASK_LIVE_SUMMARY_LOCK:
+        cached = _TASK_LIVE_SUMMARY_CACHE.get(tid)
+        if cached:
+            age = now - float(cached.get("_ts", 0))
+            if (cached.get("latest_act_id") == latest_act_id and age < 60.0) or (age < 20.0 and cached.get("source") == "llm"):
+                out = {k: v for k, v in cached.items() if not k.startswith("_")}
+                out["cached"] = True
+                return out
+
+    # Build concise evidence snapshot for the summarizer LLM
+    ctx_lines = [f"Task #{tid}: {row.get('task_name') or row.get('task_desc')}"]
+    if running_intents:
+        ctx_lines.append("Active Workers:")
+        for intent in running_intents[:4]:
+            ctx_lines.append(f"- {intent}")
+    if recent_actions:
+        ctx_lines.append("Recent Actions:")
+        for act in recent_actions[:5]:
+            w = act.get("worker") or ""
+            t = act.get("tool") or act.get("kind") or ""
+            s = act.get("summary") or ""
+            ctx_lines.append(f"- [{w}/{t}] {s}")
+    if latest_prompt:
+        ctx_lines.append(f"Latest User Prompt: {latest_prompt}")
+
+    llm_summary, llm_model = _summarize_task_with_llm("\n".join(ctx_lines))
+    if llm_summary:
+        summary = llm_summary
+        source = "llm"
+    elif latest_prompt:
+        summary = f"คำสั่งล่าสุด: {latest_prompt}"
+        source = "user_prompt"
+    elif running_intents:
+        summary = _clean_user_prompt_preview(str(running_intents[0]), 150)
+        source = "intent_fallback"
+    else:
+        summary = fallback_goal or f"กำลังดำเนินการภารกิจ #{tid}"
+        source = "task_goal"
+
+    result = {
+        "ok": True,
+        "task_id": tid,
+        "task_status": row.get("task_status") or "",
+        "summary": summary,
+        "source": source,
+        "model": llm_model,
+        "active_workers": len(running_intents),
+        "latest_user_prompt": latest_prompt,
+        "latest_act_id": latest_act_id,
+        "updated_at": datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(),
+        "cached": False,
+    }
+    with _TASK_LIVE_SUMMARY_LOCK:
+        _TASK_LIVE_SUMMARY_CACHE[tid] = {**result, "_ts": now}
+    return result
 
 
 def _load_relay_state() -> dict:
@@ -2297,7 +2878,7 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/model-studio/ggufs":
-            self._send_json({"ok": True, "ggufs": model_studio.scan_gguf_files()})
+            self._send_json({"ok": True, "ggufs": model_studio.scan_gguf_files(refresh=True)})
             return
 
         if path == "/api/model-studio/logs":
@@ -2341,13 +2922,186 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
         if path == "/api/model-studio/reports/mapping":
             raw_tid = (qs.get("task_id") or ["0"])[0].strip()
             tid = int(raw_tid) if raw_tid.isdigit() else 0
-            self._send_json(report_studio.get_task_standards_mapping(tid))
+            force_ref = (qs.get("refresh") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+            self._send_json(report_studio.get_task_standards_mapping(tid, force_refresh=force_ref))
             return
 
         if path == "/api/model-studio/sandboxes":
             raw_tid = (qs.get("task_id") or [""])[0].strip()
             tid = int(raw_tid) if raw_tid.isdigit() else None
             self._send_json(sandbox_manager.list_sandboxes(tid))
+            return
+
+        if path == "/api/model-studio/web-intel/auth":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            reveal = (qs.get("reveal") or ["false"])[0].strip().lower() in ("1", "true", "yes")
+            self._send_json(bugtrace_upgrades.get_task_auth_config(tid, reveal=reveal))
+            return
+
+        if path == "/api/model-studio/web-intel/verdicts":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            self._send_json(bugtrace_upgrades.list_skeptical_verdicts(tid))
+            return
+
+        if path == "/api/model-studio/web-intel/fp-memory":
+            self._send_json(bugtrace_upgrades.get_fp_memory_overview())
+            return
+
+        if path == "/api/model-studio/learning/status":
+            self._send_json(skill_crystallizer.get_learning_status())
+            return
+
+        if path == "/api/model-studio/screenshots":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            q_str = (qs.get("q") or [""])[0]
+            self._send_json(screenshot_manager.list_screenshots(tid, q=q_str))
+            return
+
+        if path == "/api/model-studio/screenshots/check":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            raw_fid = (qs.get("finding_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            fid = int(raw_fid) if raw_fid.isdigit() else 0
+            self._send_json(screenshot_manager.check_visual_evidence(tid, finding_id=fid))
+            return
+
+        if path == "/api/model-studio/screenshots/file":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            shot_id = (qs.get("id") or [""])[0].strip()
+            resolved = screenshot_manager.resolve_screenshot_file(tid, shot_id)
+            if not resolved:
+                self._send_json({"ok": False, "error": "Screenshot file not found"}, status=404)
+                return
+            fpath, mime = resolved
+            raw_bytes = fpath.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(raw_bytes)))
+            self.end_headers()
+            self.wfile.write(raw_bytes)
+            return
+
+        if path == "/api/model-studio/task/live-summary":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            raw_cid = (qs.get("conv_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            cid = int(raw_cid) if raw_cid.isdigit() else 0
+            self._send_json(get_task_live_summary(tid, cid))
+            return
+
+        if path == "/api/model-studio/observability/searches":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            q_str = (qs.get("q") or [""])[0]
+            eng_str = (qs.get("engine") or [""])[0]
+            self._send_json(pentagi_observability.list_search_logs(tid, q=q_str, engine=eng_str))
+            return
+
+        if path == "/api/model-studio/observability/vector-store":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            q_str = (qs.get("q") or [""])[0]
+            act_str = (qs.get("action") or [""])[0]
+            self._send_json(pentagi_observability.get_vector_store_overview(tid, q=q_str, action=act_str))
+            return
+
+        if path == "/api/model-studio/observability/files":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            q_str = (qs.get("q") or [""])[0]
+            grp_str = (qs.get("group") or [""])[0]
+            self._send_json(pentagi_observability.list_task_files(tid, q=q_str, group=grp_str))
+            return
+
+        if path == "/api/model-studio/observability/files/content":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            grp_str = (qs.get("group") or [""])[0].strip()
+            rel_str = (qs.get("path") or [""])[0]
+            res = pentagi_observability.read_task_file(tid, grp_str, rel_str)
+            self._send_json(res, status=200 if res.get("ok") else 404)
+            return
+
+        if path == "/api/model-studio/observability/files/download":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            grp_str = (qs.get("group") or [""])[0].strip()
+            rel_str = (qs.get("path") or [""])[0]
+            inline_mode = (qs.get("inline") or ["0"])[0].strip() in ("1", "true", "yes")
+            resolved = pentagi_observability.resolve_task_file_download(tid, grp_str, rel_str)
+            if not resolved:
+                self._send_json({"ok": False, "error": "File not found"}, status=404)
+                return
+            fpath, mime, dl_name = resolved
+            raw_bytes = fpath.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            if not inline_mode:
+                self.send_header("Content-Disposition", f'attachment; filename="{dl_name}"')
+            else:
+                self.send_header("Cache-Control", "public, max-age=3600")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(raw_bytes)))
+            self.end_headers()
+            self.wfile.write(raw_bytes)
+            return
+
+        if path == "/api/model-studio/compliance/templates":
+            self._send_json(compliance_templates.list_templates())
+            return
+
+        if path == "/api/model-studio/mcp-unified":
+            self._send_json(get_unified_ide_mcp_status())
+            return
+
+        if path == "/api/model-studio/ide-agents":
+            self._send_json(list_ide_subagents())
+            return
+
+        if path == "/api/model-studio/compliance/templates/sample":
+            style = (qs.get("style") or ["flat"])[0].strip().lower()
+            raw_bytes, dl_name = compliance_templates.generate_sample_template_csv(style)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="{dl_name}"')
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(raw_bytes)))
+            self.end_headers()
+            self.wfile.write(raw_bytes)
+            return
+
+        if path == "/api/model-studio/compliance/task":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            st_f = (qs.get("status") or [""])[0]
+            cat_f = (qs.get("category") or [""])[0]
+            q_f = (qs.get("q") or [""])[0]
+            self._send_json(compliance_templates.get_task_checklist(tid, status_filter=st_f, category_filter=cat_f, q=q_f))
+            return
+
+        if path == "/api/model-studio/compliance/briefing":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            self._send_json(compliance_templates.build_prompt_directive(tid))
+            return
+
+        if path == "/api/model-studio/compliance/export":
+            raw_tid = (qs.get("task_id") or ["0"])[0].strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else 0
+            raw_bytes, dl_name = compliance_templates.export_checklist_csv(tid)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="{dl_name}"')
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(raw_bytes)))
+            self.end_headers()
+            self.wfile.write(raw_bytes)
             return
 
         if path == "/api/model-studio/reports/content":
@@ -2451,6 +3205,14 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             self._send_json(model_studio.save_slot(str(body.get("id") or ""), body.get("config") or {}))
             return
 
+        if path == "/api/model-studio/slot/create":
+            self._send_json(model_studio.create_slot(body or {}))
+            return
+
+        if path == "/api/model-studio/slot/delete":
+            self._send_json(model_studio.delete_slot(str(body.get("id") or "")))
+            return
+
         if path == "/api/model-studio/slot/action":
             self._send_json(model_studio.slot_action(str(body.get("id") or ""), str(body.get("action") or "")))
             return
@@ -2503,6 +3265,14 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             self._send_json(res, status=200 if res.get("ok") else 500)
             return
 
+        if path == "/api/model-studio/reports/cancel":
+            res = report_studio.cancel_report_job(
+                job_id=str(body.get("job_id") or "").strip(),
+                task_id=int(body.get("task_id") or 0),
+            )
+            self._send_json(res, status=200)
+            return
+
         if path == "/api/model-studio/reports/enrich-cve":
             res = report_studio.enrich_cves_endpoint(body)
             self._send_json(res, status=200)
@@ -2511,6 +3281,165 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
         if path == "/api/model-studio/reports/summarize-item":
             res = report_studio.summarize_item_endpoint(body)
             self._send_json(res, status=200 if res.get("ok") else 500)
+            return
+
+        if path == "/api/model-studio/reports/cve/dismiss":
+            res = report_studio.dismiss_cve_endpoint(body)
+            report_studio.invalidate_dossier_cache(int(body.get("task_id") or 0))
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/reports/pull-images":
+            tid = int(body.get("task_id") or 0)
+            raw_blocks = body.get("blocks") if isinstance(body.get("blocks"), list) else []
+            dossier = report_studio.harvest_task_dossier(tid) if tid > 0 else {"task_target": str(body.get("target") or "")}
+            resolved, pstats = report_studio.pull_images_into_blocks(
+                raw_blocks,
+                task_id=tid,
+                dossier=dossier,
+                auto_capture_missing_urls=bool(body.get("auto_capture_missing_urls", True)),
+                auto_place_unplaced_findings=bool(body.get("auto_place_unplaced_findings", True)),
+                append_remaining_appendix=bool(body.get("append_remaining_appendix", True)),
+            )
+            self._send_json({"ok": True, "task_id": tid, "stats": pstats, "blocks": resolved})
+            return
+
+        if path == "/api/model-studio/learning/crystallize":
+            res = skill_crystallizer.crystallize_task(
+                task_id=int(body.get("task_id") or 0),
+                use_llm=bool(body.get("use_llm", True)),
+                force=bool(body.get("force", False)),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/screenshots/capture":
+            raw_hdrs = body.get("headers")
+            hdrs = raw_hdrs if isinstance(raw_hdrs, dict) else None
+            res = screenshot_manager.capture_screenshot(
+                task_id=int(body.get("task_id") or 0),
+                url=str(body.get("url") or ""),
+                caption=str(body.get("caption") or ""),
+                finding_id=int(body.get("finding_id") or 0),
+                source=str(body.get("source") or "manual"),
+                full_page=bool(body.get("full_page", False)),
+                wait_until=str(body.get("wait_until") or "load"),
+                wait_selector=str(body.get("wait_selector") or ""),
+                timeout_ms=int(body.get("timeout_ms") or 20000),
+                headers=hdrs,
+                cookies=str(body.get("cookies") or ""),
+                authorization=str(body.get("authorization") or ""),
+                expected_text=str(body.get("expected_text") or ""),
+                allow_login_page=bool(body.get("allow_login_page", False)),
+                verify_vision=bool(body.get("verify_vision", False)),
+                local_image_path=str(body.get("local_image_path") or ""),
+                dedupe=bool(body.get("dedupe", False)),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/screenshots/capture-finding":
+            res = screenshot_manager.capture_for_finding(
+                task_id=int(body.get("task_id") or 0),
+                finding_id=int(body.get("finding_id") or 0),
+                title=str(body.get("title") or ""),
+                summary=str(body.get("summary") or ""),
+                evidence=str(body.get("evidence") or ""),
+                urls=body.get("urls") if isinstance(body.get("urls"), list) else None,
+                max_shots=int(body.get("max_shots") or 2),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/screenshots/auto-capture":
+            res = screenshot_manager.auto_capture_task(
+                task_id=int(body.get("task_id") or 0),
+                max_shots=int(body.get("max_shots") or 8),
+                force=bool(body.get("force", False)),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/screenshots/delete":
+            res = screenshot_manager.delete_screenshot(
+                task_id=int(body.get("task_id") or 0),
+                shot_id=str(body.get("id") or ""),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/observability/search":
+            res = pentagi_observability.execute_and_log_search(
+                task_id=int(body.get("task_id") or 0),
+                query=str(body.get("query") or ""),
+                engine=str(body.get("engine") or "auto"),
+                exploit_type=str(body.get("exploit_type") or "exploits"),
+                sort=str(body.get("sort") or "default"),
+                max_results=int(body.get("max_results") or 8),
+                initiator=str(body.get("initiator") or "pentester"),
+                executor=str(body.get("executor") or "searcher"),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/observability/vector-store/query":
+            res = pentagi_observability.query_vector_store(
+                task_id=int(body.get("task_id") or 0),
+                query=str(body.get("query") or ""),
+                limit=int(body.get("limit") or 8),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/observability/vector-store/log":
+            ev = pentagi_observability.log_vector_store_event(
+                task_id=int(body.get("task_id") or 0),
+                action=str(body.get("action") or "retrieve"),
+                query=str(body.get("query") or ""),
+                result=str(body.get("result") or ""),
+                doc_type=str(body.get("doc_type") or "playbook"),
+                tech_tags=body.get("tech_tags") if isinstance(body.get("tech_tags"), list) else [],
+                initiator=str(body.get("initiator") or "agent"),
+                executor=str(body.get("executor") or "pgvector"),
+            )
+            self._send_json({"ok": True, "log": ev})
+            return
+
+        if path == "/api/model-studio/compliance/templates/upload":
+            res = compliance_templates.upload_custom_template(body)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/mcp-unified/sync":
+            res = sync_unified_ide_mcp(body)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/ide-agents/save":
+            res = save_ide_subagent(body)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/compliance/task/apply":
+            res = compliance_templates.apply_template_to_task(
+                task_id=int(body.get("task_id") or 0),
+                template_id=str(body.get("template_id") or "adaptive_hunter"),
+                categories=body.get("categories") if isinstance(body.get("categories"), list) else None,
+                preserve_existing=bool(body.get("preserve_existing", True)),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/compliance/task/update":
+            raw_updates = body.get("items") or body.get("updates")
+            if not isinstance(raw_updates, list) and (body.get("test_id") or body.get("id")):
+                raw_updates = [body]
+            res = compliance_templates.update_checklist_items(
+                task_id=int(body.get("task_id") or 0),
+                updates=raw_updates if isinstance(raw_updates, list) else [],
+                updated_by=str(body.get("updated_by") or "agent"),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
             return
 
         if path == "/api/model-studio/sandboxes/spawn":
@@ -2536,6 +3465,104 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                 int(body.get("task_id") or 0),
                 bool(body.get("wipe_files", False)),
             )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/dedup-mine":
+            res = bugtrace_upgrades.dedup_and_mine_js(body)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/skeptical-judge":
+            res = bugtrace_upgrades.skeptical_judge_finding(body)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/auth/save":
+            res = bugtrace_upgrades.save_task_auth_config(
+                int(body.get("task_id") or 0),
+                str(body.get("yaml") or ""),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/auth/totp":
+            secret = str(body.get("totp_secret") or body.get("secret") or "").strip()
+            tid = int(body.get("task_id") or 0)
+            if not secret and tid > 0:
+                cfg = bugtrace_upgrades.get_task_auth_config(tid, reveal=True)
+                secret = str((cfg.get("parsed") or {}).get("totp_secret") or "")
+            res = bugtrace_upgrades.generate_totp(secret)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/auth/delete":
+            res = bugtrace_upgrades.delete_task_auth_config(int(body.get("task_id") or 0))
+            self._send_json(res, status=200)
+            return
+
+        if path == "/api/model-studio/web-intel/fp-feedback":
+            res = bugtrace_upgrades.record_fp_feedback(body)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/auto-judge-task":
+            res = bugtrace_upgrades.auto_judge_task_findings(
+                task_id=int(body.get("task_id") or 0),
+                use_llm=bool(body.get("use_llm", True)),
+                force=bool(body.get("force", False)),
+                finding_id=int(body.get("finding_id") or 0),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/extract-doc":
+            res = bugtrace_upgrades.extract_document_text(
+                str(body.get("filename") or "doc.txt"),
+                str(body.get("content_b64") or ""),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/enrich-finding":
+            res = bugtrace_upgrades.enrich_finding_kill_chain(body)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/egress-test":
+            res = bugtrace_upgrades.test_egress_proxy(str(body.get("proxy_url") or ""))
+            self._send_json(res, status=200)
+            return
+
+        if path == "/api/model-studio/web-intel/dedup-mine":
+            res = bugtrace_upgrades.dedup_and_mine_js(body)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/skeptical-judge":
+            res = bugtrace_upgrades.skeptical_judge_finding(body)
+            self._send_json(res, status=200 if res.get("ok") else 500)
+            return
+
+        if path == "/api/model-studio/web-intel/auth/save":
+            res = bugtrace_upgrades.save_task_auth_config(
+                int(body.get("task_id") or 0),
+                str(body.get("yaml") or ""),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/auth/delete":
+            res = bugtrace_upgrades.delete_task_auth_config(int(body.get("task_id") or 0))
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/model-studio/web-intel/auth/totp":
+            secret = str(body.get("secret") or "").strip()
+            if not secret and body.get("task_id"):
+                saved = bugtrace_upgrades.get_task_auth_config(int(body.get("task_id") or 0), reveal=True)
+                secret = str((saved.get("parsed") or {}).get("totp_secret") or "")
+            res = bugtrace_upgrades.generate_totp(secret)
             self._send_json(res, status=200 if res.get("ok") else 400)
             return
 

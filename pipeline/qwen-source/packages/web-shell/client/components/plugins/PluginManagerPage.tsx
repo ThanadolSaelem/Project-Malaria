@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState, type Ref } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useState, type Ref } from 'react';
 import { ArrowLeftIcon } from 'lucide-react';
 import { useWorkspace } from '@qwen-code/web-shell/daemon-react-sdk';
+import { StandaloneContext } from '../../config/standalone';
 import { AgentsManagerPage } from '../agents/AgentsManagerPage';
 import { ExtensionsManagerPage } from '../extensions/ExtensionsManagerPage';
 import {
@@ -54,6 +55,7 @@ export function PluginManagerPage({
   managedMcp,
 }: PluginManagerPageProps) {
   const { t } = useI18n();
+  const isStandaloneHost = useContext(StandaloneContext);
   const workspace = useWorkspace();
   const workspaces = useMemo(() => {
     const listed = (workspace.capabilities?.workspaces ?? []).filter(
@@ -84,7 +86,11 @@ export function PluginManagerPage({
   const [selectedWorkspaceCwd, setSelectedWorkspaceCwd] = useState(
     () => skillsWorkspaceCwd ?? defaultWorkspaceCwd,
   );
-  const [activeTab, setActiveTab] = useState<PluginTab>(initialTab);
+  const [activeTab, setActiveTab] = useState<PluginTab>(() =>
+    isStandaloneHost && (initialTab === 'mcp' || initialTab === 'agents')
+      ? 'extensions'
+      : initialTab,
+  );
   const [detailOpen, setDetailOpen] = useState(false);
   const [pageRevision, setPageRevision] = useState(0);
   const skillsWorkspace = splitSkillsRuntimeAvailable
@@ -183,24 +189,28 @@ export function PluginManagerPage({
               >
                 {t('plugins.extensions')}
               </TabsTrigger>
-              <TabsTrigger
-                ref={activeTab === 'mcp' ? initialFocusRef : undefined}
-                value="mcp"
-              >
-                {t('plugins.mcp')}
-              </TabsTrigger>
+              {!isStandaloneHost ? (
+                <TabsTrigger
+                  ref={activeTab === 'mcp' ? initialFocusRef : undefined}
+                  value="mcp"
+                >
+                  {t('plugins.mcp')}
+                </TabsTrigger>
+              ) : null}
               <TabsTrigger
                 ref={activeTab === 'skills' ? initialFocusRef : undefined}
                 value="skills"
               >
                 {t('plugins.skills')}
               </TabsTrigger>
-              <TabsTrigger
-                ref={activeTab === 'agents' ? initialFocusRef : undefined}
-                value="agents"
-              >
-                {t('plugins.agents')}
-              </TabsTrigger>
+              {!isStandaloneHost ? (
+                <TabsTrigger
+                  ref={activeTab === 'agents' ? initialFocusRef : undefined}
+                  value="agents"
+                >
+                  {t('plugins.agents')}
+                </TabsTrigger>
+              ) : null}
             </TabsList>
           </div>
           {workspaceSelect(false)}

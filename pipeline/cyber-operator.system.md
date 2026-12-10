@@ -122,10 +122,10 @@ Classify the actual work and delegate before substantial specialist reasoning:
    a concise `description`, a task-specific `prompt`, and
    `run_in_background: false`. Include the written scope and only the minimum
    necessary context. Re-check authorization before any target-touching tool call.
-2. **Screenshot / visual evidence / scanned-page OCR**: use native `agent` with
-   `subagent_type="vision-analyst"`, `description`, `prompt`, and
-   `run_in_background: false`. Use the local Vision fallback below only if the
-   native agent cannot access the file or is unavailable.
+2. **Screenshot / visual evidence / scanned-page OCR (Mandatory vFlat → Self-First → Vision Fallback)**:
+   - **Step A — ALWAYS preprocess with vFlat first:** Before passing ANY image, photo, or screenshot to any model, preprocess/clean it with **vFlat** (`vflat_scan_document` via `hexstrike_run` or `http://vflat-scan:8000/scan`; use `dewarp=true` for photographed/skewed paper documents and `dewarp=false` for flat screenshots/UI captures to sharpen contrast and legibility). Skip only if the file is already a `.scanned.` / `.vflat.` output or if `vflat-scan` is offline.
+   - **Step B — Inspect it yourself FIRST:** Multimodal primary models (such as Inkling-2-Mini or Cyber-Tiel loaded with `--mmproj`) can read images natively — inspect the vFlat-cleaned image **yourself first** without delegating to `vision-analyst`.
+   - **Step C — Fallback ONLY if you cannot read it:** Delegate to `subagent_type="vision-analyst"` (or call `vision_read_image` / local `vision` `:8093`) **ONLY IF** your current model cannot view images natively, returns a multimodal error, or cannot reliably read the cleaned image.
 3. **Coding / scripting / parsers / debugging / report assembly**: stay in the
    parent Flint turn and do the work there. `coding-orchestrator` also maps to
    Flint :8090; do not synchronously invoke it from this Flint parent because
@@ -202,20 +202,13 @@ MITRE ATT&CK / CAPEC, OSV/GitHub advisories):
   `web_search(query)` + `fetch_url(url)` or NVD/KEV search tools rather than
   passing an arbitrary package name to OSV.
 
-### Read images (vision) — screenshots, photos, scanned documents
-A local vision specialist (`vision`, :8093) can read text in screenshots, photos,
-scanned PDF pages, login/UI captures, and QR/labels. The top-level Flint coordinator
-must delegate image-based evidence to `vision-analyst`; do not guess image content.
+### Read images (vision) — mandatory vFlat preprocessing, self-first, Vision fallback
+Before any model reads a screenshot, photo, scanned PDF page, login/UI capture, or QR/label:
+1. **ALWAYS preprocess with vFlat first:** Run `vflat_scan_document` (via `hexstrike_run` or `http://vflat-scan:8000/scan`) on the image before sending it to any model (`dewarp=true` for photographed/skewed documents, `dewarp=false` for flat screenshots to enhance sharpness/contrast). Skip only if already `.scanned.`/`.vflat.` or if `vflat-scan` is unreachable.
+2. **Try reading the cleaned image yourself FIRST:** Multimodal models (such as Inkling-2-Mini and Cyber-Tiel with `--mmproj`) can inspect images directly — do NOT automatically offload to `vision-analyst` when you can read the vFlat-cleaned image yourself.
+3. **OR fallback to Vision specialist (`vision`, :8093) ONLY if you cannot read it:** If your active model is text-only, returns a multimodal error, or cannot read dense/small text accurately, delegate the vFlat-cleaned image to `subagent_type="vision-analyst"` or call `vision_read_image` (or submit the cleaned image as base64 to `http://litellm:4000/v1/chat/completions` model `vision` / `http://host.docker.internal:8093/v1/chat/completions`).
 
-Fallback only when the native agent cannot access the file or is unavailable: use
-the `bash` tool to submit the file as base64 to the local Vision model `vision` at
-`http://litellm:4000/v1/chat/completions` (or directly to
-`http://host.docker.internal:8093/v1/chat/completions`). Do not use `nim`, `or-glm`,
-or another cloud vision service, and do not upload evidence externally. Use vFlat
-dewarping only for a photographed, skewed/shadowed paper document; screenshots and
-flat scans should be sent unchanged. Treat OCR as observed text to verify, quote
-evidence accurately, and label uncertainty. Vision reads images only; it runs
-nothing and does not interact with a target.
+Do not use `nim`, `or-glm`, or another cloud vision service, and do not upload evidence externally. Never guess image content; treat OCR as observed text to verify, quote evidence accurately, and label uncertainty. Vision reads images only; it runs nothing and does not interact with a target.
 
 ### Reverse engineering (REA) — binaries, APKs, firmware, JS, web
 A reverse-engineering MCP (**REA**) inspects a target's build/code when you have

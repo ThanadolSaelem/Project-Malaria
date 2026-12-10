@@ -160,8 +160,16 @@ func samePath(a, b string) bool {
 
 // signJWT issues a 7-day HS256 token for user ARTEX.
 func signJWT(key []byte) (string, error) {
+	return signJWTForSubject(key, "ARTEX")
+}
+
+// signJWTForSubject issues a 7-day HS256 token for the specified RBAC subject.
+func signJWTForSubject(key []byte, subject string) (string, error) {
+	if strings.TrimSpace(subject) == "" {
+		subject = "ARTEX"
+	}
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
-		Subject:   "ARTEX",
+		Subject:   subject,
 		ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
 		IssuedAt:  jwt.NewNumericDate(time.Now()),
 	}).SignedString(key)
@@ -421,6 +429,22 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, getSetting func(s
 		return
 	}
 	if req.Username != "ARTEX" {
+		// Multi-User RBAC login (AntiFox-merged)
+		if s.m != nil && s.m.pg != nil {
+			u, uerr := s.m.pg.AuthenticateRBACUser(req.Username, req.Password)
+			if uerr == nil && u != nil {
+				s.loginLimit.reset(ip)
+				tok, err := signJWTForSubject(s.jwtKey, u.Username)
+				if err != nil {
+					writeErr(w, 500, "token generation failed")
+					return
+				}
+				s.m.pg.RecordAudit(u.Username, "auth", "login", "success", ip, "RBAC user logged in", map[string]any{"user_id": u.ID})
+				writeJSON(w, 200, map[string]any{"token": tok, "username": u.Username, "display_name": u.DisplayName})
+				return
+			}
+			s.m.pg.RecordAudit(req.Username, "auth", "login", "failed", ip, "Invalid RBAC credentials", nil)
+		}
 		writeErr(w, 401, "Incorrect username or password")
 		return
 	}
@@ -434,6 +458,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, getSetting func(s
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)); err != nil {
+		if s.m != nil && s.m.pg != nil {
+			s.m.pg.RecordAudit("ARTEX", "auth", "login", "failed", ip, "Wrong admin password", nil)
+		}
 		writeErr(w, 401, "Incorrect username or password")
 		return
 	}
@@ -443,5 +470,8 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, getSetting func(s
 		writeErr(w, 500, "token generation failed")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"token": tok})
+	if s.m != nil && s.m.pg != nil {
+		s.m.pg.RecordAudit("ARTEX", "auth", "login", "success", ip, "Platform admin logged in", nil)
+	}
+	writeJSON(w, 200, map[string]any{"token": tok, "username": "ARTEX", "display_name": "Platform Admin"})
 }

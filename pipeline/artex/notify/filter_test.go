@@ -147,3 +147,28 @@ func TestMatchStatusChangeRequiresOptIn(t *testing.T) {
 		t.Fatal("creation events should not depend on on_status_change")
 	}
 }
+
+func TestMatchOperatorInputRequested(t *testing.T) {
+	ev := Snapshot{
+		Kind:      EventOperatorInputRequested,
+		TaskID:    17,
+		Severity:  "high",
+		VulnClass: "artifact_confirmation",
+		Name:      "[Task #17] ตรวจพบสคริปต์ต้องสงสัย",
+	}
+	// Should bypass vulnclass_include filters tuned for vulnerabilities
+	if !Match(Filter{MinSeverity: "critical", VulnClassInclude: []string{"SQLi"}}, ev) {
+		t.Fatal("operator_input_requested should bypass vulnerability-only include/severity filters")
+	}
+	// Should still respect explicit task_ids scoping
+	if Match(Filter{TaskIDs: []int64{99}}, ev) {
+		t.Fatal("operator_input_requested should respect task_ids filter")
+	}
+	if !Match(Filter{TaskIDs: []int64{17}}, ev) {
+		t.Fatal("operator_input_requested should match matching task_ids")
+	}
+	// Should still respect explicit vulnclass_exclude opt-out
+	if Match(Filter{VulnClassExclude: []string{"artifact_confirmation"}}, ev) {
+		t.Fatal("operator_input_requested should respect explicit vulnclass_exclude")
+	}
+}

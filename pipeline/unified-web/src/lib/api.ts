@@ -1131,13 +1131,27 @@ export const api = {
   },
   enterpriseAttachBundle: (body: { bundle_id: number; task_id?: number; conversation_id?: number }) =>
     post<{ ok: boolean; bundle_id: number }>("/enterprise/bundles/attach", body),
-  enterpriseListPlaybooks: (params?: { q?: string; task_id?: string | number }) => {
+  enterpriseListPlaybooks: (params?: { q?: string; task_id?: string | number; limit?: number }) => {
     const sp = new URLSearchParams();
     if (params?.q) sp.set("q", params.q);
     if (params?.task_id) sp.set("task_id", String(params.task_id));
+    if (params?.limit) sp.set("limit", String(params.limit));
     return get<{
       ok: boolean;
       total_store: number;
+      embedding_status?: {
+        enabled: boolean;
+        online: boolean;
+        mode: string;
+        url: string;
+        model: string;
+        dim: number;
+        playbooks_total: number;
+        playbooks_neural: number;
+        doc_chunks_total: number;
+        doc_chunks_neural: number;
+        last_error?: string;
+      };
       playbooks: {
         id: number;
         fingerprint: string;
@@ -1148,21 +1162,59 @@ export const api = {
         playbook_text: string;
         source_kind: string;
         source_task_id?: number;
+        success_count?: number;
+        hit_count?: number;
+        skill_slug?: string;
         similarity?: number;
+        created_at?: string;
         updated_at: string;
       }[];
     }>(`/enterprise/playbooks?${sp}`);
   },
   enterpriseSavePlaybook: (body: {
+    fingerprint?: string;
     title: string;
     playbook_text: string;
     vuln_class?: string;
     tactic?: string;
     tech_tags?: string[];
+    source_kind?: string;
     task_id?: number;
   }) => post<{ ok: boolean; total_store: number }>("/enterprise/playbooks", body),
   enterpriseSyncPlaybooks: (task_id = 0) =>
     post<{ ok: boolean; synced: number; total_store: number }>("/enterprise/playbooks/sync", { task_id }),
+  enterpriseReembedPlaybooks: (force = false) =>
+    post<{
+      ok: boolean;
+      playbooks_updated: number;
+      doc_chunks_updated: number;
+      elapsed_ms: number;
+      embedding_status?: {
+        enabled: boolean;
+        online: boolean;
+        mode: string;
+        url: string;
+        model: string;
+        dim: number;
+        playbooks_total: number;
+        playbooks_neural: number;
+        doc_chunks_total: number;
+        doc_chunks_neural: number;
+        last_error?: string;
+      };
+    }>("/enterprise/playbooks/reembed", { force }),
+  enterpriseExportPlaybooks: () =>
+    get<{
+      ok: boolean;
+      version: string;
+      exported_at: string;
+      count: number;
+      playbooks: Record<string, unknown>[];
+    }>("/enterprise/playbooks/export"),
+  enterpriseImportPlaybooks: (playbooks: Record<string, unknown>[]) =>
+    post<{ ok: boolean; imported: number; skipped: number; total_store: number }>("/enterprise/playbooks/import", {
+      playbooks,
+    }),
   enterpriseDeletePlaybook: (id: number) =>
     del<{ ok: boolean; deleted_id: number; total_store: number }>(`/enterprise/playbooks/${id}`),
   sandboxStatus: async (taskId: string | number) => {
@@ -1219,6 +1271,489 @@ export const api = {
     });
     if (!r.ok) throw new Error(await r.text());
     return r.json();
+  },
+  webDedupMine: async (body: {
+    task_id?: number;
+    target_url?: string;
+    urls?: string[] | string;
+    mine_js?: boolean;
+    use_spa_hydration?: boolean;
+    use_wayback?: boolean;
+    max_per_pattern?: number;
+  }) => {
+    const r = await fetch("/model-studio-api/web-intel/dedup-mine", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) throw new Error(await r.text());
+    return r.json() as Promise<{
+      ok: boolean;
+      dedup: {
+        input_count: number;
+        unique_patterns: number;
+        kept_count: number;
+        collapsed_count: number;
+        savings_percent: number;
+        kept_urls: string[];
+        patterns: { pattern: string; count: number; representative: string; samples: string[]; collapsed: number }[];
+      };
+      js_mining: {
+        enabled: boolean;
+        spa_hydration_used?: boolean;
+        spa_xhr_count?: number;
+        wayback_used?: boolean;
+        wayback_count?: number;
+        js_files_scanned: { url: string; status: number; bytes: number; endpoints_found: number }[];
+        mined_count: number;
+        endpoints: { endpoint: string; pattern: string; source: string }[];
+      };
+      warnings: string[];
+    }>;
+  },
+  listSkepticalVerdicts: async (taskId: string | number) => {
+    const r = await fetch(`/model-studio-api/web-intel/verdicts?task_id=${encodeURIComponent(String(taskId))}`, {
+      cache: "no-store",
+    });
+    if (!r.ok) throw new Error(`Verdicts fetch failed: ${r.status}`);
+    return r.json() as Promise<{
+      ok: boolean;
+      task_id: number;
+      count: number;
+      verdicts: Record<
+        string,
+        {
+          score: number;
+          skeptic_score?: number;
+          auditor_score?: number;
+          fp_confidence?: number;
+          threshold: number;
+          passed_threshold: boolean;
+          verdict: "confirmed" | "needs_verification" | "likely_false_positive";
+          judge_source: string;
+          deterministic?: {
+            triggered_codes: string[];
+            reasons_th: string[];
+            penalty: number;
+            hard_fp_triggers: number;
+            force_fp: boolean;
+          };
+          q_learning?: {
+            learned_fp_risk: number;
+            learned_penalty: number;
+            matched_patterns: { key: string; q_fp: number; fp_count: number; tp_count: number }[];
+          };
+          reasoning_th: string;
+          fp_signals: string[];
+          missing_evidence: string[];
+          recommended_checks: string[];
+          vision?: {
+            ok: boolean;
+            model?: string;
+            visual_confirmed?: boolean;
+            visual_score?: number;
+            page_observation?: string;
+            evidence_match?: string;
+            reasoning_th?: string;
+            error?: string;
+          } | null;
+          vision_note?: string;
+          evaluated_at: string;
+        }
+      >;
+    }>;
+  },
+  skepticalJudge: async (body: {
+    task_id?: number;
+    finding_id?: string;
+    title: string;
+    vuln_class?: string;
+    severity?: string;
+    summary?: string;
+    evidence: string;
+    screenshot_b64?: string;
+    screenshot_mime?: string;
+    capture_url?: string;
+    use_vision?: boolean;
+    use_llm?: boolean;
+  }) => {
+    const r = await fetch("/model-studio-api/web-intel/skeptical-judge", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) throw new Error(await r.text());
+    return r.json() as Promise<{
+      ok: boolean;
+      score: number;
+      skeptic_score?: number;
+      auditor_score?: number;
+      fp_confidence?: number;
+      threshold: number;
+      passed_threshold: boolean;
+      verdict: "confirmed" | "needs_verification" | "likely_false_positive";
+      judge_source: string;
+      deterministic?: {
+        triggered_codes: string[];
+        reasons_th: string[];
+        penalty: number;
+        hard_fp_triggers: number;
+        force_fp: boolean;
+      };
+      q_learning?: {
+        learned_fp_risk: number;
+        learned_penalty: number;
+        matched_patterns: { key: string; q_fp: number; fp_count: number; tp_count: number }[];
+      };
+      reasoning_th: string;
+      fp_signals: string[];
+      missing_evidence: string[];
+      recommended_checks: string[];
+      vision?: {
+        ok: boolean;
+        model?: string;
+        visual_confirmed?: boolean;
+        visual_score?: number;
+        page_observation?: string;
+        evidence_match?: string;
+        reasoning_th?: string;
+        error?: string;
+      } | null;
+      vision_note?: string;
+      evaluated_at: string;
+    }>;
+  },
+  autoJudgeTask: async (taskId: string | number, useLlm = true, force = false) => {
+    const r = await fetch("/model-studio-api/web-intel/auto-judge-task", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ task_id: Number(taskId) || 0, use_llm: useLlm, force }),
+    });
+    if (!r.ok) throw new Error(await r.text());
+    return r.json() as Promise<{
+      ok: boolean;
+      task_id: number;
+      total_findings: number;
+      judged_now: number;
+      counts: { confirmed: number; needs_verification: number; likely_false_positive: number };
+      verdicts: Record<string, Awaited<ReturnType<typeof api.skepticalJudge>>>;
+    }>;
+  },
+  getFpMemory: async () => {
+    const r = await fetch("/model-studio-api/web-intel/fp-memory", { cache: "no-store" });
+    if (!r.ok) throw new Error(`FP Memory fetch failed: ${r.status}`);
+    return r.json() as Promise<{
+      ok: boolean;
+      alpha: number;
+      ucb_c: number;
+      total_feedback: number;
+      total_fp: number;
+      total_tp: number;
+      pattern_count: number;
+      patterns: {
+        key: string;
+        vuln_class: string;
+        domain: string;
+        waf: string;
+        signal: string;
+        q_fp: number;
+        fp_count: number;
+        tp_count: number;
+        attempts: number;
+        updated_at: string;
+      }[];
+      lessons: {
+        ts: string;
+        task_id: number;
+        finding_id: string;
+        label: string;
+        vuln_class: string;
+        domain: string;
+        waf: string;
+        signals: string[];
+        title: string;
+        lesson_th: string;
+      }[];
+    }>;
+  },
+  // ---- AntiFox-Merged Enterprise Delivery (RBAC, Audit, Project Docs RAG, Kill-Chain, Egress Proxy) ----
+  authMe: () =>
+    get<{
+      ok: boolean;
+      access: {
+        username: string;
+        display_name: string;
+        is_admin: boolean;
+        roles: string[];
+        permissions: Record<string, boolean>;
+        scope: string;
+      };
+    }>("/auth/me"),
+  rbacRoles: () =>
+    get<{
+      ok: boolean;
+      roles: {
+        id: string;
+        name: string;
+        description: string;
+        scope: string;
+        permissions: string[];
+        is_system: boolean;
+        created_at: string;
+      }[];
+      permissions: { key: string; group: string; description: string }[];
+    }>("/enterprise/rbac/roles"),
+  rbacSaveRole: (body: { id?: string; name: string; description: string; scope: string; permissions: string[] }) =>
+    post<{ ok: boolean; role: { id: string; name: string } }>("/enterprise/rbac/roles", body),
+  rbacDeleteRole: (id: string) => del<{ ok: boolean }>(`/enterprise/rbac/roles/${encodeURIComponent(id)}`),
+  rbacUsers: () =>
+    get<{
+      ok: boolean;
+      users: {
+        id: string;
+        username: string;
+        display_name: string;
+        enabled: boolean;
+        is_builtin: boolean;
+        role_ids: string[];
+        role_names: string[];
+        created_at: string;
+      }[];
+    }>("/enterprise/rbac/users"),
+  rbacCreateUser: (body: { username: string; display_name: string; password: string; role_ids: string[] }) =>
+    post<{ ok: boolean }>("/enterprise/rbac/users", body),
+  rbacUpdateUser: (id: string, body: { display_name?: string; enabled?: boolean; password?: string; role_ids?: string[] }) =>
+    patch<{ ok: boolean }>(`/enterprise/rbac/users/${encodeURIComponent(id)}`, body),
+  rbacDeleteUser: (id: string) => del<{ ok: boolean }>(`/enterprise/rbac/users/${encodeURIComponent(id)}`),
+  auditLogs: (params?: { category?: string; actor?: string; limit?: number }) => {
+    const sp = new URLSearchParams();
+    if (params?.category) sp.set("category", params.category);
+    if (params?.actor) sp.set("actor", params.actor);
+    if (params?.limit) sp.set("limit", String(params.limit));
+    return get<{
+      ok: boolean;
+      total: number;
+      logs: {
+        id: number;
+        created_at: string;
+        actor: string;
+        category: string;
+        action: string;
+        result: string;
+        ip: string;
+        message: string;
+        detail: Record<string, unknown>;
+      }[];
+    }>(`/enterprise/audit-logs?${sp.toString()}`);
+  },
+  knowledgeDocs: (taskId?: string | number, scope: "all" | "global" | "task" = "all") =>
+    get<{
+      ok: boolean;
+      count: number;
+      docs: {
+        id: number;
+        task_id?: number;
+        scope: "global" | "task";
+        title: string;
+        filename: string;
+        doc_kind: string;
+        content_preview: string;
+        inject_system_prompt: boolean;
+        chunk_count: number;
+        created_at: string;
+      }[];
+    }>(`/enterprise/knowledge/docs?task_id=${encodeURIComponent(String(taskId ?? 0))}&scope=${scope}`),
+  uploadKnowledgeDoc: (body: {
+    task_id?: number;
+    title: string;
+    filename?: string;
+    doc_kind: string;
+    content?: string;
+    content_b64?: string;
+    inject_system_prompt?: boolean;
+  }) => post<{ ok: boolean; doc: { id: number; title: string; chunk_count: number } }>("/enterprise/knowledge/docs", body),
+  deleteKnowledgeDoc: (id: number) => del<{ ok: boolean }>(`/enterprise/knowledge/docs/${id}`),
+  searchKnowledge: (q: string, taskId?: string | number, limit = 6) =>
+    get<{
+      ok: boolean;
+      query: string;
+      count: number;
+      hits: {
+        chunk_id: number;
+        doc_id: number;
+        scope: string;
+        title: string;
+        doc_kind: string;
+        chunk_index: number;
+        content: string;
+        similarity: number;
+      }[];
+    }>(`/enterprise/knowledge/search?q=${encodeURIComponent(q)}&task_id=${encodeURIComponent(String(taskId ?? 0))}&limit=${limit}`),
+  findingKillChain: (findingId: string | number) =>
+    get<{
+      ok: boolean;
+      finding_id: number;
+      auto_synthesized: boolean;
+      steps: {
+        id?: number;
+        finding_id?: number;
+        step_index: number;
+        phase: string;
+        title: string;
+        action_desc: string;
+        expected_outcome: string;
+        observed_outcome: string;
+        traffic_snapshot_id?: string;
+        screenshot_caption?: string;
+        http_method?: string;
+        http_status?: number;
+        http_resp_len?: number;
+        http_url?: string;
+        http_req_head?: string;
+        http_resp_head?: string;
+      }[];
+      enrichment: {
+        finding_id: number;
+        cvss_vector: string;
+        cvss_score: number;
+        cwe: string;
+        owasp: string;
+        impact_summary: string;
+        remediation_plan: string;
+        kill_chain_summary: string;
+        enriched_by: string;
+        updated_at: string;
+      } | null;
+    }>(`/enterprise/findings/${encodeURIComponent(String(findingId))}/kill-chain`),
+  enrichFindingKillChain: (findingId: string | number) =>
+    post<{
+      ok: boolean;
+      finding_id: number;
+      steps: {
+        step_index: number;
+        phase: string;
+        title: string;
+        action_desc: string;
+        expected_outcome: string;
+        observed_outcome: string;
+        traffic_snapshot_id?: string;
+        screenshot_caption?: string;
+        http_method?: string;
+        http_status?: number;
+        http_resp_len?: number;
+        http_url?: string;
+        http_req_head?: string;
+        http_resp_head?: string;
+      }[];
+      enrichment: {
+        finding_id: number;
+        cvss_vector: string;
+        cvss_score: number;
+        cwe: string;
+        owasp: string;
+        impact_summary: string;
+        remediation_plan: string;
+        kill_chain_summary: string;
+        enriched_by: string;
+        updated_at: string;
+      } | null;
+    }>(`/enterprise/findings/${encodeURIComponent(String(findingId))}/enrich`, {}),
+  testEgressProxy: (proxyUrl?: string) =>
+    post<{
+      ok: boolean;
+      proxy_configured: boolean;
+      proxy_url?: string;
+      direct_ip: string;
+      direct_latency_ms: number;
+      direct_error?: string;
+      proxy_ip: string;
+      proxy_latency_ms: number;
+      proxy_error?: string;
+      masked_ip_changed: boolean;
+    }>("/enterprise/egress-proxy/test", { proxy_url: proxyUrl ?? "" }),
+  getTaskEgressPolicy: (taskId: string | number) =>
+    get<{
+      ok: boolean;
+      policy: { task_id: number; egress_mode: "global_proxy" | "direct"; custom_proxy_url: string };
+      global_proxy: string;
+    }>(`/enterprise/tasks/${encodeURIComponent(String(taskId))}/egress-proxy`),
+  setTaskEgressPolicy: (taskId: string | number, egressMode: "global_proxy" | "direct", customProxyUrl = "") =>
+    post<{
+      ok: boolean;
+      policy: { task_id: number; egress_mode: "global_proxy" | "direct"; custom_proxy_url: string };
+    }>(`/enterprise/tasks/${encodeURIComponent(String(taskId))}/egress-proxy`, {
+      egress_mode: egressMode,
+      custom_proxy_url: customProxyUrl,
+    }),
+  recordFpFeedback: async (body: {
+    finding_id?: string;
+    task_id?: number;
+    label: string;
+    title?: string;
+    vuln_class?: string;
+    summary?: string;
+    evidence?: string;
+    note?: string;
+  }) => {
+    const r = await fetch("/model-studio-api/web-intel/fp-feedback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) throw new Error(await r.text());
+    return r.json() as Promise<{ ok: boolean; recorded_as: string; total_feedback: number; total_fp: number; total_tp: number }>;
+  },
+  getTaskAuthYaml: async (taskId: string | number) => {
+    const r = await fetch(`/model-studio-api/web-intel/auth?task_id=${encodeURIComponent(String(taskId))}`, {
+      cache: "no-store",
+    });
+    if (!r.ok) throw new Error(`Auth YAML fetch failed: ${r.status}`);
+    return r.json() as Promise<{
+      ok: boolean;
+      configured: boolean;
+      task_id: number;
+      yaml: string;
+      parsed: {
+        mode: string;
+        domain: string;
+        login_url: string;
+        username: string;
+        has_bearer: boolean;
+        has_password: boolean;
+        has_totp: boolean;
+        notes: string;
+      } | null;
+      totp: { ok: boolean; code?: string; remaining_seconds?: number; period?: number; error?: string } | null;
+      updated_at?: string;
+      templates?: { bearer: string; login_totp: string };
+    }>;
+  },
+  saveTaskAuthYaml: async (taskId: string | number, yaml: string) => {
+    const r = await fetch("/model-studio-api/web-intel/auth/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ task_id: Number(taskId) || 0, yaml }),
+    });
+    const data = await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
+    if (!r.ok || !data.ok) throw new Error(data.error || `Save auth YAML failed (${r.status})`);
+    return data;
+  },
+  deleteTaskAuthYaml: async (taskId: string | number) => {
+    const r = await fetch("/model-studio-api/web-intel/auth/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ task_id: Number(taskId) || 0 }),
+    });
+    if (!r.ok) throw new Error(await r.text());
+    return r.json();
+  },
+  generateTaskTotp: async (taskId: string | number, secret?: string) => {
+    const r = await fetch("/model-studio-api/web-intel/auth/totp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ task_id: Number(taskId) || 0, secret: secret ?? "" }),
+    });
+    return r.json() as Promise<{ ok: boolean; code?: string; remaining_seconds?: number; period?: number; error?: string }>;
   },
   enterpriseEnrichCves: async (cves: string[], vexByCve?: Record<string, { status: string; justification: string }>) => {
     const r = await fetch("/model-studio-api/reports/enrich-cve", {
@@ -1498,8 +2033,17 @@ export const api = {
 
   // ---- shared cross-mode workspace context (/ai <-> /chat <-> /function/tasks) ----
   sharedContext: () => get<SharedContextResponse>("/shared-context"),
-  setSharedContext: (body: { task_id: number; conversation_id?: number; target?: string; source?: string }) =>
-    put<SharedContextResponse>("/shared-context", body),
+  setSharedContext: (body: {
+    task_id?: number;
+    conversation_id?: number;
+    target?: string;
+    workspace_path?: string;
+    scan_mode?: string;
+    bundle_id?: number;
+    compliance_template?: string;
+    compliance_categories?: string[];
+    source?: string;
+  }) => put<SharedContextResponse>("/shared-context", body),
   ensureTaskChat: (taskId: number | string, agentKey = "pentest") =>
     post<{ ok: boolean; task_id: number; conversation_id: number; created: boolean }>(
       "/shared-context/ensure-chat",

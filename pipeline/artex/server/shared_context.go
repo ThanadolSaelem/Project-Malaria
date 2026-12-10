@@ -15,14 +15,16 @@ import (
 const settingSharedWorkspaceContext = "shared_workspace_context_v1"
 
 type sharedWorkspaceContext struct {
-	TaskID         int64  `json:"task_id"`
-	ConversationID int64  `json:"conversation_id,omitempty"`
-	Target         string `json:"target,omitempty"`
-	WorkspacePath  string `json:"workspace_path,omitempty"`
-	BundleID       int64  `json:"bundle_id,omitempty"`
-	ScanMode       string `json:"scan_mode,omitempty"`
-	UpdatedAt      string `json:"updated_at,omitempty"`
-	Source         string `json:"source,omitempty"`
+	TaskID               int64    `json:"task_id"`
+	ConversationID       int64    `json:"conversation_id,omitempty"`
+	Target               string   `json:"target,omitempty"`
+	WorkspacePath        string   `json:"workspace_path,omitempty"`
+	BundleID             int64    `json:"bundle_id,omitempty"`
+	ScanMode             string   `json:"scan_mode,omitempty"`
+	ComplianceTemplate   string   `json:"compliance_template,omitempty"`
+	ComplianceCategories []string `json:"compliance_categories,omitempty"`
+	UpdatedAt            string   `json:"updated_at,omitempty"`
+	Source               string   `json:"source,omitempty"`
 }
 
 type sharedTaskSummary struct {
@@ -46,6 +48,8 @@ type sharedContextResponse struct {
 	WorkspacePath         string              `json:"workspace_path,omitempty"`
 	BundleID              int64               `json:"bundle_id,omitempty"`
 	ScanMode              string              `json:"scan_mode,omitempty"`
+	ComplianceTemplate    string              `json:"compliance_template,omitempty"`
+	ComplianceCategories  []string            `json:"compliance_categories,omitempty"`
 	Source                string              `json:"source,omitempty"`
 	UpdatedAt             string              `json:"updated_at,omitempty"`
 	TaskDescription       string              `json:"task_description,omitempty"`
@@ -88,6 +92,17 @@ func (s *Server) saveSharedContext(state sharedWorkspaceContext) error {
 	}
 	if state.ScanMode == "" && prev.ScanMode != "" {
 		state.ScanMode = prev.ScanMode
+	}
+	state.ComplianceTemplate = strings.TrimSpace(state.ComplianceTemplate)
+	if state.ComplianceTemplate == "" {
+		if prev.ComplianceTemplate != "" {
+			state.ComplianceTemplate = prev.ComplianceTemplate
+		} else {
+			state.ComplianceTemplate = "adaptive_hunter"
+		}
+	}
+	if len(state.ComplianceCategories) == 0 && len(prev.ComplianceCategories) > 0 && state.Source != "compliance_policy" && state.ComplianceTemplate == prev.ComplianceTemplate {
+		state.ComplianceCategories = prev.ComplianceCategories
 	}
 	state.Source = strings.TrimSpace(state.Source)
 	state.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
@@ -309,6 +324,10 @@ func (s *Server) buildSharedContextResponse() sharedContextResponse {
 		}
 	}
 
+	tplName := strings.TrimSpace(state.ComplianceTemplate)
+	if tplName == "" {
+		tplName = "adaptive_hunter"
+	}
 	resp := sharedContextResponse{
 		TaskID:                state.TaskID,
 		ConversationID:        state.ConversationID,
@@ -316,6 +335,8 @@ func (s *Server) buildSharedContextResponse() sharedContextResponse {
 		WorkspacePath:         state.WorkspacePath,
 		BundleID:              state.BundleID,
 		ScanMode:              state.ScanMode,
+		ComplianceTemplate:    tplName,
+		ComplianceCategories:  state.ComplianceCategories,
 		Source:                state.Source,
 		UpdatedAt:             state.UpdatedAt,
 		TrafficCaptureEnabled: s.m.TrafficEnabled(),
@@ -357,18 +378,21 @@ func (s *Server) putSharedContext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		TaskID         int64  `json:"task_id"`
-		ConversationID int64  `json:"conversation_id"`
-		Target         string `json:"target"`
-		WorkspacePath  string `json:"workspace_path"`
-		BundleID       int64  `json:"bundle_id"`
-		ScanMode       string `json:"scan_mode"`
-		Source         string `json:"source"`
+		TaskID               int64    `json:"task_id"`
+		ConversationID       int64    `json:"conversation_id"`
+		Target               string   `json:"target"`
+		WorkspacePath        string   `json:"workspace_path"`
+		BundleID             int64    `json:"bundle_id"`
+		ScanMode             string   `json:"scan_mode"`
+		ComplianceTemplate   string   `json:"compliance_template"`
+		ComplianceCategories []string `json:"compliance_categories"`
+		Source               string   `json:"source"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
+	prev := s.loadSharedContext()
 	if req.TaskID > 0 {
 		if _, ok := s.m.Task(strconv.FormatInt(req.TaskID, 10)); !ok {
 			writeErr(w, 404, fmt.Sprintf("task #%d not found", req.TaskID))
@@ -382,19 +406,41 @@ func (s *Server) putSharedContext(w http.ResponseWriter, r *http.Request) {
 			req.Target = t
 		}
 	} else {
-		req.TaskID = 0
+		// Preserve active task when only scan_mode / compliance_template policy is updated
+		if req.Source == "compliance_policy" || req.Source == "chat_policy" {
+			req.TaskID = prev.TaskID
+			if req.ConversationID <= 0 {
+				req.ConversationID = prev.ConversationID
+			}
+			if strings.TrimSpace(req.Target) == "" {
+				req.Target = prev.Target
+			}
+		} else {
+			req.TaskID = 0
+		}
 	}
 	if err := s.saveSharedContext(sharedWorkspaceContext{
-		TaskID:         req.TaskID,
-		ConversationID: req.ConversationID,
-		Target:         req.Target,
-		WorkspacePath:  req.WorkspacePath,
-		BundleID:       req.BundleID,
-		ScanMode:       req.ScanMode,
-		Source:         req.Source,
+		TaskID:               req.TaskID,
+		ConversationID:       req.ConversationID,
+		Target:               req.Target,
+		WorkspacePath:        req.WorkspacePath,
+		BundleID:             req.BundleID,
+		ScanMode:             req.ScanMode,
+		ComplianceTemplate:   req.ComplianceTemplate,
+		ComplianceCategories: req.ComplianceCategories,
+		Source:               req.Source,
 	}); err != nil {
 		writeErr(w, 500, err.Error())
 		return
+	}
+	if req.ComplianceTemplate != "" {
+		targetTaskID := req.TaskID
+		if targetTaskID <= 0 {
+			targetTaskID = prev.TaskID
+		}
+		if targetTaskID > 0 {
+			go s.syncComplianceTemplateToControlPlane(targetTaskID, req.ComplianceTemplate, req.ComplianceCategories)
+		}
 	}
 	writeJSON(w, 200, s.buildSharedContextResponse())
 }
@@ -839,6 +885,9 @@ func (s *Server) buildSharedBriefing(taskID, convID int64, maxTurns int) sharedB
 	}
 	if _, pbBrief := s.buildPlaybookBriefingForTask(resp.TaskID, resp.Target); pbBrief != "" {
 		md.WriteString("\n" + sanitizeHookText(pbBrief) + "\n")
+	}
+	if cveBrief := s.buildCVEIntelBriefingForTask(resp.TaskID); cveBrief != "" {
+		md.WriteString("\n" + sanitizeHookText(cveBrief) + "\n")
 	}
 	if resp.ConversationID > 0 {
 		fmt.Fprintf(&md, "- Linked Graph Chat Conversation: #%d\n", resp.ConversationID)

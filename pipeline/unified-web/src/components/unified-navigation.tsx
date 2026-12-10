@@ -8,7 +8,7 @@ import { cn } from "@/lib/utils";
 import { moduleForPath, namespacedModulePath, type UnifiedModuleId } from "@/lib/unified-modules";
 
 const NAV_ITEMS = [
-  { id: "qwen", label: "AI Workspace", href: "/ai" },
+  { id: "qwen", label: "AI Pentest Studio", href: "/chat" },
   { id: "artex", label: "ARTEX", href: "/dashboard" },
   { id: "scopesentry", label: "ScopeSentry", href: "/scopesentry" },
   { id: "observer", label: "Observer", href: "/observer" },
@@ -46,7 +46,7 @@ export function UnifiedNavigation({
     >
       {showSidebarTrigger && !sidebar && <SidebarTrigger className="-ml-1 mr-1 size-7" />}
       <Link
-        href={namespacedModulePath("/ai", modulePaths.qwen ?? "/")}
+        href="/chat"
         prefetch={false}
         className={cn(
           "mr-2 shrink-0 font-semibold tracking-tight",
@@ -62,7 +62,9 @@ export function UnifiedNavigation({
               ? active === "artex"
                 ? "/dashboard"
                 : artexPath
-              : namespacedModulePath(item.href, modulePaths[item.id] ?? "/");
+              : item.id === "qwen"
+                ? "/chat"
+                : namespacedModulePath(item.href, modulePaths[item.id] ?? "/");
           return (
             <Link
               key={item.id}

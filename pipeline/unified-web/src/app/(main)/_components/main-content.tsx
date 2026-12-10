@@ -15,11 +15,24 @@ function isFullBleed(pathname: string) {
   return normalized.startsWith("/function/tasks/");
 }
 
+function isViewportLocked(pathname: string) {
+  const normalized = pathname.replace(/\/+$/, "");
+  return normalized === "/chat" || normalized.startsWith("/chat/");
+}
+
 export function MainContent({ children }: { children: ReactNode }) {
   const pathname = usePathname();
 
   if (isFullBleed(pathname)) {
     return <>{children}</>;
+  }
+
+  if (isViewportLocked(pathname)) {
+    return (
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {children}
+      </div>
+    );
   }
 
   return (

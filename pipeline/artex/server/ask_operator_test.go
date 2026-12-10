@@ -74,9 +74,35 @@ func TestAskOperatorActivityShape(t *testing.T) {
 // for bypasses. Pattern adapted from bug-bounty-hunting-prompts (MIT).
 func TestAskOperatorEnvHandoffGuidance(t *testing.T) {
 	desc := (&Server{}).toolAskOperator().Description()
-	for _, marker := range []string{"copy-pastable", "do not retry or work around"} {
+	for _, marker := range []string{"copy-pastable", "do not retry or work around", "suspicious scripts"} {
 		if !strings.Contains(desc, marker) {
-			t.Errorf("ask_operator description missing env-handoff marker %q", marker)
+			t.Errorf("ask_operator description missing marker %q", marker)
 		}
+	}
+}
+
+func TestFormatAskOperatorArtifactConfirmation(t *testing.T) {
+	chatTxt, title, summary := formatAskOperatorMessage(
+		"artifact_confirmation",
+		"ตรวจพบชุดสคริปต์และคอนโซล Wisp C2 บน 213.111.150.145 ต้องการให้ดำเนินการต่ออย่างไร",
+		[]string{"http://213.111.150.145:80/assets/wisp-tab.js", "port 8099 (/health)"},
+		[]string{"ดาวน์โหลดแบบปลอดภัยเพื่อวิเคราะห์โค้ด (Static Analysis)", "หยุดและสรุปรายงานทันที"},
+	)
+	for _, want := range []string{
+		"ARTIFACT / SCRIPT DISCOVERY",
+		"wisp-tab.js",
+		"1) ดาวน์โหลดแบบปลอดภัยเพื่อวิเคราะห์โค้ด",
+		"2) หยุดและสรุปรายงานทันที",
+		"this intent is pausing",
+	} {
+		if !strings.Contains(chatTxt, want) {
+			t.Errorf("chat text missing %q:\n%s", want, chatTxt)
+		}
+	}
+	if !strings.Contains(title, "ตรวจพบสคริปต์") {
+		t.Errorf("unexpected notify title: %q", title)
+	}
+	if !strings.Contains(summary, "port 8099") {
+		t.Errorf("notify summary missing artifact: %q", summary)
 	}
 }

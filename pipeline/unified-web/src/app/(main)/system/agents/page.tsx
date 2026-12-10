@@ -2,29 +2,19 @@
 
 import * as React from "react";
 import { toast } from "sonner";
-import { Bot, PlusIcon, Trash2Icon } from "lucide-react";
+import {
+  BotIcon,
+  Loader2Icon,
+  PlusIcon,
+  RefreshCwIcon,
+  SearchIcon,
+  SparklesIcon,
+  Trash2Icon,
+  XIcon,
+} from "lucide-react";
 
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from "@/components/ui/dialog";
+import { AgentEditor } from "@/components/agent-editor";
+import { Markdown } from "@/components/markdown";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -36,89 +26,36 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { AgentEditor } from "@/components/agent-editor";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import type { Agent } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
-// AgentGridCard is one clickable tile opening the agent's editor drawer. Custom
-// (non-builtin) agents get a delete button.
-function AgentGridCard({
-  agent,
-  onOpen,
-  onDeleted,
-}: {
-  agent: Agent;
-  onOpen: () => void;
-  onDeleted: () => void;
-}) {
-  async function del() {
-    try {
-      await api.deleteAgent(agent.key);
-      toast.success(`Agent "${agent.name}" deleted`);
-      onDeleted();
-    } catch (e) {
-      toast.error("Delete failed: " + (e as Error).message);
-    }
-  }
-  return (
-    <div className="hover:border-primary/50 group relative flex flex-col gap-2 rounded-lg border p-4 transition-colors">
-      <button type="button" onClick={onOpen} className="flex flex-col gap-2 text-left">
-        <div className="flex flex-wrap items-center gap-2">
-          <Bot className="text-muted-foreground size-4" />
-          <span className="text-sm font-medium">{agent.name}</span>
-          <span className="text-muted-foreground font-mono text-xs">{agent.key}</span>
-          {agent.builtin ? (
-            <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
-              Built-in
-            </Badge>
-          ) : (
-            <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-              Custom
-            </Badge>
-          )}
-          {!agent.enabled && (
-            <Badge variant="outline" className="text-destructive px-1.5 py-0 text-[10px]">
-              Disabled
-            </Badge>
-          )}
-        </div>
-        <p className="text-muted-foreground line-clamp-2 min-h-8 text-xs">
-          {agent.description || "(no description)"}
-        </p>
-        <div className="text-muted-foreground flex flex-wrap gap-1.5 text-[10px]">
-          <span className="rounded border px-1.5 py-0.5">MCP {agent.mcp_count ?? 0}</span>
-          <span className="rounded border px-1.5 py-0.5">Skill {agent.skill_count ?? 0}</span>
-          <span className="rounded border px-1.5 py-0.5">Tools {agent.tool_count ?? 0}</span>
-        </div>
-      </button>
-      {!agent.builtin && (
-        <AlertDialog>
-          <AlertDialogTrigger asChild>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              className="text-muted-foreground hover:text-destructive absolute top-2 right-2 opacity-0 transition-opacity group-hover:opacity-100"
-            >
-              <Trash2Icon className="size-3.5" />
-            </Button>
-          </AlertDialogTrigger>
-          <AlertDialogContent>
-            <AlertDialogHeader>
-              <AlertDialogTitle>Delete agent "{agent.name}"?</AlertDialogTitle>
-              <AlertDialogDescription>
-                This also deletes its prompt, variables, visibility and tool bindings. This action cannot be undone.
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel>Cancel</AlertDialogCancel>
-              <AlertDialogAction onClick={del}>Delete</AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
-      )}
-    </div>
-  );
+type AgentFilter = "all" | "core" | "custom" | "automation";
+
+interface IdeSubagent {
+  filename: string;
+  name: string;
+  description: string;
+  model: string;
+  content: string;
+  body: string;
 }
 
 function CreateAgentDialog({ onCreated }: { onCreated: (key: string) => void }) {
@@ -132,7 +69,7 @@ function CreateAgentDialog({ onCreated }: { onCreated: (key: string) => void }) 
     setBusy(true);
     try {
       const a = await api.createAgent(key.trim(), name.trim(), description.trim());
-      toast.success(`Agent "${a.name}" created`);
+      toast.success(`สร้าง Agent "${a.name}" แล้ว`);
       setOpen(false);
       setKey("");
       setName("");
@@ -152,14 +89,15 @@ function CreateAgentDialog({ onCreated }: { onCreated: (key: string) => void }) 
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
         <Button size="sm">
-          <PlusIcon /> Create agent
+          <PlusIcon className="size-3.5" />
+          <span>Create Agent</span>
         </Button>
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Create custom agent</DialogTitle>
           <DialogDescription>
-            Create a conversational assistant. The key is the internal identifier and cannot change after creation; the name and description are for identification.
+            สร้าง Agent ใหม่แล้วตั้งค่า Prompt, Model, MCP, Skills และ Tools ในแถบด้านขวาได้ทันที
           </DialogDescription>
         </DialogHeader>
         <div className="grid gap-4 py-2">
@@ -173,7 +111,9 @@ function CreateAgentDialog({ onCreated }: { onCreated: (key: string) => void }) 
               className="font-mono"
             />
             {key.length > 0 && !keyOk && (
-              <span className="text-destructive text-xs">Must start with a lowercase letter; only lowercase letters/digits/underscores</span>
+              <span className="text-destructive text-xs">
+                Must start with a lowercase letter; only lowercase letters/digits/underscores
+              </span>
             )}
           </div>
           <div className="grid gap-1.5">
@@ -197,7 +137,7 @@ function CreateAgentDialog({ onCreated }: { onCreated: (key: string) => void }) 
           </div>
         </div>
         <DialogFooter>
-          <Button onClick={create} disabled={!canCreate}>
+          <Button onClick={() => void create()} disabled={!canCreate}>
             Create
           </Button>
         </DialogFooter>
@@ -208,72 +148,405 @@ function CreateAgentDialog({ onCreated }: { onCreated: (key: string) => void }) 
 
 export default function AgentsPage() {
   const [agents, setAgents] = React.useState<Agent[]>([]);
-  const [editKey, setEditKey] = React.useState<string | null>(null);
+  const [ideAgents, setIdeAgents] = React.useState<IdeSubagent[]>([]);
+  const [loading, setLoading] = React.useState(true);
 
-  const reload = React.useCallback(() => {
-    api.agents().then(setAgents).catch(() => setAgents([]));
+  const [search, setSearch] = React.useState("");
+  const [filter, setFilter] = React.useState<AgentFilter>("all");
+
+  // Right-side Sheet drawer state
+  const [editKey, setEditKey] = React.useState<string | null>(null);
+  const [selectedIde, setSelectedIde] = React.useState<IdeSubagent | null>(null);
+  const [ideTab, setIdeTab] = React.useState<"preview" | "edit">("preview");
+  const [ideDraft, setIdeDraft] = React.useState("");
+  const [savingIde, setSavingIde] = React.useState(false);
+
+  const reload = React.useCallback(async () => {
+    setLoading(true);
+    try {
+      const [artexList, ideRes] = await Promise.all([
+        api.agents().catch(() => [] as Agent[]),
+        fetch("/model-studio-api/ide-agents", { cache: "no-store" })
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
+      ]);
+      setAgents(artexList);
+      if (ideRes?.ok && Array.isArray(ideRes.agents)) {
+        setIdeAgents(ideRes.agents as IdeSubagent[]);
+      }
+    } finally {
+      setLoading(false);
+    }
   }, []);
+
   React.useEffect(() => {
-    reload();
+    void reload();
   }, [reload]);
 
   const editing = agents.find((a) => a.key === editKey) ?? null;
 
+  function openIdeAgent(a: IdeSubagent) {
+    setEditKey(null);
+    setSelectedIde(a);
+    setIdeDraft(a.content);
+    setIdeTab("preview");
+  }
+
+  async function saveIdeAgent() {
+    if (!selectedIde) return;
+    setSavingIde(true);
+    try {
+      const r = await fetch("/model-studio-api/ide-agents/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename: selectedIde.filename, content: ideDraft }),
+      });
+      const out = (await r.json()) as { ok?: boolean; error?: string; live_pushed?: boolean };
+      if (!r.ok || !out.ok) throw new Error(out.error || `HTTP ${r.status}`);
+      toast.success(
+        out.live_pushed
+          ? `บันทึก Automation Profile "${selectedIde.name}" และอัปเดตแล้ว`
+          : `บันทึกไฟล์ ${selectedIde.filename} แล้ว`,
+      );
+      await reload();
+      setSelectedIde((prev) => (prev ? { ...prev, content: ideDraft, body: ideDraft } : null));
+      setIdeTab("preview");
+    } catch (e) {
+      toast.error("Save failed: " + (e as Error).message);
+    } finally {
+      setSavingIde(false);
+    }
+  }
+
+  async function deleteArtexAgent(a: Agent) {
+    try {
+      await api.deleteAgent(a.key);
+      toast.success(`ลบ Agent "${a.name}" แล้ว`);
+      setEditKey(null);
+      await reload();
+    } catch (e) {
+      toast.error("Delete failed: " + (e as Error).message);
+    }
+  }
+
+  const qLow = search.trim().toLowerCase();
+
+  const filteredArtex = React.useMemo(() => {
+    if (filter === "automation") return [];
+    return agents.filter((a) => {
+      if (filter === "core" && !a.builtin) return false;
+      if (filter === "custom" && a.builtin) return false;
+      if (!qLow) return true;
+      return (
+        a.name.toLowerCase().includes(qLow) ||
+        a.key.toLowerCase().includes(qLow) ||
+        (a.description || "").toLowerCase().includes(qLow)
+      );
+    });
+  }, [agents, filter, qLow]);
+
+  const filteredIde = React.useMemo(() => {
+    if (filter === "core" || filter === "custom") return [];
+    return ideAgents.filter((a) => {
+      if (!qLow) return true;
+      return (
+        a.name.toLowerCase().includes(qLow) ||
+        a.filename.toLowerCase().includes(qLow) ||
+        (a.description || "").toLowerCase().includes(qLow) ||
+        (a.model || "").toLowerCase().includes(qLow)
+      );
+    });
+  }, [ideAgents, filter, qLow]);
+
   return (
-    <div className="flex flex-1 flex-col gap-4 md:gap-6">
-      <div className="flex items-start justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">Agent</h1>
-          <p className="text-muted-foreground text-sm">
-            Prompts/configs for built-in agents, plus creating and managing custom conversational agents
-          </p>
+    <div className="flex flex-1 flex-col gap-4">
+      {/* IDE-Plugins-Style Clean Search & Filter Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2 flex-1 min-w-60">
+          <div className="relative w-full max-w-xs">
+            <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search agents…"
+              className="h-8 pr-7 pl-8 text-xs"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch("")}
+                className="absolute top-1/2 right-2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+              >
+                <XIcon className="size-3.5" />
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1 rounded-lg border bg-muted/40 p-0.5">
+            {(
+              [
+                { id: "all", label: `All (${agents.length + ideAgents.length})` },
+                { id: "core", label: "Core" },
+                { id: "custom", label: "Custom" },
+                ...(ideAgents.length > 0 ? [{ id: "automation" as const, label: `Automation (${ideAgents.length})` }] : []),
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setFilter(f.id)}
+                className={cn(
+                  "rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors",
+                  filter === f.id
+                    ? "bg-background text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
         </div>
-        <CreateAgentDialog
-          onCreated={(key) => {
-            reload();
-            setEditKey(key);
-          }}
-        />
+
+        <div className="flex items-center gap-1.5">
+          <CreateAgentDialog
+            onCreated={(key) => {
+              void reload();
+              setEditKey(key);
+            }}
+          />
+          <Button type="button" size="icon-sm" variant="ghost" onClick={() => void reload()} title="Refresh">
+            <RefreshCwIcon className={cn("size-3.5", loading && "animate-spin")} />
+          </Button>
+        </div>
       </div>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Agent list</CardTitle>
-          <CardDescription>{agents.length} total</CardDescription>
-        </CardHeader>
-        <CardContent>
-          {agents.length === 0 ? (
-            <p className="text-muted-foreground py-6 text-center text-sm">(no agents)</p>
-          ) : (
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              {agents.map((a) => (
-                <AgentGridCard key={a.key} agent={a} onOpen={() => setEditKey(a.key)} onDeleted={reload} />
-              ))}
-            </div>
-          )}
-        </CardContent>
-      </Card>
+      {/* Clean IDE-Plugins-Style Icon Tile Grid */}
+      {filteredArtex.length === 0 && filteredIde.length === 0 ? (
+        <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed py-14 text-center">
+          <BotIcon className="size-8 text-muted-foreground/50" />
+          <p className="text-sm font-medium">No agents found</p>
+          <p className="text-xs text-muted-foreground">
+            คลิกที่ไอคอนการ์ดของ Agent เพื่อเปิดแถบตั้งค่าด้านขวา
+          </p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {filteredArtex.map((a) => (
+            <Card
+              key={a.key}
+              role="button"
+              tabIndex={0}
+              onClick={() => {
+                setSelectedIde(null);
+                setEditKey(a.key);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  setSelectedIde(null);
+                  setEditKey(a.key);
+                }
+              }}
+              className="min-w-0 cursor-pointer py-3.5 transition-colors hover:border-primary/50 hover:bg-accent/30 focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
+            >
+              <CardHeader className="block px-4 py-0">
+                <div className="flex items-start gap-3">
+                  <div
+                    className={cn(
+                      "flex size-10 shrink-0 items-center justify-center rounded-lg",
+                      a.enabled ? "bg-muted text-foreground" : "bg-muted/50 text-muted-foreground",
+                    )}
+                  >
+                    <BotIcon className="size-5" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex min-w-0 items-center justify-between gap-2">
+                      <CardTitle className="min-w-0 flex-1 truncate text-sm font-medium">
+                        {a.name}
+                      </CardTitle>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {!a.enabled && (
+                          <Badge variant="outline" className="px-1.5 py-0 text-[10px] text-destructive">
+                            Off
+                          </Badge>
+                        )}
+                        <Badge variant={a.builtin ? "secondary" : "outline"} className="px-1.5 py-0 text-[10px]">
+                          {a.builtin ? "Core" : "Custom"}
+                        </Badge>
+                      </div>
+                    </div>
+                    <CardDescription className="mt-1 truncate text-xs">
+                      {a.description || a.key}
+                    </CardDescription>
+                    <div className="mt-1.5 flex items-center gap-2 text-[10px] text-muted-foreground">
+                      <span>MCP {a.mcp_count ?? 0}</span>
+                      <span>·</span>
+                      <span>Skills {a.skill_count ?? 0}</span>
+                      <span>·</span>
+                      <span>Tools {a.tool_count ?? 0}</span>
+                    </div>
+                  </div>
+                </div>
+              </CardHeader>
+            </Card>
+          ))}
 
+          {filteredIde.map((a) => (
+            <Card
+              key={`ide-${a.filename}`}
+              role="button"
+              tabIndex={0}
+              onClick={() => openIdeAgent(a)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  openIdeAgent(a);
+                }
+              }}
+              className="min-w-0 cursor-pointer py-3.5 transition-colors hover:border-primary/50 hover:bg-accent/30 focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
+            >
+              <CardHeader className="block px-4 py-0">
+                <div className="flex items-start gap-3">
+                  <div className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                    <SparklesIcon className="size-5" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex min-w-0 items-center justify-between gap-2">
+                      <CardTitle className="min-w-0 flex-1 truncate text-sm font-medium">
+                        {a.name}
+                      </CardTitle>
+                      <Badge variant="outline" className="shrink-0 gap-1 px-1.5 py-0 text-[10px]">
+                        <SparklesIcon className="size-2.5" />
+                        Automation
+                      </Badge>
+                    </div>
+                    <CardDescription className="mt-1 truncate text-xs">
+                      {a.description || a.filename}
+                    </CardDescription>
+                    <div className="mt-1.5 flex items-center gap-2 font-mono text-[10px] text-muted-foreground">
+                      <span>{a.model ? `model: ${a.model}` : a.filename}</span>
+                    </div>
+                  </div>
+                </div>
+              </CardHeader>
+            </Card>
+          ))}
+        </div>
+      )}
+
+      {/* Right-Side Sidebar (Sheet) for ARTEX Agent */}
       <Sheet open={!!editing} onOpenChange={(o) => !o && setEditKey(null)}>
         <SheetContent
           side="right"
-          className="flex flex-col gap-0 p-0 data-[side=right]:w-[45vw] data-[side=right]:sm:max-w-[45vw]"
+          className="flex flex-col gap-0 p-0 data-[side=right]:w-[48vw] data-[side=right]:sm:max-w-[48vw]"
         >
           {editing && (
             <>
-              <SheetHeader className="px-4">
-                <SheetTitle className="flex items-center gap-2">
-                  {editing.name}
-                  <span className="text-muted-foreground font-mono text-xs">{editing.key}</span>
-                  {!editing.builtin && (
-                    <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-                      Custom
+              <SheetHeader className="border-b px-5 py-4">
+                <div className="flex items-center justify-between gap-2 pr-6">
+                  <SheetTitle className="flex items-center gap-2">
+                    <BotIcon className="size-4 text-muted-foreground" />
+                    <span>{editing.name}</span>
+                    <span className="font-mono text-xs font-normal text-muted-foreground">{editing.key}</span>
+                    <Badge variant={editing.builtin ? "secondary" : "outline"} className="px-1.5 py-0 text-[10px]">
+                      {editing.builtin ? "Core" : "Custom"}
                     </Badge>
+                  </SheetTitle>
+                  {!editing.builtin && (
+                    <AlertDialog>
+                      <AlertDialogTrigger asChild>
+                        <Button variant="ghost" size="sm" className="h-7 text-destructive hover:text-destructive">
+                          <Trash2Icon className="size-3.5" />
+                          <span>Delete</span>
+                        </Button>
+                      </AlertDialogTrigger>
+                      <AlertDialogContent>
+                        <AlertDialogHeader>
+                          <AlertDialogTitle>Delete agent "{editing.name}"?</AlertDialogTitle>
+                          <AlertDialogDescription>
+                            This also deletes its prompt, variables, visibility and tool bindings.
+                          </AlertDialogDescription>
+                        </AlertDialogHeader>
+                        <AlertDialogFooter>
+                          <AlertDialogCancel>Cancel</AlertDialogCancel>
+                          <AlertDialogAction onClick={() => void deleteArtexAgent(editing)}>Delete</AlertDialogAction>
+                        </AlertDialogFooter>
+                      </AlertDialogContent>
+                    </AlertDialog>
                   )}
-                </SheetTitle>
-                <SheetDescription>{editing.description || "Prompt, config, visible resources and tool bindings"}</SheetDescription>
+                </div>
+                <SheetDescription>
+                  {editing.description || "Prompt, model, MCP visibility, skills and tool bindings"}
+                </SheetDescription>
               </SheetHeader>
-              <AgentEditor agentKey={editing.key} onSaved={reload} />
+              <AgentEditor agentKey={editing.key} onSaved={() => void reload()} />
+            </>
+          )}
+        </SheetContent>
+      </Sheet>
+
+      {/* Right-Side Sidebar (Sheet) for IDE Subagent */}
+      <Sheet open={!!selectedIde} onOpenChange={(o) => !o && setSelectedIde(null)}>
+        <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 data-[side=right]:sm:max-w-xl">
+          {selectedIde && (
+            <>
+              <SheetHeader className="border-b px-5 py-4">
+                <SheetTitle className="flex items-center gap-2">
+                  <SparklesIcon className="size-4 text-primary" />
+                  <span>{selectedIde.name}</span>
+                  <Badge variant="outline" className="text-[10px]">
+                    Automation Profile
+                  </Badge>
+                </SheetTitle>
+                <SheetDescription className="font-mono text-xs">
+                  {selectedIde.filename}
+                  {selectedIde.model ? ` · model: ${selectedIde.model}` : ""}
+                </SheetDescription>
+              </SheetHeader>
+
+              <Tabs
+                value={ideTab}
+                onValueChange={(v) => setIdeTab(v as "preview" | "edit")}
+                className="flex min-h-0 flex-1 flex-col px-5 pt-3"
+              >
+                <TabsList className="w-full">
+                  <TabsTrigger value="preview" className="flex-1 text-xs">
+                    Instructions
+                  </TabsTrigger>
+                  <TabsTrigger value="edit" className="flex-1 text-xs">
+                    Edit Markdown
+                  </TabsTrigger>
+                </TabsList>
+
+                <TabsContent value="preview" className="min-h-0 flex-1 overflow-y-auto py-4">
+                  {selectedIde.description && (
+                    <p className="mb-3 rounded-lg border bg-muted/30 p-3 text-xs text-muted-foreground">
+                      {selectedIde.description}
+                    </p>
+                  )}
+                  <div className="prose-sm max-w-none text-xs">
+                    <Markdown text={selectedIde.body || selectedIde.content} />
+                  </div>
+                </TabsContent>
+
+                <TabsContent value="edit" className="flex min-h-0 flex-1 flex-col gap-3 py-4">
+                  <Textarea
+                    value={ideDraft}
+                    onChange={(e) => setIdeDraft(e.target.value)}
+                    className="min-h-[340px] flex-1 font-mono text-xs"
+                  />
+                  <div className="flex justify-end gap-2 pb-2">
+                    <Button variant="outline" size="sm" onClick={() => setIdeTab("preview")}>
+                      Cancel
+                    </Button>
+                    <Button size="sm" disabled={savingIde} onClick={() => void saveIdeAgent()}>
+                      {savingIde && <Loader2Icon className="size-3.5 animate-spin" />}
+                      <span>Save Profile</span>
+                    </Button>
+                  </div>
+                </TabsContent>
+              </Tabs>
             </>
           )}
         </SheetContent>

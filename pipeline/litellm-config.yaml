@@ -128,6 +128,32 @@ model_list:
       model: nvidia/nemotron-3.5-super-vl:free
       api_key: os.environ/OPENROUTER_API_KEY
 
+  # ---- Embedding (Qwen3-0.6B · RAG) ----
+  - model_name: embedding
+    litellm_params:
+      model: openai/embedding
+      api_base: http://host.docker.internal:8095/v1
+      api_key: "sk-local"
+
+  - model_name: qwen3-embedding
+    litellm_params:
+      model: openai/embedding
+      api_base: http://host.docker.internal:8095/v1
+      api_key: "sk-local"
+
+  - model_name: qwen3-embedding-0.6b
+    litellm_params:
+      model: openai/embedding
+      api_base: http://host.docker.internal:8095/v1
+      api_key: "sk-local"
+
+  # ---- Dark-Frost-35B-UD-IQ4_XS ----
+  - model_name: dark-frost-35b-ud-iq4-xs-00001-of-00002
+    litellm_params:
+      model: openai/dark-frost-35b-ud-iq4-xs-00001-of-00002
+      api_base: http://host.docker.internal:8094/v1
+      api_key: "sk-local"
+
 general_settings:
   dangerously_permit_weak_or_unset_master_key: true
 

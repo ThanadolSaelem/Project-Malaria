@@ -2,28 +2,67 @@
 
 import * as React from "react";
 import { toast } from "sonner";
-import { PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react";
+import {
+  Loader2Icon,
+  PlusIcon,
+  RefreshCwIcon,
+  RotateCwIcon,
+  SearchIcon,
+  ServerIcon,
+  SlidersHorizontalIcon,
+  Trash2Icon,
+  WrenchIcon,
+  XIcon,
+} from "lucide-react";
 
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
-import { Badge } from "@/components/ui/badge";
-import { Switch } from "@/components/ui/switch";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Sheet,
   SheetContent,
+  SheetDescription,
   SheetHeader,
   SheetTitle,
-  SheetDescription,
 } from "@/components/ui/sheet";
-import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
+import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import type { MCPServer, MCPTool, Agent } from "@/lib/types";
+import type { Agent, MCPServer, MCPTool } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 type Transport = "stdio" | "http" | "sse";
+type StatusFilter = "all" | "enabled" | "disabled";
+
+interface IdeMcpEntry {
+  name: string;
+  transport: Transport;
+  url: string;
+  command: string;
+  args: string[];
+  headers: Record<string, string>;
+  env: Record<string, string>;
+  trust: boolean;
+  protected?: boolean;
+}
+
+interface UnifiedIdeResponse {
+  ok: boolean;
+  ide_servers?: Record<string, IdeMcpEntry>;
+  ide_disabled?: string[];
+  qwen_container?: string;
+  qwen_running?: boolean;
+  live?: {
+    container?: string;
+    live_pushed?: boolean;
+    restarted?: boolean;
+  };
+}
+
 type FormState = {
   name: string;
   transport: Transport;
@@ -33,50 +72,102 @@ type FormState = {
   env: string;
   insecure: boolean;
   timeoutSeconds: string;
+  syncToIde: boolean;
 };
+
 const emptyForm: FormState = {
   name: "",
-  transport: "stdio",
+  transport: "http",
   command: "",
   args: "",
   url: "",
   env: "",
   insecure: false,
   timeoutSeconds: "",
+  syncToIde: true,
 };
+
+function findIdeEntry(ideServers: Record<string, IdeMcpEntry>, name: string): IdeMcpEntry | undefined {
+  const low = name.trim().toLowerCase();
+  for (const [k, v] of Object.entries(ideServers)) {
+    if (k.trim().toLowerCase() === low) return v;
+  }
+  return undefined;
+}
 
 export default function MCPPage() {
   const [servers, setServers] = React.useState<MCPServer[]>([]);
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [visibility, setVisibility] = React.useState<Record<number, string[]>>({});
+  const [loading, setLoading] = React.useState(true);
 
-  const [open, setOpen] = React.useState(false);
-  const [editing, setEditing] = React.useState<MCPServer | null>(null); // null = add mode
-  const [tab, setTab] = React.useState<"config" | "tools">("config");
+  // Unified IDE (Qwen Code) state
+  const [ideServers, setIdeServers] = React.useState<Record<string, IdeMcpEntry>>({});
+  const [ideApiOk, setIdeApiOk] = React.useState(true);
+  const [qwenRunning, setQwenRunning] = React.useState(false);
+  const [restartingIde, setRestartingIde] = React.useState(false);
+  const [ideDirty, setIdeDirty] = React.useState(false);
+
+  const [search, setSearch] = React.useState("");
+  const [statusFilter, setStatusFilter] = React.useState<StatusFilter>("all");
+
+  // Right-side Sheet drawer state
+  const [drawerOpen, setDrawerOpen] = React.useState(false);
+  const [editing, setEditing] = React.useState<MCPServer | null>(null);
+  const [selectedIdeOnly, setSelectedIdeOnly] = React.useState<IdeMcpEntry | null>(null);
+  const [drawerTab, setDrawerTab] = React.useState<"access" | "config" | "tools">("access");
   const [form, setForm] = React.useState<FormState>(emptyForm);
   const [saving, setSaving] = React.useState(false);
   const [tools, setTools] = React.useState<MCPTool[]>([]);
   const [toolsLoading, setToolsLoading] = React.useState(false);
-  const [refreshing, setRefreshing] = React.useState(false);
+  const [refreshingTools, setRefreshingTools] = React.useState(false);
 
-  const load = React.useCallback(() => {
-    api.agents().then(setAgents).catch(() => {});
-    api
-      .mcpServers()
-      .then((ss) => {
-        setServers(ss);
-        ss.forEach((s) =>
+  const loadIdeState = React.useCallback(async () => {
+    try {
+      const r = await fetch("/model-studio-api/mcp-unified", { cache: "no-store" });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const out = (await r.json()) as UnifiedIdeResponse;
+      if (!out.ok) throw new Error("unavailable");
+      setIdeServers(out.ide_servers ?? {});
+      setQwenRunning(Boolean(out.qwen_running));
+      setIdeApiOk(true);
+    } catch {
+      setIdeApiOk(false);
+    }
+  }, []);
+
+  const load = React.useCallback(async () => {
+    setLoading(true);
+    try {
+      const [agList, ss] = await Promise.all([
+        api.agents().catch(() => [] as Agent[]),
+        api.mcpServers().catch(() => [] as MCPServer[]),
+      ]);
+      setAgents(agList);
+      setServers(ss);
+      await Promise.all([
+        loadIdeState(),
+        ...ss.map((s) =>
           api
             .resourceVisibility("mcp", s.id)
             .then((ids) => setVisibility((v) => ({ ...v, [s.id]: ids })))
             .catch(() => {}),
-        );
-      })
-      .catch(() => {});
-  }, []);
+        ),
+      ]);
+    } finally {
+      setLoading(false);
+    }
+  }, [loadIdeState]);
+
   React.useEffect(() => {
-    load();
+    void load();
   }, [load]);
+
+  // Keep editing reference fresh after reloads
+  const liveEditing = React.useMemo(
+    () => (editing ? servers.find((s) => s.id === editing.id) ?? editing : null),
+    [editing, servers],
+  );
 
   function setF(patch: Partial<FormState>) {
     setForm((f) => ({ ...f, ...patch }));
@@ -95,22 +186,45 @@ export default function MCPPage() {
     }
     return out;
   }
+
   function envToText(env: Record<string, string> | undefined): string {
     return Object.entries(env ?? {})
       .map(([k, v]) => `${k}=${v}`)
       .join("\n");
   }
 
-  function openAdd() {
-    setEditing(null);
-    setForm(emptyForm);
-    setTools([]);
-    setTab("config");
-    setOpen(true);
+  async function syncIdePayload(payload: Record<string, unknown>, silent = false): Promise<UnifiedIdeResponse | null> {
+    try {
+      const r = await fetch("/model-studio-api/mcp-unified/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const out = (await r.json()) as UnifiedIdeResponse & { error?: string };
+      if (!r.ok || !out.ok) throw new Error(out.error || `HTTP ${r.status}`);
+      setIdeServers(out.ide_servers ?? {});
+      setQwenRunning(Boolean(out.qwen_running));
+      setIdeApiOk(true);
+      setIdeDirty(!out.live?.restarted);
+      return out;
+    } catch (e) {
+      if (!silent) toast.error("ซิงก์ไปยัง Automation Runtime ไม่สำเร็จ: " + (e as Error).message);
+      return null;
+    }
   }
 
-  function openEdit(s: MCPServer) {
+  function openAddDrawer() {
+    setEditing(null);
+    setSelectedIdeOnly(null);
+    setForm(emptyForm);
+    setTools([]);
+    setDrawerTab("config");
+    setDrawerOpen(true);
+  }
+
+  function openServerDrawer(s: MCPServer) {
     setEditing(s);
+    setSelectedIdeOnly(null);
     setForm({
       name: s.name,
       transport: s.transport,
@@ -120,10 +234,17 @@ export default function MCPPage() {
       env: envToText(s.env),
       insecure: s.insecure ?? false,
       timeoutSeconds: s.timeout_seconds ? String(s.timeout_seconds) : "",
+      syncToIde: true,
     });
-    setTab("config");
-    setOpen(true);
-    loadTools(s.id);
+    setDrawerTab("access");
+    setDrawerOpen(true);
+    void loadTools(s.id);
+  }
+
+  function openIdeOnlyDrawer(entry: IdeMcpEntry) {
+    setEditing(null);
+    setSelectedIdeOnly(entry);
+    setDrawerOpen(true);
   }
 
   async function loadTools(id: number) {
@@ -152,6 +273,8 @@ export default function MCPPage() {
     }
     setSaving(true);
     try {
+      const parsedEnv = parseEnv(form.env);
+      const parsedArgs = form.args.trim() ? form.args.trim().split(/\s+/) : [];
       const base =
         form.transport !== "stdio"
           ? {
@@ -159,7 +282,7 @@ export default function MCPPage() {
               url: form.url.trim(),
               command: "",
               args: [] as string[],
-              env: parseEnv(form.env), // in remote mode env holds request headers
+              env: parsedEnv,
               insecure: form.insecure,
               ...(Number.isFinite(Number(form.timeoutSeconds)) && Number(form.timeoutSeconds) > 0
                 ? { timeout_seconds: Number(form.timeoutSeconds) }
@@ -168,19 +291,48 @@ export default function MCPPage() {
           : {
               transport: "stdio" as const,
               command: form.command.trim(),
-              args: form.args.trim() ? form.args.trim().split(/\s+/) : [],
-              env: parseEnv(form.env),
+              args: parsedArgs,
+              env: parsedEnv,
               insecure: false,
             };
+
+      const isEnabled = liveEditing ? liveEditing.enabled : true;
       await api.saveMcpServer({
-        ...(editing ? { id: editing.id } : {}),
+        ...(liveEditing ? { id: liveEditing.id } : {}),
         name: form.name.trim(),
-        enabled: editing ? editing.enabled : true,
+        enabled: isEnabled,
         ...base,
       });
-      toast.success(editing ? "Saved" : "MCP server added");
-      if (!editing) setOpen(false);
-      load();
+
+      if (ideApiOk) {
+        const removeNames =
+          liveEditing && liveEditing.name.trim().toLowerCase() !== form.name.trim().toLowerCase()
+            ? [liveEditing.name.trim()]
+            : [];
+        await syncIdePayload(
+          {
+            remove_names: removeNames,
+            servers: [
+              {
+                name: form.name.trim(),
+                transport: form.transport,
+                url: form.transport !== "stdio" ? form.url.trim() : "",
+                command: form.transport === "stdio" ? form.command.trim() : "",
+                args: form.transport === "stdio" ? parsedArgs : [],
+                env: form.transport === "stdio" ? parsedEnv : {},
+                headers: form.transport !== "stdio" ? parsedEnv : {},
+                enabled: isEnabled,
+                ide_enabled: isEnabled,
+              },
+            ],
+          },
+          true,
+        );
+      }
+
+      toast.success(liveEditing ? "บันทึกการตั้งค่า MCP เรียบร้อยแล้ว" : "เพิ่ม MCP Server เรียบร้อยแล้ว");
+      if (!liveEditing) setDrawerOpen(false);
+      await load();
     } catch (e) {
       toast.error("Save failed: " + (e as Error).message);
     } finally {
@@ -189,35 +341,60 @@ export default function MCPPage() {
   }
 
   async function refreshTools() {
-    if (!editing) return;
-    setRefreshing(true);
+    if (!liveEditing) return;
+    setRefreshingTools(true);
     try {
-      const t = await api.refreshMcpServer(editing.id);
+      const t = await api.refreshMcpServer(liveEditing.id);
       setTools(t);
-      toast.success(`Found ${t.length} tools`);
-      load();
+      toast.success(`พบ ${t.length} tools`);
+      await load();
     } catch (e) {
       toast.error("Refresh failed: " + (e as Error).message);
     } finally {
-      setRefreshing(false);
+      setRefreshingTools(false);
     }
   }
 
   async function removeServer(s: MCPServer) {
     try {
       await api.deleteMcpServer(s.id);
-      toast.success(`Deleted: ${s.name}`);
-      setOpen(false);
-      load();
+      if (ideApiOk && findIdeEntry(ideServers, s.name)) {
+        await syncIdePayload({ remove_names: [s.name] }, true);
+      }
+      toast.success(`ลบ ${s.name} เรียบร้อยแล้ว`);
+      setDrawerOpen(false);
+      setEditing(null);
+      await load();
     } catch (e) {
       toast.error("Delete failed: " + (e as Error).message);
     }
   }
 
   async function toggleEnabled(s: MCPServer) {
+    const nextEnabled = !s.enabled;
     try {
-      await api.saveMcpServer({ ...s, enabled: !s.enabled });
-      load();
+      await api.saveMcpServer({ ...s, enabled: nextEnabled });
+      if (ideApiOk) {
+        await syncIdePayload(
+          {
+            servers: [
+              {
+                name: s.name,
+                transport: s.transport,
+                url: s.url ?? "",
+                command: s.command ?? "",
+                args: s.args ?? [],
+                env: s.transport === "stdio" ? (s.env ?? {}) : {},
+                headers: s.transport !== "stdio" ? (s.env ?? {}) : {},
+                enabled: nextEnabled,
+                ide_enabled: nextEnabled,
+              },
+            ],
+          },
+          true,
+        );
+      }
+      await load();
     } catch (e) {
       toast.error("Operation failed: " + (e as Error).message);
     }
@@ -227,40 +404,111 @@ export default function MCPPage() {
     const on = (visibility[serverId] ?? []).includes(agentId);
     try {
       await api.toggleVisibility(agentId, "mcp", serverId, !on);
-      toast.success(`${on ? "Revoked" : "Granted"} visibility to "${agentName}"`);
-      load();
+      toast.success(`${on ? "ปิดสิทธิ์" : "เปิดสิทธิ์"} Agent "${agentName}" แล้ว`);
+      await load();
     } catch (e) {
       toast.error("Operation failed: " + (e as Error).message);
     }
   }
 
-  function renderForm() {
+  async function handleRestartIdeMcp() {
+    setRestartingIde(true);
+    try {
+      const out = await syncIdePayload({ action: "restart_only", restart_qwen: true });
+      if (out?.live?.restarted) {
+        toast.success("รีโหลด Automation Runtime เพื่อใช้งาน MCP ใหม่แล้ว");
+      } else {
+        toast.message("อัปเดตคอนฟิกเรียบร้อยแล้ว");
+      }
+    } finally {
+      setRestartingIde(false);
+    }
+  }
+
+  async function importIdeServerToArtex(entry: IdeMcpEntry) {
+    try {
+      await api.saveMcpServer({
+        name: entry.name,
+        enabled: true,
+        transport: entry.transport,
+        url: entry.transport !== "stdio" ? entry.url : "",
+        command: entry.transport === "stdio" ? entry.command : "",
+        args: entry.transport === "stdio" ? entry.args : [],
+        env: entry.transport === "stdio" ? entry.env : entry.headers,
+        insecure: false,
+      });
+      toast.success(`นำเข้า "${entry.name}" เรียบร้อยแล้ว`);
+      setDrawerOpen(false);
+      setSelectedIdeOnly(null);
+      await load();
+    } catch (e) {
+      toast.error("นำเข้าไม่สำเร็จ: " + (e as Error).message);
+    }
+  }
+
+  async function removeIdeOnlyServer(name: string) {
+    const out = await syncIdePayload({ remove_names: [name] });
+    if (out) {
+      toast.success(`ลบ "${name}" เรียบร้อยแล้ว`);
+      setDrawerOpen(false);
+      setSelectedIdeOnly(null);
+    }
+  }
+
+  // Only surface non-protected unmanaged runtime entries (hide internal bridge)
+  const ideOnlyEntries = React.useMemo(() => {
+    const artexNames = new Set(servers.map((s) => s.name.trim().toLowerCase()));
+    return Object.values(ideServers).filter(
+      (e) => !e.protected && !artexNames.has(e.name.trim().toLowerCase()),
+    );
+  }, [ideServers, servers]);
+
+  const qLow = search.trim().toLowerCase();
+
+  const filteredArtex = React.useMemo(() => {
+    return servers.filter((s) => {
+      if (statusFilter === "enabled" && !s.enabled) return false;
+      if (statusFilter === "disabled" && s.enabled) return false;
+      if (!qLow) return true;
+      return (
+        s.name.toLowerCase().includes(qLow) ||
+        (s.url || "").toLowerCase().includes(qLow) ||
+        (s.command || "").toLowerCase().includes(qLow) ||
+        s.transport.toLowerCase().includes(qLow)
+      );
+    });
+  }, [servers, statusFilter, qLow]);
+
+  const filteredIdeOnly = React.useMemo(() => {
+    if (statusFilter === "disabled") return [];
+    return ideOnlyEntries.filter((e) => {
+      if (!qLow) return true;
+      return (
+        e.name.toLowerCase().includes(qLow) ||
+        (e.url || "").toLowerCase().includes(qLow) ||
+        (e.command || "").toLowerCase().includes(qLow)
+      );
+    });
+  }, [ideOnlyEntries, statusFilter, qLow]);
+
+  function renderConfigForm() {
     return (
       <div className="grid gap-4 py-4">
         <div className="grid gap-2">
           <Label>Transport</Label>
           <div className="flex gap-2">
-            <Button
-              type="button"
-              variant={form.transport === "stdio" ? "default" : "outline"}
-              onClick={() => setF({ transport: "stdio" })}
-            >
-              stdio (local)
-            </Button>
-            <Button
-              type="button"
-              variant={form.transport === "http" ? "default" : "outline"}
-              onClick={() => setF({ transport: "http" })}
-            >
-              http (remote)
-            </Button>
-            <Button
-              type="button"
-              variant={form.transport === "sse" ? "default" : "outline"}
-              onClick={() => setF({ transport: "sse" })}
-            >
-              sse (legacy)
-            </Button>
+            {(["http", "sse", "stdio"] as const).map((tr) => (
+              <Button
+                key={tr}
+                type="button"
+                size="sm"
+                variant={form.transport === tr ? "default" : "outline"}
+                onClick={() => setF({ transport: tr })}
+                className="uppercase"
+              >
+                {tr}
+              </Button>
+            ))}
           </div>
         </div>
         <div className="grid gap-2">
@@ -301,15 +549,12 @@ export default function MCPPage() {
             <Input
               id="m-url"
               className="font-mono"
-              placeholder="https://mcp.example.com/mcp"
+              placeholder="http://hexstrike-mcp:8001/mcp"
               value={form.url}
               onChange={(e) => setF({ url: e.target.value })}
             />
             <label className="flex items-center gap-2 text-sm">
-              <Checkbox
-                checked={form.insecure}
-                onCheckedChange={(v) => setF({ insecure: v === true })}
-              />
+              <Checkbox checked={form.insecure} onCheckedChange={(v) => setF({ insecure: v === true })} />
               Skip TLS certificate verification (self-signed certs)
             </label>
             <Label htmlFor="m-timeout">Request timeout (seconds, default 120)</Label>
@@ -326,15 +571,14 @@ export default function MCPPage() {
         <div className="grid gap-2">
           <Label htmlFor="m-env">
             {form.transport !== "stdio"
-              ? "Request headers (one KEY=VALUE per line, e.g. Authorization=Bearer xxx)"
-              : "Environment variables (one KEY=VALUE per line)"}
+              ? "Request headers (KEY=VALUE per line)"
+              : "Environment variables (KEY=VALUE per line)"}
           </Label>
           <Textarea
             id="m-env"
-            className="font-mono"
-            placeholder={
-              form.transport !== "stdio" ? "Authorization=Bearer xxxx" : "API_KEY=xxxx\nFOO=bar"
-            }
+            className="font-mono text-xs"
+            rows={3}
+            placeholder={form.transport !== "stdio" ? "X-API-Key=xxxx" : "API_KEY=xxxx"}
             value={form.env}
             onChange={(e) => setF({ env: e.target.value })}
           />
@@ -343,165 +587,406 @@ export default function MCPPage() {
     );
   }
 
-  function renderTools() {
-    return (
-      <div className="flex flex-col gap-3 py-4">
-        <div className="flex items-center justify-between">
-          <span className="text-muted-foreground text-sm">{tools.length} tools</span>
-          <Button size="sm" variant="outline" disabled={refreshing} onClick={refreshTools}>
-            <RefreshCwIcon className={refreshing ? "animate-spin" : ""} /> Refresh
-          </Button>
-        </div>
-        {toolsLoading ? (
-          <p className="text-muted-foreground text-sm">Loading…</p>
-        ) : tools.length === 0 ? (
-          <p className="text-muted-foreground text-sm">No tools discovered yet; click refresh to fetch again.</p>
-        ) : (
-          <div className="flex flex-col divide-y">
-            {tools.map((t) => (
-              <div key={t.name} className="py-2.5">
-                <code className="font-mono text-sm">{t.name}</code>
-                {t.description && (
-                  <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">
-                    {t.description}
-                  </p>
+  return (
+    <div className="flex flex-1 flex-col gap-4">
+      {/* IDE-Plugins-Style Clean Search & Action Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2 flex-1 min-w-60">
+          <div className="relative w-full max-w-xs">
+            <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search MCP…"
+              className="h-8 pr-7 pl-8 text-xs"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch("")}
+                className="absolute top-1/2 right-2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+              >
+                <XIcon className="size-3.5" />
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1 rounded-lg border bg-muted/40 p-0.5">
+            {(
+              [
+                { id: "all", label: `All (${servers.length + ideOnlyEntries.length})` },
+                { id: "enabled", label: `Enabled (${servers.filter((s) => s.enabled).length + ideOnlyEntries.length})` },
+                { id: "disabled", label: `Disabled (${servers.filter((s) => !s.enabled).length})` },
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setStatusFilter(f.id)}
+                className={cn(
+                  "rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors",
+                  statusFilter === f.id
+                    ? "bg-background text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
                 )}
-              </div>
+              >
+                {f.label}
+              </button>
             ))}
           </div>
-        )}
-      </div>
-    );
-  }
+        </div>
 
-  return (
-    <div className="flex flex-1 flex-col gap-4 md:gap-6">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight">MCP</h1>
-        <p className="text-muted-foreground text-sm">External MCP tool servers · visibility granted per agent</p>
-      </div>
-
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <button
-          type="button"
-          onClick={openAdd}
-          className="text-foreground/70 border-foreground/70 hover:bg-muted/60 hover:shadow-sm flex min-h-[116px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed transition"
-        >
-          <PlusIcon className="size-6" />
-          <span className="text-sm">Add MCP</span>
-        </button>
-
-        {servers.map((s) => (
-          <Card
-            key={s.id}
-            onClick={() => openEdit(s)}
-            className="hover:border-primary/60 cursor-pointer gap-3 transition hover:shadow-sm"
-          >
-            <CardHeader>
-              <div className="flex items-center gap-2">
-                <ServerIcon className="text-muted-foreground size-4 shrink-0" />
-                <CardTitle className="truncate text-base">{s.name}</CardTitle>
-                <Badge variant="outline" className="uppercase">
-                  {s.transport}
-                </Badge>
-                {s.last_connect_ok === false ? (
-                  <Badge variant="destructive" className="max-w-55 truncate font-normal" title={s.last_connect_err ?? "connect failed"}>
-                    down: {s.last_connect_err ? s.last_connect_err.slice(0, 60) : "connect failed"}
-                  </Badge>
-                ) : s.last_connect_ok === true ? (
-                  <Badge variant="secondary" className="font-normal">
-                    ok {s.last_connect_at ? new Date(s.last_connect_at).toLocaleTimeString() : ""}
-                  </Badge>
-                ) : (
-                  <Badge variant="outline" className="text-muted-foreground font-normal">
-                    not connected yet
-                  </Badge>
-                )}
-                <div className="ml-auto flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
-                  <Switch
-                    checked={s.enabled}
-                    onCheckedChange={() => toggleEnabled(s)}
-                    aria-label="Enable"
-                  />
-                  <Button
-                    size="icon"
-                    variant="outline"
-                    aria-label="Delete"
-                    onClick={() => removeServer(s)}
-                  >
-                    <Trash2Icon className="text-destructive" />
-                  </Button>
-                </div>
-              </div>
-            </CardHeader>
-            <CardContent className="grid gap-3">
-              <p className="text-muted-foreground text-sm">
-                {s.tools && s.tools.length > 0 ? `${s.tools.length} tools` : "No tools discovered yet"}
-              </p>
-              <div className="grid gap-2" onClick={(e) => e.stopPropagation()}>
-                <span className="text-muted-foreground text-xs">Visibility (granted per agent)</span>
-                <div className="flex flex-wrap gap-x-4 gap-y-2">
-                  {agents.map((a) => (
-                    <label key={a.key} className="flex items-center gap-2 text-sm">
-                      <Checkbox
-                        checked={(visibility[s.id] ?? []).includes(a.id)}
-                        onCheckedChange={() => toggleVisibility(s.id, a.id, a.name)}
-                      />
-                      {a.name}
-                    </label>
-                  ))}
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-        ))}
-      </div>
-
-      <Sheet open={open} onOpenChange={setOpen}>
-        <SheetContent
-          side="right"
-          className="w-full data-[side=right]:sm:max-w-lg"
-        >
-          <SheetHeader>
-            <SheetTitle>{editing ? editing.name : "Add MCP server"}</SheetTitle>
-            <SheetDescription>
-              stdio (local process) or http (remote Streamable HTTP)
-            </SheetDescription>
-          </SheetHeader>
-
-          {editing ? (
-            <Tabs
-              value={tab}
-              onValueChange={(v) => setTab(v as "config" | "tools")}
-              className="flex min-h-0 flex-1 flex-col px-4"
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button type="button" size="sm" onClick={openAddDrawer}>
+            <PlusIcon className="size-3.5" />
+            <span>Add MCP</span>
+          </Button>
+          {qwenRunning && ideDirty && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={restartingIde}
+              onClick={() => void handleRestartIdeMcp()}
+              title="รีโหลด Automation Runtime เพื่อใช้งาน MCP ที่แก้ไขใหม่ทันที"
             >
-              <TabsList>
-                <TabsTrigger value="config">Config</TabsTrigger>
-                <TabsTrigger value="tools">
-                  Tools{tools.length ? ` (${tools.length})` : ""}
-                </TabsTrigger>
-              </TabsList>
-              <TabsContent value="config" className="min-h-0 flex-1 overflow-y-auto">
-                {renderForm()}
-                <div className="flex gap-2 pt-2 pb-6">
-                  <Button onClick={saveForm} disabled={saving}>
-                    Save
+              {restartingIde ? <Loader2Icon className="size-3.5 animate-spin" /> : <RotateCwIcon className="size-3.5" />}
+              <span>Apply to Automation</span>
+            </Button>
+          )}
+          <Button type="button" size="icon-sm" variant="ghost" onClick={() => void load()} title="Refresh">
+            <RefreshCwIcon className={cn("size-3.5", loading && "animate-spin")} />
+          </Button>
+        </div>
+      </div>
+
+      {/* Clean IDE-Plugins-Style Icon Tile Grid (click any tile -> Right Sidebar Sheet) */}
+      {filteredArtex.length === 0 && filteredIdeOnly.length === 0 ? (
+        <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed py-14 text-center">
+          <ServerIcon className="size-8 text-muted-foreground/50" />
+          <p className="text-sm font-medium">No MCP servers found</p>
+          <p className="text-xs text-muted-foreground">
+            คลิก <strong>Add MCP</strong> เพื่อเพิ่มเซิร์ฟเวอร์ หรือคลิกที่การ์ดเพื่อเปิดแถบตั้งค่าด้านขวา
+          </p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {filteredArtex.map((s) => {
+            const visCount = (visibility[s.id] ?? []).length;
+            const subtitle =
+              s.url ||
+              (s.command ? `${s.command} ${(s.args ?? []).join(" ")}`.trim() : `${s.tools?.length ?? 0} tools`);
+            const statusBadge = !s.enabled ? (
+              <Badge variant="outline" className="text-[10px] text-muted-foreground">
+                Disabled
+              </Badge>
+            ) : s.last_connect_ok === false ? (
+              <Badge variant="destructive" className="text-[10px]">
+                Error
+              </Badge>
+            ) : s.last_connect_ok === true ? (
+              <Badge
+                variant="outline"
+                className="border-emerald-500/40 bg-emerald-500/10 text-[10px] text-emerald-600 dark:text-emerald-400"
+              >
+                Ready
+              </Badge>
+            ) : (
+              <Badge variant="secondary" className="text-[10px]">
+                Idle
+              </Badge>
+            );
+
+            return (
+              <Card
+                key={s.id}
+                role="button"
+                tabIndex={0}
+                onClick={() => openServerDrawer(s)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    openServerDrawer(s);
+                  }
+                }}
+                className="min-w-0 cursor-pointer py-3.5 transition-colors hover:border-primary/50 hover:bg-accent/30 focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
+              >
+                <CardHeader className="block px-4 py-0">
+                  <div className="flex items-start gap-3">
+                    <div
+                      className={cn(
+                        "flex size-10 shrink-0 items-center justify-center rounded-lg",
+                        s.enabled ? "bg-muted text-foreground" : "bg-muted/50 text-muted-foreground",
+                      )}
+                    >
+                      <ServerIcon className="size-5" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex min-w-0 items-center justify-between gap-2">
+                        <CardTitle className="min-w-0 flex-1 truncate text-sm font-medium">
+                          {s.name}
+                        </CardTitle>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {statusBadge}
+                        </div>
+                      </div>
+                      <CardDescription className="mt-1 truncate font-mono text-[11px]">
+                        {subtitle}
+                      </CardDescription>
+                      <div className="mt-1.5 flex items-center gap-2 text-[10px] text-muted-foreground">
+                        <span className="uppercase">{s.transport}</span>
+                        <span>·</span>
+                        <span>{s.tools?.length ?? 0} tools</span>
+                        <span>·</span>
+                        <span>{visCount} agents</span>
+                      </div>
+                    </div>
+                  </div>
+                </CardHeader>
+              </Card>
+            );
+          })}
+
+          {filteredIdeOnly.map((entry) => (
+            <Card
+              key={`ide-${entry.name}`}
+              role="button"
+              tabIndex={0}
+              onClick={() => openIdeOnlyDrawer(entry)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  openIdeOnlyDrawer(entry);
+                }
+              }}
+              className="min-w-0 cursor-pointer py-3.5 transition-colors hover:border-primary/50 hover:bg-accent/30 focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
+            >
+              <CardHeader className="block px-4 py-0">
+                <div className="flex items-start gap-3">
+                  <div className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                    <ServerIcon className="size-5" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex min-w-0 items-center justify-between gap-2">
+                      <CardTitle className="min-w-0 flex-1 truncate text-sm font-medium">
+                        {entry.name}
+                      </CardTitle>
+                      <Badge variant="outline" className="shrink-0 text-[10px]">
+                        Unmanaged
+                      </Badge>
+                    </div>
+                    <CardDescription className="mt-1 truncate font-mono text-[11px]">
+                      {entry.url || `${entry.command} ${entry.args.join(" ")}`.trim()}
+                    </CardDescription>
+                    <div className="mt-1.5 flex items-center gap-2 text-[10px] text-muted-foreground">
+                      <span className="uppercase">{entry.transport}</span>
+                      <span>·</span>
+                      <span>Click to import or remove</span>
+                    </div>
+                  </div>
+                </div>
+              </CardHeader>
+            </Card>
+          ))}
+        </div>
+      )}
+
+      {/* Right-Side Sidebar (Sheet) — Hides all ARTEX + IDE settings cleanly */}
+      <Sheet open={drawerOpen} onOpenChange={setDrawerOpen}>
+        <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 data-[side=right]:sm:max-w-lg">
+          {selectedIdeOnly ? (
+            <>
+              <SheetHeader className="border-b px-5 py-4">
+                <SheetTitle className="flex items-center gap-2">
+                  <ServerIcon className="size-4 text-primary" />
+                  <span>{selectedIdeOnly.name}</span>
+                  <Badge variant="outline" className="uppercase text-[10px]">
+                    {selectedIdeOnly.transport}
+                  </Badge>
+                </SheetTitle>
+                <SheetDescription>
+                  เซิร์ฟเวอร์นี้พบใน Automation Runtime แต่ยังไม่ได้นำเข้าสู่รายการหลัก
+                </SheetDescription>
+              </SheetHeader>
+              <div className="flex flex-1 flex-col gap-4 overflow-y-auto p-5 text-sm">
+                <div className="space-y-1">
+                  <div className="text-xs font-medium text-muted-foreground">Endpoint / Command</div>
+                  <code className="block rounded-md bg-muted p-2.5 font-mono text-xs break-all">
+                    {selectedIdeOnly.url || `${selectedIdeOnly.command} ${selectedIdeOnly.args.join(" ")}`.trim()}
+                  </code>
+                </div>
+                <div className="flex flex-wrap gap-2 pt-2">
+                  <Button type="button" size="sm" onClick={() => void importIdeServerToArtex(selectedIdeOnly)}>
+                    <PlusIcon className="size-3.5" />
+                    <span>Import MCP Server</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="destructive"
+                    onClick={() => void removeIdeOnlyServer(selectedIdeOnly.name)}
+                  >
+                    <Trash2Icon className="size-3.5" />
+                    <span>Remove</span>
                   </Button>
                 </div>
-              </TabsContent>
-              <TabsContent value="tools" className="min-h-0 flex-1 overflow-y-auto">
-                {renderTools()}
-              </TabsContent>
-            </Tabs>
-          ) : (
-            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4">
-              {renderForm()}
-              <div className="pt-2 pb-6">
-                <Button onClick={saveForm} disabled={saving}>
-                  <PlusIcon /> Add
-                </Button>
               </div>
-            </div>
+            </>
+          ) : liveEditing ? (
+            <>
+              <SheetHeader className="border-b px-5 py-4">
+                <SheetTitle className="flex items-center gap-2">
+                  <ServerIcon className="size-4 text-muted-foreground" />
+                  <span className="truncate">{liveEditing.name}</span>
+                  <Badge variant="outline" className="uppercase text-[10px]">
+                    {liveEditing.transport}
+                  </Badge>
+                </SheetTitle>
+                <SheetDescription className="truncate font-mono text-xs">
+                  {liveEditing.url || liveEditing.command}
+                </SheetDescription>
+              </SheetHeader>
+
+              <Tabs
+                value={drawerTab}
+                onValueChange={(v) => setDrawerTab(v as "access" | "config" | "tools")}
+                className="flex min-h-0 flex-1 flex-col px-5 pt-3"
+              >
+                <TabsList className="w-full">
+                  <TabsTrigger value="access" className="flex-1 gap-1.5 text-xs">
+                    <SlidersHorizontalIcon className="size-3.5" />
+                    <span>Targets & Access</span>
+                  </TabsTrigger>
+                  <TabsTrigger value="config" className="flex-1 text-xs">
+                    Config
+                  </TabsTrigger>
+                  <TabsTrigger value="tools" className="flex-1 gap-1 text-xs">
+                    <WrenchIcon className="size-3.5" />
+                    <span>Tools ({tools.length})</span>
+                  </TabsTrigger>
+                </TabsList>
+
+                <TabsContent value="access" className="min-h-0 flex-1 space-y-4 overflow-y-auto py-4">
+                  {/* Master Switch */}
+                  <div className="rounded-lg border p-3.5">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <div className="text-sm font-medium">Enable MCP Server</div>
+                        <div className="text-xs text-muted-foreground">
+                          เปิด/ปิดการใช้งาน MCP Server นี้ทั้งระบบ (ซิงก์อัตโนมัติทุก Agent และ Automation Runtime)
+                        </div>
+                      </div>
+                      <Switch
+                        checked={liveEditing.enabled}
+                        onCheckedChange={() => void toggleEnabled(liveEditing)}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Agent Visibility */}
+                  <div className="space-y-2.5 rounded-lg border p-3.5">
+                    <div>
+                      <div className="text-sm font-medium">Agent Visibility</div>
+                      <div className="text-xs text-muted-foreground">
+                        เลือก Agent ที่อนุญาตให้เห็นและเรียกใช้ Tool จาก MCP Server นี้
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2">
+                      {agents.map((a) => (
+                        <label
+                          key={a.key}
+                          className="flex items-center gap-2 rounded-md border px-2.5 py-2 text-xs hover:bg-muted/40"
+                        >
+                          <Checkbox
+                            checked={(visibility[liveEditing.id] ?? []).includes(a.id)}
+                            onCheckedChange={() => void toggleVisibility(liveEditing.id, a.id, a.name)}
+                          />
+                          <span className="truncate font-medium">{a.name}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Connection Diagnostics */}
+                  {liveEditing.last_connect_err && (
+                    <div className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive">
+                      <div className="font-medium">Last Connection Error</div>
+                      <p className="mt-1 font-mono break-all">{liveEditing.last_connect_err}</p>
+                    </div>
+                  )}
+
+                  {/* Danger Zone */}
+                  <div className="flex items-center justify-between rounded-lg border border-destructive/30 p-3">
+                    <div className="text-xs text-muted-foreground">ลบเซิร์ฟเวอร์นี้ออกจากระบบ</div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="destructive"
+                      onClick={() => void removeServer(liveEditing)}
+                    >
+                      <Trash2Icon className="size-3.5" />
+                      <span>Delete</span>
+                    </Button>
+                  </div>
+                </TabsContent>
+
+                <TabsContent value="config" className="min-h-0 flex-1 overflow-y-auto">
+                  {renderConfigForm()}
+                  <div className="flex gap-2 pb-6">
+                    <Button onClick={() => void saveForm()} disabled={saving}>
+                      {saving && <Loader2Icon className="size-3.5 animate-spin" />}
+                      <span>Save Changes</span>
+                    </Button>
+                  </div>
+                </TabsContent>
+
+                <TabsContent value="tools" className="min-h-0 flex-1 overflow-y-auto py-4">
+                  <div className="mb-3 flex items-center justify-between">
+                    <span className="text-xs text-muted-foreground">{tools.length} discovered tools</span>
+                    <Button size="sm" variant="outline" disabled={refreshingTools} onClick={() => void refreshTools()}>
+                      <RefreshCwIcon className={cn("size-3.5", refreshingTools && "animate-spin")} />
+                      <span>Refresh Tools</span>
+                    </Button>
+                  </div>
+                  {toolsLoading ? (
+                    <p className="text-xs text-muted-foreground">Loading tools…</p>
+                  ) : tools.length === 0 ? (
+                    <p className="text-xs text-muted-foreground">
+                      ยังไม่มีรายการ tools — กด Refresh Tools เพื่อเชื่อมต่อและดึงรายการใหม่
+                    </p>
+                  ) : (
+                    <div className="divide-y rounded-lg border">
+                      {tools.map((t) => (
+                        <div key={t.name} className="p-2.5">
+                          <code className="font-mono text-xs font-medium">{t.name}</code>
+                          {t.description && (
+                            <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">{t.description}</p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </TabsContent>
+              </Tabs>
+            </>
+          ) : (
+            <>
+              <SheetHeader className="border-b px-5 py-4">
+                <SheetTitle>Add MCP Server</SheetTitle>
+                <SheetDescription>
+                  เพิ่มเซิร์ฟเวอร์ MCP ครั้งเดียว ใช้งานได้ทันทีทั้ง Agent Chat, Pentest Missions และ Automation
+                </SheetDescription>
+              </SheetHeader>
+              <div className="min-h-0 flex-1 overflow-y-auto px-5">
+                {renderConfigForm()}
+                <div className="pb-6">
+                  <Button onClick={() => void saveForm()} disabled={saving}>
+                    {saving ? <Loader2Icon className="size-3.5 animate-spin" /> : <PlusIcon className="size-3.5" />}
+                    <span>Add MCP Server</span>
+                  </Button>
+                </div>
+              </div>
+            </>
           )}
         </SheetContent>
       </Sheet>

@@ -88,6 +88,7 @@ def assemble_tlp_report(
             out_docx,
             template=os.path.join(REPORTING_DIR, "template.docx"),
             evidence_dir=EVIDENCE_DIR,
+            style_profile="ncsa_amber",
         )
         warn_str = ("\nWarnings:\n- " + "\n- ".join(warnings)) if warnings else ""
         return f"OK: assembled TLP report -> {saved_path} (spec: {spec_path}){warn_str}"

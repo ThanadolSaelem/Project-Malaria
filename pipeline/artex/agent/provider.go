@@ -172,13 +172,35 @@ func normalizeOllamaBaseURL(raw string) string {
 // usable. Ollama (local server) is keyless; every cloud format needs one.
 func (c Config) NeedsAPIKey() bool { return c.Format != FormatOllama }
 
+func isLocalOrCompactEndpoint(c Config) bool {
+	if c.Format == FormatOllama {
+		return true
+	}
+	b := strings.ToLower(strings.TrimSpace(c.BaseURL))
+	m := strings.ToLower(strings.TrimSpace(c.Model))
+	if strings.Contains(b, "litellm:4000") || strings.Contains(b, ":8090") || strings.Contains(b, ":8091") || strings.Contains(b, ":8092") || strings.Contains(b, ":11434") {
+		return true
+	}
+	switch m {
+	case "inkling", "inkling2", "inkling-2-mini", "cyber-model", "cyber-tiel", "cybermodel", "orchestrator", "exploit-specialist":
+		return true
+	}
+	return false
+}
+
 // CompactionWindow returns the model context window in TOKENS for compaction
 // thresholds, resolved from the user-configured size (ContextWindowK). 0/unset →
-// a 200K default; otherwise clamped to [32K, 1M] so compaction stays effective.
+// 48K for local GGUF/LiteLLM profiles (PentAGI window-compaction discipline so
+// compact/MoE models never drown in 35K+ raw tool output) or 200K cloud default;
+// otherwise clamped to [32K, 1M] so compaction stays effective.
 func (c Config) CompactionWindow() int {
 	k := c.ContextWindowK
 	if k <= 0 {
-		k = defaultWindowK
+		if isLocalOrCompactEndpoint(c) {
+			k = 48
+		} else {
+			k = defaultWindowK
+		}
 	}
 	if k < minWindowK {
 		k = minWindowK
@@ -469,12 +491,56 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// them: norma builds the request body internally and decodes the SSE response
 	// before either reaches the recorder.
 	capt := llmrec.CaptureFrom(req.Context())
-	capt.SetRequest(requestBodySnapshot(req))
+	rawSnap := requestBodySnapshot(req)
+
+	var fallbackBody []byte
+	usedMultimodal := false
+	if req.Method == http.MethodPost && strings.Contains(rawSnap, ImageMarkerPrefix) {
+		urlPath := ""
+		if req.URL != nil {
+			urlPath = req.URL.Path
+		}
+		if wireBody, fbBody, logBody, changed := transformMultimodalRequest(urlPath, []byte(rawSnap)); changed {
+			usedMultimodal = true
+			fallbackBody = fbBody
+			req = cloneRequestWithBody(req, wireBody)
+			if len(logBody) > 0 {
+				capt.SetRequest(string(logBody))
+			} else {
+				capt.SetRequest(rawSnap)
+			}
+		} else {
+			capt.SetRequest(rawSnap)
+		}
+	} else {
+		capt.SetRequest(rawSnap)
+	}
 
 	resp, err := t.base.RoundTrip(req)
 	if err != nil || resp == nil {
 		return resp, err
 	}
+
+	// Automatic graceful fallback: if the backing model is text-only (no mmproj/vision)
+	// and rejects native image_url/image content blocks with 400/422, retry once with
+	// the clean text-only body so the agent can seamlessly fall back to vision_read_image.
+	if usedMultimodal && len(fallbackBody) > 0 && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) {
+		errBody, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr == nil && isUnsupportedImageError(string(errBody)) {
+			log.Printf("[multimodal] endpoint rejected native image input (HTTP %d); retrying with text-only fallback", resp.StatusCode)
+			retryReq := cloneRequestWithBody(req, fallbackBody)
+			capt.SetRequest(string(fallbackBody))
+			resp, err = t.base.RoundTrip(retryReq)
+			if err != nil || resp == nil {
+				return resp, err
+			}
+		} else {
+			resp.Body = io.NopCloser(bytes.NewReader(errBody))
+			resp.ContentLength = int64(len(errBody))
+		}
+	}
+
 	// Tee rather than read: a 200 is an SSE stream that must keep streaming. The
 	// 429 branch below reads through this wrapper, so its body lands in the
 	// capture before being replaced.
@@ -514,6 +580,17 @@ func requestBodySnapshot(req *http.Request) string {
 		return ""
 	}
 	return string(b)
+}
+
+func cloneRequestWithBody(req *http.Request, body []byte) *http.Request {
+	cloned := req.Clone(req.Context())
+	payload := append([]byte(nil), body...)
+	cloned.Body = io.NopCloser(bytes.NewReader(payload))
+	cloned.ContentLength = int64(len(payload))
+	cloned.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(payload)), nil
+	}
+	return cloned
 }
 
 func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Client, error) {

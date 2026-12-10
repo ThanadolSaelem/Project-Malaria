@@ -28,6 +28,7 @@ import {
 import { toast } from "sonner";
 
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
+import { useSmartPoll } from "@/hooks/use-smart-poll";
 import { MentionTextarea } from "@/components/mention-textarea";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
@@ -780,94 +781,64 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   );
 
   // ── task token total (whole task, all agents) ───────────────────────────────────
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .tokenStats(taskId)
-        .then((r) => {
-          if (!alive) return;
-          setTaskTokens(r.total);
-          setSessionTokens(Object.fromEntries(r.sessions.map((item) => [item.session, item])));
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
+  const pollTokenStats = React.useCallback(async () => {
+    try {
+      const r = await api.tokenStats(taskId);
+      setTaskTokens(r.total);
+      setSessionTokens(Object.fromEntries(r.sessions.map((item) => [item.session, item])));
+    } catch {
+      // Polling is best-effort.
+    }
   }, [taskId]);
-
   React.useEffect(() => {
-    let alive = true;
+    void pollTokenStats();
+  }, [pollTokenStats]);
+  useSmartPoll(pollTokenStats, 6000);
+
+  const pollChatStatus = React.useCallback(async () => {
+    const request = ++chatStatusRequestRef.current;
+    try {
+      const { running } = await api.chatStatus(taskId);
+      if (chatStatusRequestRef.current === request) setMainChatRunning(running);
+    } catch {
+      /* keep last authoritative value */
+    }
+  }, [taskId]);
+  React.useEffect(() => {
     setMainChatRunning(null);
-    const load = () => {
-      const request = ++chatStatusRequestRef.current;
-      return api
-        .chatStatus(taskId)
-        .then(({ running }) => {
-          if (alive && chatStatusRequestRef.current === request) setMainChatRunning(running);
-        })
-        .catch(() => {
-          // Keep the last authoritative value. Before the first success, recent
-          // activity remains a conservative fallback.
-        });
-    };
-    void load();
-    const timer = setInterval(load, 2000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, [taskId]);
+    void pollChatStatus();
+  }, [pollChatStatus]);
+  useSmartPoll(pollChatStatus, 2500);
 
+  const pollLLMRes = React.useCallback(async () => {
+    try {
+      const value = await api.taskLLMResolution(taskId);
+      setLLMResolutions(value);
+    } catch {
+      /* best-effort */
+    }
+  }, [taskId]);
   React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .taskLLMResolution(taskId)
-        .then((value) => {
-          if (alive) setLLMResolutions(value);
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const timer = setInterval(load, 10_000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, [taskId]);
+    void pollLLMRes();
+  }, [pollLLMRes]);
+  useSmartPoll(pollLLMRes, 12000);
 
+  const pollIntercepts = React.useCallback(async () => {
+    try {
+      const rows = await api.interceptTask(taskId);
+      setPendingIntercepts(rows.filter((r) => r.status === "pending"));
+    } catch {
+      /* best-effort */
+    }
+  }, [taskId]);
   React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .interceptTask(taskId)
-        .then((rows) => {
-          if (alive) setPendingIntercepts(rows.filter((r) => r.status === "pending"));
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, [taskId]);
+    void pollIntercepts();
+  }, [pollIntercepts]);
+  useSmartPoll(pollIntercepts, 6000);
 
-  // Re-render on a timer so "streaming" liveness recomputes as activity goes stale.
+  // Re-render on a visibility-aware timer so "streaming" liveness recomputes only while watching.
   const [, setTick] = React.useState(0);
-  React.useEffect(() => {
-    const id = setInterval(() => setTick((t) => t + 1), 1500);
-    return () => clearInterval(id);
-  }, []);
+  useSmartPoll(() => setTick((t) => t + 1), 2000, { refreshOnVisible: false });
 
   // ── first load + single task SSE ────────────────────────────────────────────────
   // On task open: load Main's latest page, take the task-level snapshot cursor from
@@ -1571,13 +1542,13 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
         reusing 13rem would waste 3rem of transcript height. */}
       <div
         className={cn(
-          "grid h-[calc(100svh-10rem)] min-h-0 grid-cols-1 gap-4",
+          "grid h-full min-h-0 flex-1 grid-cols-1 gap-4 overflow-hidden",
           listOpen ? "grid-rows-[minmax(0,40svh)_minmax(0,1fr)]" : "grid-rows-[auto_minmax(0,1fr)]",
-          "lg:h-[calc(100svh-13rem)] lg:grid-cols-[18rem_1fr] lg:grid-rows-[minmax(0,1fr)]",
+          "lg:grid-cols-[18rem_1fr] lg:grid-rows-[minmax(0,1fr)]",
         )}
       >
         {/* Left: session list */}
-        <div className="flex min-h-0 flex-col overflow-hidden rounded-lg border bg-card">
+        <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-lg border bg-card">
           <div className="border-b px-3 py-2">
             <div className="flex items-center justify-between gap-2">
               <button
@@ -1738,8 +1709,8 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
           side={side}
           label={active.role === "worker" ? `Worker #${active.intent_id} · ${activeDisplayTitle}` : activeDisplayTitle}
         >
-          <div className="flex min-h-0 flex-1 min-w-0 flex-col overflow-hidden rounded-lg border bg-card">
-            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 border-b px-3 py-2 sm:px-4 sm:py-2.5">
+          <div className="flex h-full min-h-0 flex-1 min-w-0 flex-col overflow-hidden rounded-lg border bg-card">
+            <div className="flex min-w-0 shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b px-3 py-2 sm:px-4 sm:py-2.5">
               {(() => {
                 const isWorker = active.role === "worker";
                 const meta = isWorker ? sessionMeta.get(active.id) : undefined;
@@ -1912,7 +1883,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
               </div>
             </ScrollArea>
             {isMain ? (
-              <div className="border-t p-3">
+              <div className="shrink-0 border-t p-3">
                 {attachments.length > 0 && (
                   <div className="mb-2 flex flex-wrap gap-1.5">
                     {attachments.map((a) => (
@@ -2008,7 +1979,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
             ) : active.role === "worker" &&
               !active.inherited &&
               (active.status === "running" || active.status === "paused") ? (
-              <div className="border-t p-3">
+              <div className="shrink-0 border-t p-3">
                 <InputGroup className="min-h-9 has-disabled:opacity-100">
                   <MentionTextarea
                     inputGroup
@@ -2096,7 +2067,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
                 </InputGroup>
               </div>
             ) : (
-              <div className="flex items-center border-t px-4 py-2">
+              <div className="flex shrink-0 items-center border-t px-4 py-2">
                 <TodoPopover
                   seq={latestTodoSeq}
                   fetchDetail={(seq) => api.activityDetail(seq, taskId).then((r) => r.detail ?? "")}

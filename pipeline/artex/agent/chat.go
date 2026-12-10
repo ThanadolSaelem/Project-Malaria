@@ -120,10 +120,10 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	_ = os.MkdirAll(sessionWorkDir, 0o755)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, sessionWorkDir)
 
-	// Pure assistant: DefaultTools as the base; AugmentTools layers in the key's
-	// visible skills/MCP and lets the DB tools table filter/override. DefaultTools
-	// have no tools-table rows, so they always pass through.
-	base := actool.DefaultTools()
+	// Pure assistant: DefaultTools as the base (with multimodal image Read support);
+	// AugmentTools layers in the key's visible skills/MCP and lets the DB tools table
+	// filter/override. DefaultTools have no tools-table rows, so they always pass through.
+	base := withMultimodalRead(actool.DefaultTools())
 	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID})
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	defer cleanup()

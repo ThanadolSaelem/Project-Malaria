@@ -25,7 +25,16 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { api } from "@/lib/api";
 import { cn, copyText } from "@/lib/utils";
 
@@ -79,6 +88,9 @@ interface ReportJobState {
   job_id: string;
   status: "queued" | "running" | "completed" | "failed";
   stage: string;
+  model?: string;
+  created_at?: string;
+  updated_at?: string;
   completed_sections: number;
   total_sections: number;
   error?: string;
@@ -118,12 +130,22 @@ interface CveIntelEntry {
   vex_status?: string;
   risk_priority?: string;
   confirmation_status?: "confirmed" | "candidate";
+  backport_suspected?: boolean;
   verification_note?: string;
   matched_software?: string[];
   affected_assets?: LinkedAssetRef[];
   affected_paths?: string[];
   source_refs?: SourceEvidenceRef[];
   reproduce_steps?: string;
+}
+
+interface FilteredCveEntry {
+  cve: string;
+  software?: string;
+  reason: string;
+  vex_dismissed?: boolean;
+  cvss?: number | null;
+  summary?: string;
 }
 
 interface FindingStandardEntry {
@@ -167,6 +189,8 @@ interface TaskStandardsMapping {
   cve_count: number;
   confirmed_cve_count?: number;
   candidate_cve_count?: number;
+  filtered_cve_count?: number;
+  filtered_cves?: FilteredCveEntry[];
   kev_count: number;
   cwe_count: number;
   owasp_count: number;
@@ -235,13 +259,45 @@ function fmtKb(bytes?: number): string {
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
+interface ReportModelOption {
+  alias: string;
+  label: string;
+  group: "cloud" | "local";
+  ready: boolean;
+  meta: string;
+}
+
+const FALLBACK_REPORT_MODELS: ReportModelOption[] = [
+  { alias: "nim", label: "NVIDIA NIM (Nemotron VL 120B Cloud)", group: "cloud", ready: true, meta: "Cloud" },
+  { alias: "cyber-model", label: "Cyber-Model", group: "local", ready: true, meta: ":8091" },
+  { alias: "orchestrator", label: "Orchestrator", group: "local", ready: true, meta: ":8090" },
+];
+
 export function ReportTab({ taskId }: { taskId: string }) {
   const [templates, setTemplates] = React.useState<ReportTemplateInfo[]>([]);
   const [selectedTemplateId, setSelectedTemplateId] = React.useState<string>("");
   const [expandedTemplateId, setExpandedTemplateId] = React.useState<string | null>(null);
   const [uploadingTpl, setUploadingTpl] = React.useState(false);
 
-  const [modelAlias, setModelAlias] = React.useState<string>("cyber-model");
+  const [modelOptions, setModelOptions] = React.useState<ReportModelOption[]>(FALLBACK_REPORT_MODELS);
+  const [modelAlias, setModelAlias] = React.useState<string>(() => {
+    if (typeof window !== "undefined") {
+      return window.localStorage.getItem("malaria_report_model_alias") || "cyber-model";
+    }
+    return "cyber-model";
+  });
+  const modelInitializedRef = React.useRef(false);
+  const [cancellingJob, setCancellingJob] = React.useState(false);
+
+  const handleSelectModel = React.useCallback((nextModel: string) => {
+    setModelAlias(nextModel);
+    modelInitializedRef.current = true;
+    try {
+      window.localStorage.setItem("malaria_report_model_alias", nextModel);
+    } catch {
+      /* ignore storage errors */
+    }
+  }, []);
   const [extraNotes, setExtraNotes] = React.useState<string>("");
   const [activeJob, setActiveJob] = React.useState<ReportJobState | null>(null);
 
@@ -252,6 +308,8 @@ export function ReportTab({ taskId }: { taskId: string }) {
   const [mappingData, setMappingData] = React.useState<TaskStandardsMapping | null>(null);
   const [refreshingMapping, setRefreshingMapping] = React.useState(false);
   const [expandedCves, setExpandedCves] = React.useState<Record<string, boolean>>({});
+  const [cveFilter, setCveFilter] = React.useState<"all" | "confirmed" | "candidate" | "filtered">("all");
+  const [dismissingCve, setDismissingCve] = React.useState<string | null>(null);
   const [expandedFindings, setExpandedFindings] = React.useState<Record<string, boolean>>({});
   const [expandedFacts, setExpandedFacts] = React.useState<Record<string, boolean>>({});
   const [aiSummaries, setAiSummaries] = React.useState<Record<string, string>>({});
@@ -288,7 +346,7 @@ export function ReportTab({ taskId }: { taskId: string }) {
     if (showSpinner) setRefreshingMapping(true);
     try {
       const mRes = await reportStudioApi<TaskStandardsMapping>(
-        `/mapping?task_id=${encodeURIComponent(taskId)}`,
+        `/mapping?task_id=${encodeURIComponent(taskId)}${showSpinner ? "&refresh=1" : ""}`,
       ).catch(() => null);
       if (mRes?.ok) setMappingData(mRes);
     } finally {
@@ -296,10 +354,31 @@ export function ReportTab({ taskId }: { taskId: string }) {
     }
   }, [taskId]);
 
+  async function handleDismissCve(cve: string, action: "dismiss" | "restore") {
+    setDismissingCve(cve);
+    try {
+      await reportStudioApi<{ ok: boolean }>("/cve/dismiss", {
+        method: "POST",
+        body: {
+          task_id: taskId,
+          cve,
+          action,
+          reason: "Operator marked as False Positive / Not Affected",
+        },
+      });
+      toast.success(action === "dismiss" ? `คัดกรอง ${cve} เป็น False Positive แล้ว` : `กู้คืน ${cve} กลับมาในรายการแล้ว`);
+      await loadMapping(true);
+    } catch (e) {
+      toast.error("อัปเดตสถานะ CVE ไม่สำเร็จ: " + (e as Error).message);
+    } finally {
+      setDismissingCve(null);
+    }
+  }
+
   const loadAll = React.useCallback(async () => {
     setLoading(true);
     try {
-      const [tplRes, listRes, jobsRes, mapRes, legacyTxt] = await Promise.all([
+      const [tplRes, listRes, jobsRes, mapRes, legacyTxt, studioRes] = await Promise.all([
         reportStudioApi<{ ok: boolean; templates: ReportTemplateInfo[] }>("/templates").catch(() => ({
           ok: false,
           templates: [],
@@ -314,15 +393,97 @@ export function ReportTab({ taskId }: { taskId: string }) {
           `/mapping?task_id=${encodeURIComponent(taskId)}`,
         ).catch(() => null),
         api.report(taskId).catch(() => ""),
+        fetch("/model-studio-api/state", { cache: "no-store" })
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
       ]);
+
+      if (studioRes && typeof studioRes === "object") {
+        const opts: ReportModelOption[] = [];
+        const seen = new Set<string>();
+        const cloudList = Array.isArray((studioRes as { cloud_models?: unknown[] }).cloud_models)
+          ? ((studioRes as { cloud_models: Record<string, unknown>[] }).cloud_models)
+          : [];
+        for (const cm of cloudList) {
+          if (cm.enabled === false) continue;
+          const alias = String(cm.alias || cm.id || "").trim();
+          if (!alias || seen.has(alias)) continue;
+          seen.add(alias);
+          const hasKey = cm.has_key !== false;
+          opts.push({
+            alias,
+            label: String(cm.label || alias),
+            group: "cloud",
+            ready: hasKey,
+            meta: hasKey ? "Cloud · Ready" : "Cloud · No Key",
+          });
+        }
+        const slotList = Array.isArray((studioRes as { slots?: unknown[] }).slots)
+          ? ((studioRes as { slots: Record<string, unknown>[] }).slots)
+          : [];
+        for (const sl of slotList) {
+          const role = String(sl.role || "").toLowerCase();
+          if (role === "vision" || role === "summarizer") continue;
+          if (sl.enabled === false) continue;
+          const alias = String(sl.alias || sl.id || "").trim();
+          if (!alias || seen.has(alias)) continue;
+          seen.add(alias);
+          const liveStatus = String((sl.live as { status?: string } | undefined)?.status || "stopped");
+          const running = liveStatus === "running" || liveStatus === "loading";
+          const port = sl.port ? `:${String(sl.port)}` : "Local";
+          opts.push({
+            alias,
+            label: String(sl.label || alias),
+            group: "local",
+            ready: running,
+            meta: `${port} · ${running ? "Running" : "Stopped"}`,
+          });
+        }
+        if (opts.length > 0) {
+          setModelOptions(opts);
+          if (!modelInitializedRef.current) {
+            modelInitializedRef.current = true;
+            const activeModel = jobsRes.active_job?.model ? String(jobsRes.active_job.model) : "";
+            const savedModel =
+              typeof window !== "undefined"
+                ? window.localStorage.getItem("malaria_report_model_alias") || ""
+                : "";
+            if (activeModel && opts.some((o) => o.alias === activeModel)) {
+              setModelAlias(activeModel);
+            } else if (savedModel && opts.some((o) => o.alias === savedModel)) {
+              setModelAlias(savedModel);
+            } else {
+              const preferred =
+                opts.find((o) => o.group === "local" && o.ready) ??
+                opts.find((o) => o.group === "cloud" && o.ready) ??
+                opts[0];
+              if (preferred) setModelAlias(preferred.alias);
+            }
+          }
+        }
+      }
 
       if (mapRes?.ok) {
         setMappingData(mapRes);
       }
 
       // Automatically re-attach to any in-flight backend report job when returning to this tab or refreshing!
+      // Also surface the latest failed job (if newer than any completed report) so errors never vanish silently.
+      const latestJob = (jobsRes.jobs ?? [])[0] ?? null;
+      const latestReportTime = (listRes.reports ?? [])[0]?.created_at || "";
       if (jobsRes.active_job) {
         setActiveJob(jobsRes.active_job);
+        if (jobsRes.active_job.model) {
+          setModelAlias(jobsRes.active_job.model);
+        }
+      } else if (
+        latestJob &&
+        latestJob.status === "failed" &&
+        latestJob.error !== "cancelled_by_user" &&
+        latestJob.error !== "interrupted_by_restart" &&
+        (!latestReportTime || String(latestJob.updated_at || latestJob.created_at || "") > latestReportTime)
+      ) {
+        setActiveJob(latestJob);
       }
 
       const tpls = tplRes.templates ?? [];
@@ -456,6 +617,25 @@ export function ReportTab({ taskId }: { taskId: string }) {
     }
   }
 
+  async function handleCancelReport() {
+    if (!activeJob) return;
+    setCancellingJob(true);
+    try {
+      await reportStudioApi<{ ok: boolean }>("/cancel", {
+        method: "POST",
+        body: { job_id: activeJob.job_id, task_id: Number(taskId) || 0 },
+      });
+      setActiveJob((prev) =>
+        prev ? { ...prev, status: "failed", stage: "ยกเลิกการสร้างรายงานแล้ว", error: "cancelled_by_user" } : null,
+      );
+      toast.info("ยกเลิกการสร้างรายงานเรียบร้อยแล้ว");
+    } catch (e) {
+      toast.error("ยกเลิกไม่สำเร็จ: " + (e as Error).message);
+    } finally {
+      setCancellingJob(false);
+    }
+  }
+
   // Poll active background report job
   React.useEffect(() => {
     if (!activeJob || activeJob.status === "completed" || activeJob.status === "failed") return;
@@ -499,19 +679,19 @@ export function ReportTab({ taskId }: { taskId: string }) {
       : 10;
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex min-w-0 w-full flex-col gap-4">
       {/* Card 1: Template Library (Upload .docx / .md + Extracted Blueprints) */}
-      <Card>
+      <Card className="min-w-0 w-full overflow-hidden">
         <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 pb-3">
-          <div>
+          <div className="min-w-0 flex-1">
             <CardTitle className="flex items-center gap-2 text-sm">
-              <FileTextIcon className="size-4" /> Report Templates & Completeness Blueprint
+              <FileTextIcon className="size-4 shrink-0" /> Report Templates & Completeness Blueprint
             </CardTitle>
             <p className="mt-1 text-muted-foreground text-xs">
               อัปโหลดไฟล์แม่แบบ Word (.docx) หรือ Markdown (.md) ของคุณเอง ระบบจะสกัดหัวข้อ หัวข้อย่อย และตารางทั้งหมดเพื่อบังคับให้โมเดลเติมข้อมูลจนครบ 100%
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             <input
               ref={tplInputRef}
               type="file"
@@ -534,7 +714,7 @@ export function ReportTab({ taskId }: { taskId: string }) {
             </Button>
           </div>
         </CardHeader>
-        <CardContent className="grid gap-2">
+        <CardContent className="flex min-w-0 flex-col gap-2">
           {templates.map((tpl) => {
             const isSelected = selectedTemplateId === tpl.id;
             const isExpanded = expandedTemplateId === tpl.id;
@@ -542,48 +722,48 @@ export function ReportTab({ taskId }: { taskId: string }) {
               <div
                 key={tpl.id}
                 className={cn(
-                  "rounded-lg border p-3 transition-colors",
+                  "min-w-0 w-full overflow-hidden rounded-lg border p-3 transition-colors",
                   isSelected ? "border-foreground bg-muted/50" : "border-border bg-card/50 hover:border-foreground/40",
                 )}
               >
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 sm:flex-nowrap">
                   <button
                     type="button"
-                    className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                    className="flex min-w-0 flex-1 items-start gap-2.5 text-left"
                     onClick={() => setSelectedTemplateId(tpl.id)}
                   >
                     <span
                       className={cn(
-                        "flex size-4 shrink-0 items-center justify-center rounded-full border",
+                        "mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border",
                         isSelected ? "border-foreground bg-foreground text-background" : "border-muted-foreground/40",
                       )}
                     >
                       {isSelected && <CheckIcon className="size-2.5" />}
                     </span>
                     <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="truncate font-medium text-sm">{tpl.name}</span>
-                        <Badge variant="outline" className="font-mono text-[10px] uppercase">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <span className="break-words font-medium text-sm">{tpl.name}</span>
+                        <Badge variant="outline" className="shrink-0 font-mono text-[10px] uppercase">
                           .{tpl.format}
                         </Badge>
                         {tpl.is_default && (
-                          <Badge className="bg-foreground text-background text-[10px] hover:bg-foreground">
+                          <Badge className="shrink-0 bg-foreground text-background text-[10px] hover:bg-foreground">
                             Default
                           </Badge>
                         )}
                       </div>
-                      <p className="mt-0.5 truncate text-muted-foreground text-xs">{tpl.description}</p>
+                      <p className="mt-0.5 line-clamp-2 break-words text-muted-foreground text-xs">{tpl.description}</p>
                     </div>
                   </button>
 
                   <div className="flex shrink-0 items-center gap-1.5">
-                    <span className="font-mono text-[11px] text-muted-foreground">
+                    <span className="whitespace-nowrap font-mono text-[11px] text-muted-foreground">
                       {tpl.section_count} บท · {tpl.subsection_count} ข้อย่อย · {tpl.table_count} ตาราง
                     </span>
                     <Button
                       size="sm"
                       variant="ghost"
-                      className="h-7 px-2 text-xs"
+                      className="h-7 shrink-0 px-2 text-xs"
                       onClick={() => setExpandedTemplateId(isExpanded ? null : tpl.id)}
                     >
                       {isExpanded ? <ChevronDownIcon className="size-3.5" /> : <ChevronRightIcon className="size-3.5" />}
@@ -593,7 +773,7 @@ export function ReportTab({ taskId }: { taskId: string }) {
                       <Button
                         size="icon"
                         variant="ghost"
-                        className="size-7"
+                        className="size-7 shrink-0"
                         title="ตั้งเป็นค่าเริ่มต้น"
                         onClick={() => void handleSetDefault(tpl.id)}
                       >
@@ -604,7 +784,7 @@ export function ReportTab({ taskId }: { taskId: string }) {
                       <Button
                         size="icon"
                         variant="ghost"
-                        className="size-7 text-muted-foreground hover:text-foreground"
+                        className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
                         title="ลบแม่แบบ"
                         onClick={() => void handleDeleteTemplate(tpl)}
                       >
@@ -615,21 +795,21 @@ export function ReportTab({ taskId }: { taskId: string }) {
                 </div>
 
                 {isExpanded && (
-                  <div className="mt-2.5 grid gap-1.5 border-t pt-2.5 text-xs">
+                  <div className="mt-2.5 flex min-w-0 flex-col gap-1.5 border-t pt-2.5 text-xs">
                     {tpl.sections.map((sec) => (
-                      <div key={sec.id} className="rounded-md bg-muted/40 px-2.5 py-2">
-                        <div className="font-medium text-foreground">{sec.title}</div>
+                      <div key={sec.id} className="min-w-0 rounded-md bg-muted/40 px-2.5 py-2">
+                        <div className="break-words font-medium text-foreground">{sec.title}</div>
                         {sec.subsections.length > 0 && (
                           <div className="mt-1 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
                             {sec.subsections.map((sub) => (
-                              <span key={sub} className="rounded border bg-background px-1.5 py-0.5">
+                              <span key={sub} className="break-words rounded border bg-background px-1.5 py-0.5">
                                 {sub}
                               </span>
                             ))}
                           </div>
                         )}
                         {sec.table_headers.length > 0 && (
-                          <div className="mt-1 font-mono text-[11px] text-muted-foreground">
+                          <div className="mt-1 break-words font-mono text-[11px] text-muted-foreground">
                             ตารางบังคับ:{" "}
                             {sec.table_headers.map((cols, idx) => `[${idx + 1}] ${cols.join(" | ")}`).join(" · ")}
                           </div>
@@ -648,13 +828,37 @@ export function ReportTab({ taskId }: { taskId: string }) {
       <Card>
         <CardContent className="flex flex-col gap-3 pt-4">
           <div className="flex flex-wrap items-center gap-2">
-            <Select value={modelAlias} onValueChange={setModelAlias} disabled={isGenerating}>
-              <SelectTrigger className="w-48 text-xs">
-                <SelectValue placeholder="Model" />
+            <Select value={modelAlias} onValueChange={handleSelectModel} disabled={isGenerating}>
+              <SelectTrigger className="w-64 sm:w-72 text-xs">
+                <SelectValue placeholder="Select Model" />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="cyber-model">Cyber-Model (:8091 · Primary)</SelectItem>
-                <SelectItem value="orchestrator">Orchestrator (:8090 · Secondary)</SelectItem>
+                {modelOptions.some((m) => m.group === "cloud") && (
+                  <SelectGroup>
+                    <SelectLabel className="text-[11px] text-muted-foreground">Cloud Models</SelectLabel>
+                    {modelOptions
+                      .filter((m) => m.group === "cloud")
+                      .map((m) => (
+                        <SelectItem key={m.alias} value={m.alias} disabled={!m.ready}>
+                          {m.label} ({m.meta})
+                        </SelectItem>
+                      ))}
+                  </SelectGroup>
+                )}
+                {modelOptions.some((m) => m.group === "cloud") &&
+                  modelOptions.some((m) => m.group === "local") && <SelectSeparator />}
+                {modelOptions.some((m) => m.group === "local") && (
+                  <SelectGroup>
+                    <SelectLabel className="text-[11px] text-muted-foreground">Local Models</SelectLabel>
+                    {modelOptions
+                      .filter((m) => m.group === "local")
+                      .map((m) => (
+                        <SelectItem key={m.alias} value={m.alias}>
+                          {m.label} ({m.meta})
+                        </SelectItem>
+                      ))}
+                  </SelectGroup>
+                )}
               </SelectContent>
             </Select>
             <Input
@@ -689,11 +893,29 @@ export function ReportTab({ taskId }: { taskId: string }) {
                   )}
                   {activeJob.stage}
                 </span>
-                {activeJob.total_sections > 0 && (
-                  <span className="font-mono text-muted-foreground">
-                    {activeJob.completed_sections} / {activeJob.total_sections} บท ({progressPct}%)
-                  </span>
-                )}
+                <div className="flex items-center gap-2">
+                  {activeJob.model && (
+                    <Badge variant="outline" className="font-mono text-[11px]">
+                      {activeJob.model}
+                    </Badge>
+                  )}
+                  {activeJob.total_sections > 0 && (
+                    <span className="font-mono text-muted-foreground">
+                      {activeJob.completed_sections} / {activeJob.total_sections} บท ({progressPct}%)
+                    </span>
+                  )}
+                  {isGenerating && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-6 px-2 text-[11px]"
+                      disabled={cancellingJob}
+                      onClick={() => void handleCancelReport()}
+                    >
+                      {cancellingJob ? "กำลังยกเลิก..." : "ยกเลิก"}
+                    </Button>
+                  )}
+                </div>
               </div>
               {isGenerating && (
                 <>
@@ -777,18 +999,81 @@ export function ReportTab({ taskId }: { taskId: string }) {
               </div>
 
               {/* Section A: Expandable CVE & Software Vulnerability Intelligence */}
-              {mappingData.cve_intel.length > 0 && (
+              {(mappingData.cve_intel.length > 0 || (mappingData.filtered_cves?.length ?? 0) > 0) && (
                 <div className="flex flex-col gap-2">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-semibold text-foreground">
                       1. รายการ CVE & ข้อมูลความเสี่ยงเชิงลึก (คลิกแถวเพื่อดู Asset, Path, หลักฐาน และวิธี Reproduce)
                     </span>
-                    <span className="text-[11px] text-muted-foreground">
-                      คลิกแถวใดก็ได้เพื่อกางรายละเอียด
-                    </span>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {(
+                        [
+                          { id: "all", label: `Active (${mappingData.cve_intel.length})` },
+                          { id: "confirmed", label: `Confirmed (${mappingData.confirmed_cve_count ?? 0})` },
+                          { id: "candidate", label: `Candidate (${mappingData.candidate_cve_count ?? 0})` },
+                          { id: "filtered", label: `Filtered / FP (${mappingData.filtered_cve_count ?? mappingData.filtered_cves?.length ?? 0})` },
+                        ] as const
+                      ).map((pill) => (
+                        <button
+                          key={pill.id}
+                          type="button"
+                          onClick={() => setCveFilter(pill.id)}
+                          className={cn(
+                            "rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors",
+                            cveFilter === pill.id
+                              ? "border-foreground bg-foreground text-background"
+                              : "border-border bg-card/60 text-muted-foreground hover:text-foreground",
+                          )}
+                        >
+                          {pill.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
+
+                  {cveFilter === "filtered" ? (
+                    <div className="divide-y rounded-md border bg-muted/10">
+                      {(mappingData.filtered_cves ?? []).length === 0 ? (
+                        <div className="p-4 text-center text-muted-foreground text-xs">
+                          ไม่มีรายการ CVE ที่ถูกกรองเป็น False Positive ในภารกิจนี้
+                        </div>
+                      ) : (
+                        (mappingData.filtered_cves ?? []).map((fc, idx) => (
+                          <div key={`${fc.cve}-${idx}`} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono font-semibold text-xs line-through opacity-75">{fc.cve}</span>
+                                {fc.software && (
+                                  <Badge variant="outline" className="font-mono text-[10px]">
+                                    {fc.software}
+                                  </Badge>
+                                )}
+                                <Badge variant="secondary" className="font-mono text-[10px]">
+                                  {fc.vex_dismissed ? "Operator Dismissed (VEX)" : "Auto-Filtered FP"}
+                                </Badge>
+                              </div>
+                              <p className="mt-0.5 text-muted-foreground text-[11px]">{fc.reason}</p>
+                            </div>
+                            {fc.vex_dismissed && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="h-6 px-2 text-[11px]"
+                                disabled={dismissingCve === fc.cve}
+                                onClick={() => void handleDismissCve(fc.cve, "restore")}
+                              >
+                                {dismissingCve === fc.cve ? <Loader2Icon className="size-3 animate-spin" /> : "กู้คืน"}
+                              </Button>
+                            )}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  ) : (
                   <div className="divide-y rounded-md border">
-                    {mappingData.cve_intel.map((c) => {
+                    {mappingData.cve_intel
+                      .filter((c) => cveFilter === "all" || c.confirmation_status === cveFilter)
+                      .map((c) => {
                       const isOpen = Boolean(expandedCves[c.cve]);
                       const aiText = aiSummaries[`cve:${c.cve}`];
                       const primaryAsset = c.affected_assets?.[0]?.label ?? c.matched_software?.[0] ?? "—";
@@ -817,6 +1102,15 @@ export function ReportTab({ taskId }: { taskId: string }) {
                                 >
                                   {c.confirmation_status === "confirmed" ? "Confirmed" : "Candidate (เทียบเวอร์ชัน)"}
                                 </Badge>
+                                {c.backport_suspected && (
+                                  <Badge
+                                    variant="outline"
+                                    className="border-amber-500/60 text-amber-600 dark:text-amber-400 font-mono text-[10px]"
+                                    title="ตรวจพบ Banner ของ Linux Distro (Ubuntu/Debian/RHEL) ซึ่งมัก Backport แพตช์ความปลอดภัยแล้วโดยไม่เปลี่ยนเลขเวอร์ชันหลัก"
+                                  >
+                                    Distro Backport Risk
+                                  </Badge>
+                                )}
                                 {c.cvss != null && (
                                   <Badge variant="secondary" className="font-mono text-[10px]">
                                     CVSS {c.cvss} {c.cvss_severity || ""}
@@ -900,9 +1194,28 @@ export function ReportTab({ taskId }: { taskId: string }) {
 
                               {/* Box 2: Asset, Path & Status Note */}
                               <div className="flex flex-col gap-2 rounded-md border bg-background p-3">
-                                <span className="font-semibold text-foreground">
-                                  Information
-                                </span>
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-semibold text-foreground">
+                                    Information
+                                  </span>
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-6 border-destructive/40 px-2 text-destructive text-[11px] hover:bg-destructive/10 hover:text-destructive"
+                                    disabled={dismissingCve === c.cve}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleDismissCve(c.cve, "dismiss");
+                                    }}
+                                  >
+                                    {dismissingCve === c.cve ? (
+                                      <Loader2Icon className="size-3 animate-spin" />
+                                    ) : (
+                                      <Trash2Icon className="size-3" />
+                                    )}
+                                    Mark False Positive
+                                  </Button>
+                                </div>
                                 {c.verification_note && (
                                   <div className="rounded border bg-muted/40 px-2.5 py-2 text-[11px] text-foreground leading-relaxed">
                                     <span className="font-semibold">สถานะการจับคู่: </span>
@@ -997,7 +1310,13 @@ export function ReportTab({ taskId }: { taskId: string }) {
                         </div>
                       );
                     })}
+                    {mappingData.cve_intel.filter((c) => cveFilter === "all" || c.confirmation_status === cveFilter).length === 0 && (
+                      <div className="p-4 text-center text-muted-foreground text-xs">
+                        ไม่มีรายการ CVE ในหมวดที่เลือก (ดูรายการที่ระบบคัดกรองออกได้ในปุ่ม Filtered / FP ด้านบน)
+                      </div>
+                    )}
                   </div>
+                  )}
                 </div>
               )}
 

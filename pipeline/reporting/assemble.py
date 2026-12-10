@@ -17,11 +17,12 @@ from build_report import Report, CONTENT_W   # engine ฟอร์แมตบ�
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def build(spec_path, out_path, template=None, evidence_dir=None):
+def build(spec_path, out_path, template=None, evidence_dir=None, style_profile=None):
     spec = json.load(open(spec_path, encoding="utf-8"))
     template = template or spec.get("template") or os.path.join(HERE, "template.docx")
     evidence_dir = evidence_dir or spec.get("evidence_dir") or os.path.join(HERE, "..", "evidence")
-    r = Report(template, fig_numbering=spec.get("fig_numbering", "continuous"))
+    eff_profile = style_profile or spec.get("style_profile") or "auto"
+    r = Report(template, fig_numbering=spec.get("fig_numbering", "continuous"), style_profile=eff_profile)
     warnings = []
 
     for t in spec.get("titles", []):
@@ -50,6 +51,8 @@ def build(spec_path, out_path, template=None, evidence_dir=None):
                 r.status(b["value"])
             elif ty == "note":
                 r.note(b["text"])
+            elif ty == "callout":
+                r.callout(b["text"], label=b.get("label", "หมายเหตุ: "))
             elif ty == "signature":
                 r.signature(b.get("date", ""),
                             unit=b.get("unit", "ฝ่ายปฏิบัติการทางไซเบอร์ สำนักปฏิบัติการ"))
@@ -58,15 +61,34 @@ def build(spec_path, out_path, template=None, evidence_dir=None):
             elif ty == "spacer":
                 r.spacer()
             elif ty == "code":
-                r.code_block(b["lines"], sz=b.get("sz", 18))
+                r.code_block(
+                    b.get("lines") or [],
+                    sz=b.get("sz", 18),
+                    title=b.get("title") or b.get("filename") or "",
+                    caption=b.get("caption", ""),
+                )
+            elif ty == "code_card":
+                r.code_card(
+                    b.get("title") or b.get("filename") or "หลักฐานโค้ด / คำสั่ง (Code & Command Evidence)",
+                    b.get("lines") or [],
+                    source=b.get("source", ""),
+                    caption=b.get("caption", ""),
+                    sz=b.get("sz", 18),
+                )
             elif ty == "table":
                 rows = b["rows"]
-                widths = b.get("widths")
-                if not widths:                       # แบ่งคอลัมน์เท่า ๆ กันให้ครบ 9071 twips
-                    ncol = max(len(x) for x in rows)
-                    base = CONTENT_W // ncol
-                    widths = [base] * (ncol - 1) + [CONTENT_W - base * (ncol - 1)]
-                r.table(rows, widths, header=b.get("header", True))
+                widths = b.get("widths")  # None -> smart proportional column widths in r.table()
+                r.table(rows, widths, header=b.get("header", True), caption=b.get("caption", ""))
+            elif ty == "hash_grid":
+                r.hash_grid(b.get("items") or [], caption=b.get("caption", ""))
+            elif ty == "diagram":
+                diag_png = os.path.splitext(out_path)[0] + f"_diagram_{i}.png"
+                r.diagram(
+                    b.get("spec") or b,
+                    caption=b.get("caption", "เส้นทางการโจมตีและความเชื่อมโยงของระบบที่สรุปจากหลักฐาน"),
+                    out_png_path=diag_png,
+                )
+                r._temp_assets.append(diag_png)
             elif ty == "figure":
                 img = b["image"]
                 if not os.path.isabs(img):

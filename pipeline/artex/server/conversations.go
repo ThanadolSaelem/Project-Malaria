@@ -551,7 +551,7 @@ func (s *Server) runConversationTurnWithUser(ctx context.Context, cancel context
 	if ctx.Err() != nil {
 		return
 	}
-	// precedence: the conversation agent's own binding → this conversation's pin → global.
+	// precedence: this conversation's explicit pick → the agent's default binding → global.
 	ca := s.resolveChatAgent(c)
 	if ca == nil {
 		finishReason = s.chatUnavailableReason()

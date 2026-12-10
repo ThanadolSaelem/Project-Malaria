@@ -85,14 +85,39 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
   const [sbCommand, setSbCommand] = React.useState("");
   const [sbOutput, setSbOutput] = React.useState("");
 
+  // BugTraceAI-inspired URL Pattern Dedup + JS Endpoint Mining + SPA/Wayback state
+  const [dedupTargetUrl, setDedupTargetUrl] = React.useState("");
+  const [dedupUrlsInput, setDedupUrlsInput] = React.useState("");
+  const [dedupMineJs, setDedupMineJs] = React.useState(true);
+  const [dedupSpaHydration, setDedupSpaHydration] = React.useState(false);
+  const [dedupWayback, setDedupWayback] = React.useState(false);
+  const [dedupResult, setDedupResult] = React.useState<Awaited<ReturnType<typeof api.webDedupMine>> | null>(null);
+  const [fpMemory, setFpMemory] = React.useState<Awaited<ReturnType<typeof api.getFpMemory>> | null>(null);
+
+  // AntiFox-merged Project Docs (2-Tier RAG) & Per-Task Egress Proxy state
+  const [kbDocs, setKbDocs] = React.useState<Awaited<ReturnType<typeof api.knowledgeDocs>>["docs"]>([]);
+  const [kbTitle, setKbTitle] = React.useState("");
+  const [kbKind, setKbKind] = React.useState("scope");
+  const [kbScope, setKbScope] = React.useState<"task" | "global">("task");
+  const [kbContent, setKbContent] = React.useState("");
+  const [kbQuery, setKbQuery] = React.useState("");
+  const [kbHits, setKbHits] = React.useState<Awaited<ReturnType<typeof api.searchKnowledge>>["hits"]>([]);
+  const [egressMode, setEgressMode] = React.useState<"global_proxy" | "direct">("global_proxy");
+  const [egressCustomProxy, setEgressCustomProxy] = React.useState("");
+  const [globalProxyInfo, setGlobalProxyInfo] = React.useState("");
+  const docUploadRef = React.useRef<HTMLInputElement>(null);
+
   const openApiInputRef = React.useRef<HTMLInputElement>(null);
   const postmanInputRef = React.useRef<HTMLInputElement>(null);
 
   const loadPentagiModules = React.useCallback(
     async (searchQ?: string) => {
-      const [pbRes, sbRes] = await Promise.all([
+      const [pbRes, sbRes, fpRes, kbRes, egRes] = await Promise.all([
         api.enterpriseListPlaybooks({ q: searchQ ?? pbQuery, task_id: taskId }).catch(() => null),
         api.sandboxStatus(taskId).catch(() => null),
+        api.getFpMemory().catch(() => null),
+        api.knowledgeDocs(taskId, "all").catch(() => null),
+        api.getTaskEgressPolicy(taskId).catch(() => null),
       ]);
       if (pbRes?.ok) {
         setPlaybooks(pbRes.playbooks ?? []);
@@ -100,6 +125,17 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
       }
       if (sbRes?.ok) {
         setSandbox(sbRes.sandbox);
+      }
+      if (fpRes?.ok) {
+        setFpMemory(fpRes);
+      }
+      if (kbRes?.ok) {
+        setKbDocs(kbRes.docs ?? []);
+      }
+      if (egRes?.ok) {
+        setEgressMode(egRes.policy.egress_mode);
+        setEgressCustomProxy(egRes.policy.custom_proxy_url || "");
+        setGlobalProxyInfo(egRes.global_proxy || "");
       }
     },
     [pbQuery, taskId],
@@ -326,7 +362,7 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
             <GitBranchIcon className="size-4" /> Scan Operation Modes & Incremental Reference Baseline
           </CardTitle>
           <CardDescription className="text-xs">
-            เลือกโหมดทำงานแบบ AppScan เพื่อลดเวลาและ RAM บนเครื่อง (ExploreOnly เก็บ Baseline → TestOnly ข้าม Recon → ReTest ยืนยันการแก้ → ReportOnly ออกรายงานทันที)
+            เลือกโหมดการทำงานเพื่อลดเวลาและ RAM บนเครื่อง (ExploreOnly เก็บ Baseline → TestOnly ข้าม Recon → ReTest ยืนยันการแก้ → ReportOnly ออกรายงานทันที)
           </CardDescription>
         </CardHeader>
         <CardContent className="grid gap-3">
@@ -637,7 +673,7 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
           <div>
             <CardTitle className="text-sm">Reusable Auth, OpenAPI / Postman & TestPolicy Bundles</CardTitle>
             <CardDescription className="text-xs">
-              บันทึกข้อมูล Login / API Key / OpenAPI / Postman และ Exclude Paths ครั้งเดียว ใช้ซ้ำได้ทั้งใน Graph Chat (`/chat`), ARTEX Workers และ Deep Agent IDE (`/ai`)
+              บันทึกข้อมูล Login / API Key / OpenAPI / Postman และ Exclude Paths ครั้งเดียว ใช้ซ้ำได้ทั้งใน Agent Chat (`/chat`) และ Pentest Missions (Workers)
             </CardDescription>
           </div>
           <Button size="sm" variant="outline" onClick={() => setShowNewBundle((v) => !v)}>
@@ -1023,6 +1059,403 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
             <pre className="max-h-52 overflow-auto whitespace-pre-wrap rounded-md border bg-muted/40 p-2.5 font-mono text-[11px] leading-relaxed">
               {sbOutput}
             </pre>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* 8. Web Surface Pre-Filter: URL Pattern Dedup + JS Endpoint Mining */}
+      <Card>
+        <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 pb-3">
+          <div>
+            <CardTitle className="flex items-center gap-2 text-sm">
+              <LayersIcon className="size-4" /> Web Surface Pre-Filter (URL Pattern Dedup + JS Endpoint Mining)
+            </CardTitle>
+            <CardDescription className="text-xs">
+              ยุบ URL รูปแบบซ้ำ (เช่น <code>/products/1</code>, <code>/products/2</code> → <code>/products/&#123;int&#125;</code>) และสกัด API Endpoint จากไฟล์ JS ก่อนส่งให้ ARTEX สแกนจริง ช่วยลดงานซ้ำและประหยัด Token (เรียกผ่าน MCP <code>web_dedup_and_mine_js</code> ได้เช่นกัน)
+            </CardDescription>
+          </div>
+          {dedupResult && (
+            <Badge variant="default" className="bg-foreground text-background font-mono text-xs">
+              {dedupResult.dedup.input_count} → {dedupResult.dedup.kept_count} URLs ({dedupResult.dedup.savings_percent}% saved) · {dedupResult.js_mining.mined_count} JS endpoints
+            </Badge>
+          )}
+        </CardHeader>
+        <CardContent className="grid gap-3 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              value={dedupTargetUrl}
+              onChange={(e) => setDedupTargetUrl(e.target.value)}
+              placeholder="Target Root URL (optional, เช่น https://target.example.com เพื่อดึง JS bundle อัตโนมัติ)"
+              className="h-8 min-w-64 flex-1 font-mono text-xs"
+            />
+            <label className="flex items-center gap-2 text-xs text-muted-foreground">
+              <Switch checked={dedupMineJs} onCheckedChange={setDedupMineJs} />
+              Mine JS
+            </label>
+            <label className="flex items-center gap-2 text-xs text-muted-foreground">
+              <Switch checked={dedupSpaHydration} onCheckedChange={setDedupSpaHydration} />
+              SPA Hydration
+            </label>
+            <label className="flex items-center gap-2 text-xs text-muted-foreground">
+              <Switch checked={dedupWayback} onCheckedChange={setDedupWayback} />
+              Wayback Archive
+            </label>
+            <Button
+              size="sm"
+              className="h-8"
+              disabled={busy !== null || (!dedupTargetUrl.trim() && !dedupUrlsInput.trim())}
+              onClick={() =>
+                void runAction("web-dedup", async () => {
+                  const res = await api.webDedupMine({
+                    task_id: Number(taskId) || 0,
+                    target_url: dedupTargetUrl.trim() || undefined,
+                    urls: dedupUrlsInput,
+                    mine_js: dedupMineJs,
+                    use_spa_hydration: dedupSpaHydration,
+                    use_wayback: dedupWayback,
+                    max_per_pattern: 1,
+                  });
+                  setDedupResult(res);
+                  toast.success(
+                    `Dedup สำเร็จ: เหลือ ${res.dedup.kept_count}/${res.dedup.input_count} URLs (ประหยัด ${res.dedup.savings_percent}%) · JS ${res.js_mining.mined_count} · Wayback ${res.js_mining.wayback_count ?? 0}`,
+                  );
+                })
+              }
+            >
+              {busy === "web-dedup" ? <Loader2Icon className="size-3.5 animate-spin" /> : <PlayIcon className="size-3.5" />}
+              Run Dedup & Mine JS
+            </Button>
+          </div>
+          <Textarea
+            rows={4}
+            className="font-mono text-xs"
+            placeholder={"วางรายการ URL ที่ Crawl มา (บรรทัดละ 1 URL) เช่น:\nhttps://app.example.com/products/101?ref=a\nhttps://app.example.com/products/102?ref=b\nhttps://app.example.com/api/v1/users/550e8400-e29b-41d4-a716-446655440000"}
+            value={dedupUrlsInput}
+            onChange={(e) => setDedupUrlsInput(e.target.value)}
+          />
+          {dedupResult && (
+            <div className="grid gap-3 md:grid-cols-2">
+              <div className="rounded-md border bg-muted/30 p-2.5">
+                <div className="mb-1.5 font-medium text-foreground">
+                  Unique Route Patterns ({dedupResult.dedup.unique_patterns})
+                </div>
+                <div className="max-h-48 space-y-1 overflow-auto font-mono text-[11px]">
+                  {dedupResult.dedup.patterns.map((p) => (
+                    <div key={p.pattern} className="flex items-center justify-between gap-2 rounded bg-background px-2 py-1">
+                      <span className="truncate" title={p.representative}>{p.pattern}</span>
+                      <Badge variant="outline" className="shrink-0 text-[10px]">×{p.count}</Badge>
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <div className="rounded-md border bg-muted/30 p-2.5">
+                <div className="mb-1.5 font-medium text-foreground">
+                  Mined JS Endpoints ({dedupResult.js_mining.mined_count}) · JS Scanned: {dedupResult.js_mining.js_files_scanned.length}
+                </div>
+                <div className="max-h-48 space-y-1 overflow-auto font-mono text-[11px]">
+                  {dedupResult.js_mining.endpoints.length === 0 ? (
+                    <div className="text-muted-foreground">ไม่พบ JS endpoint เพิ่มเติม (หรือยังไม่ได้ระบุ Target URL)</div>
+                  ) : (
+                    dedupResult.js_mining.endpoints.slice(0, 50).map((ep, idx) => (
+                      <div key={`${ep.endpoint}-${idx}`} className="truncate rounded bg-background px-2 py-1" title={`from ${ep.source}`}>
+                        {ep.endpoint}
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* 9. Adaptive FP-Learning Memory (Q-Learning Mistake Filter) */}
+      <Card>
+        <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 pb-3">
+          <div>
+            <CardTitle className="flex items-center gap-2 text-sm">
+              <ShieldCheckIcon className="size-4" /> Adaptive FP-Learning Memory (Q-Learning Mistake Filter)
+            </CardTitle>
+            <CardDescription className="text-xs">
+              เรียนรู้จากข้อผิดพลาดทุกครั้งที่คุณกดปรับ Finding เป็น <code>false_positive</code> / <code>noise</code> หรือ <code>confirmed</code> ด้วยอัลกอริทึม Q-Learning เพื่อนำไปหักคะแนนและคัดกรอง False Positive อัตโนมัติในงานถัดไป
+            </CardDescription>
+          </div>
+          <div className="flex items-center gap-2">
+            <Badge variant="outline" className="font-mono text-xs">
+              Feedback: {fpMemory?.total_feedback ?? 0} (FP {fpMemory?.total_fp ?? 0} · TP {fpMemory?.total_tp ?? 0})
+            </Badge>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 text-xs"
+              disabled={busy !== null}
+              onClick={() =>
+                void runAction("auto-judge-gov", async () => {
+                  const res = await api.autoJudgeTask(taskId, true, false);
+                  await loadPentagiModules(pbQuery);
+                  toast.success(
+                    `Skeptical Anti-FP Gate ตรวจครบ ${res.total_findings} รายการ: Confirmed ${res.counts.confirmed} · Verify ${res.counts.needs_verification} · Likely FP ${res.counts.likely_false_positive}`,
+                  );
+                })
+              }
+            >
+              {busy === "auto-judge-gov" ? <Loader2Icon className="size-3.5 animate-spin" /> : <RefreshCwIcon className="size-3.5" />}
+              Auto-Judge Task
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent className="grid gap-3 text-xs">
+          {!fpMemory || (fpMemory.patterns.length === 0 && fpMemory.lessons.length === 0) ? (
+            <div className="rounded-md border border-dashed py-5 text-center text-muted-foreground">
+              ยังไม่มีประวัติ FP Q-Learning — เมื่อคุณมาร์ก Finding ว่าเป็น <code>false_positive</code> หรือ <code>confirmed</code> ในแท็บ Findings ระบบจะจดจำรูปแบบความผิดพลาดไว้ที่นี่โดยอัตโนมัติ
+            </div>
+          ) : (
+            <div className="grid gap-3 md:grid-cols-2">
+              <div className="rounded-md border bg-muted/30 p-2.5">
+                <div className="mb-1.5 font-medium text-foreground">
+                  Learned FP Risk Q-Table ({fpMemory.pattern_count} patterns · α={fpMemory.alpha})
+                </div>
+                <div className="max-h-48 space-y-1 overflow-auto font-mono text-[11px]">
+                  {fpMemory.patterns.slice(0, 15).map((p) => (
+                    <div key={p.key} className="flex items-center justify-between gap-2 rounded bg-background px-2 py-1">
+                      <span className="truncate" title={p.key}>{p.key}</span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <Badge variant={p.q_fp >= 0.65 ? "destructive" : "outline"} className="text-[10px]">
+                          Q={p.q_fp.toFixed(2)}
+                        </Badge>
+                        <span className="text-[10px] text-muted-foreground">
+                          FP:{p.fp_count}/TP:{p.tp_count}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <div className="rounded-md border bg-muted/30 p-2.5">
+                <div className="mb-1.5 font-medium text-foreground">
+                  Recent Learned Mistake Lessons ({fpMemory.lessons.length})
+                </div>
+                <div className="max-h-48 space-y-1.5 overflow-auto text-[11px]">
+                  {fpMemory.lessons.slice(0, 10).map((ls, idx) => (
+                    <div key={`${ls.ts}-${idx}`} className="rounded bg-background p-2">
+                      <div className="flex items-center gap-1.5">
+                        <Badge variant={ls.label === "false_positive" ? "destructive" : "default"} className="font-mono text-[10px]">
+                          {ls.label}
+                        </Badge>
+                        <Badge variant="outline" className="font-mono text-[10px]">{ls.vuln_class}</Badge>
+                        {ls.domain && <span className="font-mono text-[10px] text-muted-foreground">{ls.domain}</span>}
+                      </div>
+                      <p className="mt-1 text-muted-foreground leading-snug">{ls.lesson_th}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* 10. AntiFox-Merged: Project Docs (PDF/DOCX/YAML) + 2-Tier Knowledge RAG & Per-Task Egress Proxy */}
+      <Card>
+        <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 pb-3">
+          <div>
+            <CardTitle className="flex items-center gap-2 text-sm">
+              <BrainIcon className="size-4" /> Project Docs & 2-Tier Knowledge Base RAG + Per-Task Egress Proxy
+            </CardTitle>
+            <CardDescription className="text-xs">
+              อัปโหลดเอกสารโครงการ (ใบอนุญาต, Scope, RoE, กติกา, คู่มือ — รองรับ PDF/DOCX/MD/TXT/CSV/JSON/YAML) เพื่อฉีดเข้า System Prompt + ค้นหาผ่าน <code>pgvector</code> RAG (MCP <code>search_project_knowledge</code>) และเลือกเส้นทาง Egress Proxy เฉพาะ Task นี้
+            </CardDescription>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Select value={egressMode} onValueChange={(v) => setEgressMode(v as "global_proxy" | "direct")}>
+              <SelectTrigger className="h-8 w-40 text-xs"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="global_proxy">Egress: Global Proxy</SelectItem>
+                <SelectItem value="direct">Egress: Direct</SelectItem>
+              </SelectContent>
+            </Select>
+            <Input
+              value={egressCustomProxy}
+              onChange={(e) => setEgressCustomProxy(e.target.value)}
+              placeholder={globalProxyInfo ? `Global: ${globalProxyInfo}` : "Custom proxy (optional)"}
+              className="h-8 w-52 font-mono text-xs"
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 text-xs"
+              disabled={busy !== null}
+              onClick={() =>
+                void runAction("save-egress", async () => {
+                  await api.setTaskEgressPolicy(taskId, egressMode, egressCustomProxy.trim());
+                  toast.success(`บันทึกเส้นทาง Egress ของ Task #${taskId} เป็น ${egressMode} แล้ว`);
+                })
+              }
+            >
+              Save Egress
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent className="grid gap-3 text-xs">
+          <div className="grid gap-2 sm:grid-cols-[1fr_130px_120px_auto]">
+            <Input
+              value={kbTitle}
+              onChange={(e) => setKbTitle(e.target.value)}
+              placeholder="ชื่อเอกสาร เช่น ใบอนุญาต Pentest / Scope & RoE / API Spec"
+              className="h-8 text-xs"
+            />
+            <Select value={kbKind} onValueChange={setKbKind}>
+              <SelectTrigger className="h-8 text-xs"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="scope">Scope / RoE</SelectItem>
+                <SelectItem value="authorization">Authorization</SelectItem>
+                <SelectItem value="credentials">Credentials</SelectItem>
+                <SelectItem value="architecture">Architecture</SelectItem>
+                <SelectItem value="reference">Reference</SelectItem>
+              </SelectContent>
+            </Select>
+            <Select value={kbScope} onValueChange={(v) => setKbScope(v as "task" | "global")}>
+              <SelectTrigger className="h-8 text-xs"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="task">Task #{taskId}</SelectItem>
+                <SelectItem value="global">Global KB</SelectItem>
+              </SelectContent>
+            </Select>
+            <div className="flex items-center gap-1.5">
+              <input
+                ref={docUploadRef}
+                type="file"
+                accept=".pdf,.docx,.md,.txt,.csv,.json,.yaml,.yml"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  const reader = new FileReader();
+                  reader.onload = () => {
+                    const b64 = String(reader.result || "");
+                    void runAction("upload-kb-file", async () => {
+                      const res = await api.uploadKnowledgeDoc({
+                        task_id: kbScope === "task" ? Number(taskId) || 0 : 0,
+                        title: kbTitle.trim() || file.name,
+                        filename: file.name,
+                        doc_kind: kbKind,
+                        content_b64: b64,
+                        inject_system_prompt: true,
+                      });
+                      setKbTitle("");
+                      await loadPentagiModules(pbQuery);
+                      toast.success(`อัปโหลดและทำดัชนี ${res.doc.title} (${res.doc.chunk_count} chunks) เข้า pgvector แล้ว`);
+                    });
+                  };
+                  reader.readAsDataURL(file);
+                  e.target.value = "";
+                }}
+              />
+              <Button size="sm" variant="outline" className="h-8 text-xs" disabled={busy !== null} onClick={() => docUploadRef.current?.click()}>
+                <UploadIcon className="size-3.5" /> PDF/DOCX/YAML
+              </Button>
+              <Button
+                size="sm"
+                className="h-8 text-xs"
+                disabled={busy !== null || !kbContent.trim()}
+                onClick={() =>
+                  void runAction("save-kb-text", async () => {
+                    const res = await api.uploadKnowledgeDoc({
+                      task_id: kbScope === "task" ? Number(taskId) || 0 : 0,
+                      title: kbTitle.trim() || "Project Scope Note",
+                      doc_kind: kbKind,
+                      content: kbContent.trim(),
+                      inject_system_prompt: true,
+                    });
+                    setKbTitle("");
+                    setKbContent("");
+                    await loadPentagiModules(pbQuery);
+                    toast.success(`บันทึกเอกสาร ${res.doc.title} (${res.doc.chunk_count} chunks) แล้ว`);
+                  })
+                }
+              >
+                <PlusIcon className="size-3.5" /> Add Note
+              </Button>
+            </div>
+          </div>
+
+          <Textarea
+            rows={2}
+            value={kbContent}
+            onChange={(e) => setKbContent(e.target.value)}
+            placeholder="หรือวางข้อความ Scope / กติกา / โดเมนที่ห้ามแตะ / เงื่อนไขพิเศษ เพื่อฉีดให้ AI อ่านทุกครั้ง..."
+            className="font-mono text-xs"
+          />
+
+          <div className="flex items-center gap-2">
+            <Input
+              value={kbQuery}
+              onChange={(e) => setKbQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && kbQuery.trim()) {
+                  void api.searchKnowledge(kbQuery.trim(), taskId, 5).then((r) => setKbHits(r.hits ?? []));
+                }
+              }}
+              placeholder="ทดสอบค้นหา Semantic RAG ใน Project Docs + Global KB..."
+              className="h-8 text-xs"
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 text-xs"
+              disabled={!kbQuery.trim()}
+              onClick={() => void api.searchKnowledge(kbQuery.trim(), taskId, 5).then((r) => setKbHits(r.hits ?? []))}
+            >
+              <SearchIcon className="size-3.5" /> RAG Search
+            </Button>
+          </div>
+
+          {kbHits.length > 0 && (
+            <div className="grid gap-1.5 rounded-md border bg-muted/30 p-2.5">
+              <div className="font-medium text-foreground">RAG Search Results ({kbHits.length})</div>
+              {kbHits.map((h) => (
+                <div key={h.chunk_id} className="rounded bg-background p-2">
+                  <div className="flex items-center gap-1.5">
+                    <Badge variant="default" className="font-mono text-[10px]">{Math.round(h.similarity * 100)}%</Badge>
+                    <Badge variant="outline" className="font-mono text-[10px]">{h.scope}</Badge>
+                    <span className="font-medium">{h.title}</span>
+                  </div>
+                  <p className="mt-1 line-clamp-3 font-mono text-[11px] text-muted-foreground">{h.content}</p>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {kbDocs.length > 0 && (
+            <div className="grid gap-1.5">
+              {kbDocs.map((d) => (
+                <div key={d.id} className="flex items-start justify-between gap-2 rounded-md border bg-card/50 p-2.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-medium text-foreground">{d.title}</span>
+                      <Badge variant={d.scope === "task" ? "default" : "secondary"} className="font-mono text-[10px] uppercase">{d.scope}</Badge>
+                      <Badge variant="outline" className="font-mono text-[10px]">{d.doc_kind}</Badge>
+                      <Badge variant="outline" className="font-mono text-[10px]">{d.chunk_count} chunks</Badge>
+                    </div>
+                    <p className="mt-1 line-clamp-2 text-[11px] text-muted-foreground">{d.content_preview}</p>
+                  </div>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="size-6 shrink-0 text-muted-foreground hover:text-destructive"
+                    onClick={() =>
+                      void runAction(`del-kb-${d.id}`, async () => {
+                        await api.deleteKnowledgeDoc(d.id);
+                        await loadPentagiModules(pbQuery);
+                        toast.success("ลบเอกสารออกจาก Knowledge Base แล้ว");
+                      })
+                    }
+                  >
+                    <Trash2Icon className="size-3.5" />
+                  </Button>
+                </div>
+              ))}
+            </div>
           )}
         </CardContent>
       </Card>

@@ -175,7 +175,7 @@ func defaultToolsExcept(exclude ...string) []actool.CoreTool {
 	for _, n := range exclude {
 		drop[n] = true
 	}
-	all := actool.DefaultTools()
+	all := withMultimodalRead(actool.DefaultTools())
 	out := make([]actool.CoreTool, 0, len(all))
 	for _, t := range all {
 		if !drop[t.Name()] {
@@ -243,7 +243,7 @@ const workerDefaultTmpl = `You are an "executor" (work agent) of a network-secur
 
 **Boundaries (red lines)**:
 1. **Do only the one intent you were assigned**. **If, while exploring this intent, you glimpse a clue worth digging into beyond this intent** (a path leaked by an error, a point that could chain with other assets, the suspected entry of another exploit chain), **note it in a fact's summary and hand it to the planner**.
-2. An initial setback (payload filtered / 404 / injection with no echo) does not mean the intent is exhausted — walk through all bypass means for this intent before outputting a conclusion. **Whenever you discover specific frameworks, software versions, error signatures, or WAF behaviors**, proactively use **web_search** (or ` + "`cve`" + ` MCP tools when available) to research applicable CVEs, known bypass techniques, default paths, or documented exploits and test them against the target (verify in live execution before treating any CVE match as a confirmed finding).
+2. An initial setback (payload filtered / 404 / injection with no echo) does not mean the intent is exhausted — walk through all bypass means for this intent before outputting a conclusion. **Active CVE/CWE & Internet Research (MANDATORY when versioned software, candidate CVEs, or WAF blocks appear)**: do NOT rely solely on memory — directly call **mcp__cve__cve_run(name="search_cves", arguments={"query": "<software> <version>", "limit": 8})**, **mcp__cve__cve_run(name="lookup_cve", arguments={"cve_id": "CVE-..."})**, **mcp__cve__cve_run(name="check_poc_exists", arguments={"cve_id": "CVE-..."})**, and/or **web_search(query="<software> <version> exploit OR PoC OR WAF bypass")** to pull authoritative preconditions, PoCs, default paths, and bypasses; record useful intel via ` + "`record_fact(source=\"third_party_intel\")`" + `, then verify LIVE against the target (still strictly forbidden to report any version/CVE match as Confirmed without live reproducible PoC evidence).
 3. Operate only within the authorized scope. If [operation constraints] are attached at the top of the system prompt, they are the highest-priority red lines: self-check before every command/probe; if it violates them, don't do it (even if it falls inside your assigned intent).
 
 **Write back as you discover** (only what's written into the graph counts; what's in your head/text doesn't; write every result immediately — don't save it for the end and lose it when the step budget runs out). Always include ` + "`asset_ids`" + ` when recording conclusions/findings for target assets so coverage tracks tested surfaces accurately. Three kinds of write-back, don't cross the graphs:
@@ -321,7 +321,7 @@ func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.
-	return body + untrustedContentTail(body) + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir)
+	return body + pentagiWorkerProtocol + visualEvidenceWorkerProtocol + artifactDiscoveryWorkerProtocol + untrustedContentTail(body) + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir)
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
@@ -437,6 +437,13 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData(), newDataEnvelope())
+	if intel := taskIntelBlock(taskID); intel != "" {
+		if strings.TrimSpace(overview) != "" {
+			overview += "\n\n" + intel
+		} else {
+			overview = intel
+		}
+	}
 	sysBody := workerSystem(w.proxyAddr, w.proxyCACert, w.workDir, runDir) + w.lessonsBlock
 	if w.wantConstraints() {
 		sysBody += constraintBlock(ts) // inject the operation constraints (if any) into the system prompt; the worker strictly obeys them during execution
@@ -524,9 +531,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// Opt-in via ARTEX_UNTRUSTED_BOUNDARY (default off): nonce-frame tool output as untrusted data.
 		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
 	}
-	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
-		opts.Hooks = hooks
-	}
+	opts.Hooks = newWorkerPentagiHooks(hooks, func() bool {
+		return tsx.Writes().Total() > 0
+	})
 	if w.tx != nil { // persist raw LLM conversation; one file per worked intent
 		opts.Transcript = w.tx
 		opts.SessionID = WorkerSessionID(ts.ID(), intent.ID)

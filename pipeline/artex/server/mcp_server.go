@@ -211,7 +211,10 @@ func (s *Server) mcpTaskToolSet(taskID int64) (*agent.ToolSet, *Task, error) {
 		tsx.SetNotify(t.Notify)
 		tsx.SetNotifyGoal(t.NotifyGoal)
 		tsx.SetNotifyHint(t.NotifyHint)
-		tsx.SetNotifyFinding(func(int64, string) { t.Notify() })
+		tsx.SetNotifyFinding(func(fid int64, _ string) {
+			t.Notify()
+			s.notifyAutoSkepticalJudge(taskID, fid)
+		})
 	}
 	return tsx, t, nil
 }
@@ -1149,6 +1152,70 @@ func (s *Server) mcpToolCatalog() []mcpToolEntry {
 			inputSchema: cloneSchemaMap(s.toolSandboxManage().InputSchema()),
 			call: func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 				return s.toolSandboxManage().Call(ctx, in, nil)
+			},
+		},
+		{
+			name:        "web_dedup_and_mine_js",
+			description: s.toolWebDedupAndMineJS().Description(),
+			inputSchema: cloneSchemaMap(s.toolWebDedupAndMineJS().InputSchema()),
+			call: func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+				return s.toolWebDedupAndMineJS().Call(ctx, in, nil)
+			},
+		},
+		{
+			name:        "skeptical_judge_finding",
+			description: s.toolSkepticalJudgeFinding().Description(),
+			inputSchema: cloneSchemaMap(s.toolSkepticalJudgeFinding().InputSchema()),
+			call: func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+				return s.toolSkepticalJudgeFinding().Call(ctx, in, nil)
+			},
+		},
+		{
+			name:        "get_task_auth_context",
+			description: s.toolGetTaskAuthContext().Description(),
+			inputSchema: cloneSchemaMap(s.toolGetTaskAuthContext().InputSchema()),
+			call: func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+				return s.toolGetTaskAuthContext().Call(ctx, in, nil)
+			},
+		},
+		{
+			name:        "search_project_knowledge",
+			description: s.toolSearchProjectKnowledge().Description(),
+			inputSchema: cloneSchemaMap(s.toolSearchProjectKnowledge().InputSchema()),
+			call: func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+				return s.toolSearchProjectKnowledge().Call(ctx, in, nil)
+			},
+		},
+		{
+			name:        "capture_evidence_screenshot",
+			description: s.toolCaptureEvidenceScreenshot().Description(),
+			inputSchema: cloneSchemaMap(s.toolCaptureEvidenceScreenshot().InputSchema()),
+			call: func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+				return s.toolCaptureEvidenceScreenshot().Call(ctx, in, nil)
+			},
+		},
+		{
+			name:        "search_exploits_and_web",
+			description: s.toolSearchExploitsAndWeb().Description(),
+			inputSchema: cloneSchemaMap(s.toolSearchExploitsAndWeb().InputSchema()),
+			call: func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+				return s.toolSearchExploitsAndWeb().Call(ctx, in, nil)
+			},
+		},
+		{
+			name:        "get_compliance_checklist",
+			description: s.toolGetComplianceChecklist().Description(),
+			inputSchema: cloneSchemaMap(s.toolGetComplianceChecklist().InputSchema()),
+			call: func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+				return s.toolGetComplianceChecklist().Call(ctx, in, nil)
+			},
+		},
+		{
+			name:        "update_checklist_item",
+			description: s.toolUpdateComplianceChecklist().Description(),
+			inputSchema: cloneSchemaMap(s.toolUpdateComplianceChecklist().InputSchema()),
+			call: func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+				return s.toolUpdateComplianceChecklist().Call(ctx, in, nil)
 			},
 		},
 	}
