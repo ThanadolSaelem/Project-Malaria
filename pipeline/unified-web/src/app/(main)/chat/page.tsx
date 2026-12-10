@@ -8,6 +8,7 @@ import {
   Bot,
   ChevronDownIcon,
   ChevronRightIcon,
+  ClockIcon,
   DownloadIcon,
   FileTextIcon,
   FolderOpenIcon,
@@ -157,12 +158,21 @@ function LiveBadge() {
   );
 }
 
-// Composer is the shared bottom input (textarea grows to a cap, Enter sends,
-// Shift+Enter newlines) — the same affordance across DraftChat and ChatView.
+interface QueuedChatMessage {
+  id: number;
+  text: string;
+  attachments: ChatAttachment[];
+  createdAt: number;
+  urgent?: boolean;
+}
+
+// Composer is the shared bottom input (textarea grows to a cap, Enter sends or
+// queues while running, Shift+Enter newlines, Alt+Enter interrupts & sends now).
 function Composer({
   value,
   onChange,
   onSend,
+  onSendImmediate,
   disabled,
   placeholder,
   leftSlot,
@@ -176,10 +186,19 @@ function Composer({
   onRemoveAttachment,
   uploading,
   allowBtw,
+  queuedMessages,
+  onSendQueuedNow,
+  onEditQueued,
+  onRemoveQueued,
+  onClearQueue,
+  interrupting,
+  queuePaused,
+  onResumeQueue,
 }: {
   value: string;
   onChange: (v: string) => void;
   onSend: () => void;
+  onSendImmediate?: () => void;
   disabled: boolean;
   placeholder: string;
   leftSlot?: React.ReactNode;
@@ -194,6 +213,14 @@ function Composer({
   onRemoveAttachment?: (path: string) => void;
   uploading?: boolean;
   allowBtw?: boolean;
+  queuedMessages?: QueuedChatMessage[];
+  onSendQueuedNow?: (id: number) => void;
+  onEditQueued?: (id: number) => void;
+  onRemoveQueued?: (id: number) => void;
+  onClearQueue?: () => void;
+  interrupting?: boolean;
+  queuePaused?: boolean;
+  onResumeQueue?: () => void;
 }) {
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const folderInputRef = React.useRef<HTMLInputElement>(null);
@@ -337,13 +364,171 @@ function Composer({
     }
   }
 
+  const queue = queuedMessages ?? [];
+  const hasDraft = Boolean(value.trim() || atts.length > 0);
+  const canQueueWhileRunning = Boolean(running && onSendImmediate);
+
   function onKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    // ArrowUp on an empty composer pops the last queued prompt back for quick editing (Qwen UX).
+    if (
+      e.key === "ArrowUp" &&
+      !value &&
+      queue.length > 0 &&
+      onEditQueued &&
+      e.currentTarget.selectionStart === 0 &&
+      e.currentTarget.selectionEnd === 0
+    ) {
+      e.preventDefault();
+      onEditQueued(queue[queue.length - 1].id);
+      return;
+    }
+    // Alt+Enter while running interrupts and sends immediately.
+    if (e.key === "Enter" && e.altKey && !e.shiftKey && running && onSendImmediate && hasDraft && !(allowBtw && isBtwCommand(value))) {
+      e.preventDefault();
+      onSendImmediate();
+      return;
+    }
     if (!shouldSubmitOnKey(e, sendMode)) return;
     e.preventDefault();
     onSend();
   }
   return (
-    <div className="shrink-0 border-t p-3">
+    <div className="shrink-0 border-t bg-background/80 p-3 backdrop-blur-sm">
+      {queue.length > 0 && (
+        <div className="mb-2.5 overflow-hidden rounded-xl border border-border/80 bg-muted/35 shadow-xs">
+          <div className="flex items-center justify-between gap-2 border-b border-border/60 bg-muted/50 px-3 py-1.5 text-[11px]">
+            <div className="flex items-center gap-1.5 font-medium text-foreground/90">
+              {interrupting ? (
+                <Loader2Icon className="size-3.5 animate-spin text-amber-500" />
+              ) : (
+                <ClockIcon className="size-3.5 text-primary" />
+              )}
+              <span>
+                {interrupting
+                  ? "กำลังหยุดรอบปัจจุบันเพื่อส่งข้อความทันที…"
+                  : queuePaused
+                    ? `Queue paused (${queue.length})`
+                    : `Queued messages (${queue.length})`}
+              </span>
+              {!interrupting && !queuePaused && running && (
+                <span className="hidden text-muted-foreground font-normal sm:inline">
+                  · ส่งต่ออัตโนมัติเมื่อ Agent ทำงานเสร็จ
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              {queuePaused && !running && onResumeQueue && (
+                <button
+                  type="button"
+                  onClick={onResumeQueue}
+                  className="text-[11px] font-medium text-primary transition-colors hover:underline"
+                >
+                  Resume queue
+                </button>
+              )}
+              {queue.length > 1 && onClearQueue && (
+                <button
+                  type="button"
+                  onClick={onClearQueue}
+                  className="text-[11px] text-muted-foreground transition-colors hover:text-destructive"
+                >
+                  Clear all
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="divide-y divide-border/50 max-h-40 overflow-y-auto">
+            {queue.map((item, idx) => (
+              <div
+                key={item.id}
+                className={cn(
+                  "group flex items-start gap-2 px-3 py-2 text-xs transition-colors hover:bg-muted/60",
+                  item.urgent && "bg-amber-500/10",
+                )}
+              >
+                <span
+                  className={cn(
+                    "mt-0.5 inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-medium",
+                    item.urgent
+                      ? "bg-amber-500/20 text-amber-600 dark:text-amber-400"
+                      : "bg-background/80 text-muted-foreground border border-border/60",
+                  )}
+                >
+                  {item.urgent ? (
+                    <>
+                      <ZapIcon className="size-2.5" />
+                      Next
+                    </>
+                  ) : (
+                    `#${idx + 1}`
+                  )}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p
+                    className="line-clamp-2 break-words text-foreground/90 leading-snug"
+                    title={item.text || `${item.attachments.length} attachment(s)`}
+                  >
+                    {item.text || <span className="italic text-muted-foreground">(แนบไฟล์อย่างเดียว)</span>}
+                  </p>
+                  {item.attachments.length > 0 && (
+                    <div className="mt-1 flex flex-wrap gap-1">
+                      {item.attachments.map((att) => (
+                        <span
+                          key={att.path}
+                          className="inline-flex items-center gap-1 rounded bg-background/80 px-1.5 py-0.5 text-[10px] text-muted-foreground border border-border/50"
+                        >
+                          <PaperclipIcon className="size-2.5" />
+                          <span className="max-w-[140px] truncate">{att.name}</span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {onSendQueuedNow && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={interrupting && item.urgent}
+                      onClick={() => onSendQueuedNow(item.id)}
+                      title="หยุดรอบปัจจุบันแล้วส่งข้อความนี้ทันที (Send immediately)"
+                      className="h-6 gap-1 rounded-md px-2 text-[11px] font-medium text-amber-600 hover:bg-amber-500/15 hover:text-amber-700 dark:text-amber-400 dark:hover:text-amber-300"
+                    >
+                      <ZapIcon className="size-3" />
+                      <span className="hidden sm:inline">Send now</span>
+                    </Button>
+                  )}
+                  {onEditQueued && (
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      onClick={() => onEditQueued(item.id)}
+                      title="ดึงกลับไปแก้ไข (Edit)"
+                      className="size-6 text-muted-foreground hover:text-foreground"
+                    >
+                      <PencilIcon className="size-3" />
+                    </Button>
+                  )}
+                  {onRemoveQueued && (
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      onClick={() => onRemoveQueued(item.id)}
+                      title="ลบออกจากคิว (Remove)"
+                      className="size-6 text-muted-foreground hover:text-destructive"
+                    >
+                      <XIcon className="size-3" />
+                    </Button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       {atts.length > 0 && (
         <div className="mb-2 flex flex-wrap gap-1.5">
           {atts.map((a) => (
@@ -740,18 +925,42 @@ function Composer({
           rows={1}
           placeholder={placeholder}
           value={value}
-          disabled={disabled && !(running && allowBtw)}
+          disabled={disabled && !canQueueWhileRunning && !(running && allowBtw)}
           onValueChange={onChange}
           onKeyDown={onKeyDown}
         />
-        {running && allowBtw && isBtwCommand(value) && (
+        {running && allowBtw && isBtwCommand(value) ? (
           <Button size="icon" onClick={onSend} aria-label="Send side question" title="Send side question">
             <ArrowUpIcon />
           </Button>
-        )}
+        ) : running && onSendImmediate && hasDraft ? (
+          <div className="flex shrink-0 items-center gap-1">
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              onClick={onSend}
+              title="เข้าคิวส่งอัตโนมัติเมื่อ Agent ทำงานเสร็จ (Enter)"
+              className="h-9 gap-1.5 rounded-lg px-2.5 text-xs font-medium"
+            >
+              <ClockIcon className="size-3.5" />
+              <span className="hidden sm:inline">Queue</span>
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              onClick={onSendImmediate}
+              disabled={interrupting}
+              title="หยุดรอบปัจจุบันแล้วส่งข้อความนี้ทันที (Alt+Enter)"
+              className="h-9 gap-1.5 rounded-lg bg-amber-600 px-2.5 text-xs font-medium text-white hover:bg-amber-700 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400"
+            >
+              {interrupting ? <Loader2Icon className="size-3.5 animate-spin" /> : <ZapIcon className="size-3.5" />}
+              <span className="hidden sm:inline">Send now</span>
+            </Button>
+          </div>
+        ) : null}
         {running ? (
-          // while a run is in flight the send button becomes a stop button —
-          // aborts just this session (the trigger queue keeps going).
+          // while a run is in flight keep a crisp stop button right beside queue/send-now.
           <Button size="icon" variant="destructive" onClick={onStop} disabled={stopDisabled} title="Stop this run">
             <Square className="size-3.5 fill-current" />
           </Button>
@@ -759,7 +968,7 @@ function Composer({
           <Button
             size="icon"
             onClick={onSend}
-            disabled={disabled || (!value.trim() && atts.length === 0)}
+            disabled={disabled || !hasDraft}
             title="Send message"
             aria-label="Send message"
           >
@@ -1285,6 +1494,15 @@ function ChatView({
   const [input, setInput] = React.useState(initial?.input ?? "");
   const [sending, setSending] = React.useState(false);
   const [stopping, setStopping] = React.useState(false);
+  const [queuedMessages, setQueuedMessages] = React.useState<QueuedChatMessage[]>([]);
+  const [interrupting, setInterrupting] = React.useState(false);
+  const [queuePaused, setQueuePaused] = React.useState(false);
+  const interruptingRef = React.useRef(false);
+  const drainingRef = React.useRef(false);
+  const activeConvIdRef = React.useRef(conv.id);
+  activeConvIdRef.current = conv.id;
+  const dispatchedIdsRef = React.useRef<Set<number>>(new Set());
+  const nextQueueIdRef = React.useRef(1);
   // Upload method 1: already-uploaded attachments (stored under sessions/conv-<id>/uploads/) are sent with the next message.
   const [attachments, setAttachments] = React.useState<ChatAttachment[]>(initial?.attachments ?? []);
   const [uploading, setUploading] = React.useState(false);
@@ -1318,6 +1536,47 @@ function ChatView({
     }
     return null;
   }, [messages]);
+
+  React.useEffect(() => {
+    interruptingRef.current = interrupting;
+  }, [interrupting]);
+
+  // Restore/persist queued messages per conversation in sessionStorage so switching
+  // threads or refreshing the page never drops pending follow-up prompts.
+  React.useEffect(() => {
+    setInterrupting(false);
+    setQueuePaused(false);
+    drainingRef.current = false;
+    dispatchedIdsRef.current.clear();
+    try {
+      const raw = window.sessionStorage.getItem(`malaria_chat_queue_v1_${conv.id}`);
+      if (raw) {
+        const parsed = JSON.parse(raw) as QueuedChatMessage[];
+        if (Array.isArray(parsed)) {
+          const maxId = parsed.reduce((m, item) => Math.max(m, Number(item.id) || 0), 0);
+          nextQueueIdRef.current = Math.max(nextQueueIdRef.current, maxId + 1);
+          setQueuedMessages(parsed.map((item) => ({ ...item, urgent: false })));
+          return;
+        }
+      }
+    } catch {
+      /* ignore storage errors */
+    }
+    setQueuedMessages([]);
+  }, [conv.id]);
+
+  React.useEffect(() => {
+    try {
+      const key = `malaria_chat_queue_v1_${conv.id}`;
+      if (queuedMessages.length === 0) {
+        window.sessionStorage.removeItem(key);
+      } else {
+        window.sessionStorage.setItem(key, JSON.stringify(queuedMessages));
+      }
+    } catch {
+      /* ignore storage errors */
+    }
+  }, [conv.id, queuedMessages]);
 
   // reset + load whenever the selected conversation changes. Load only the LATEST
   // page on open — a long thread's final answer sits at the very end, so the newest
@@ -1382,7 +1641,8 @@ function ChatView({
         /* transient — keep polling */
       } finally {
         // Slow responses must not overlap another poll with the same cursor.
-        if (live && keepPolling) timer = setTimeout(() => void tick(), 1000);
+        // Poll faster (250ms) when waiting for a cancelled turn to unwind for "Send now".
+        if (live && keepPolling) timer = setTimeout(() => void tick(), interruptingRef.current ? 250 : 1000);
       }
     };
     void tick();
@@ -1390,7 +1650,7 @@ function ChatView({
       live = false;
       clearTimeout(timer);
     };
-  }, [running, conv.id, onTitleMaybeChanged]);
+  }, [running, interrupting, conv.id, onTitleMaybeChanged]);
 
   const loadFocusPage = React.useCallback((before: number) => api.conversationHistory(conv.id, before, HISTORY_PAGE), [conv.id]);
   const mergeFocusPage = React.useCallback((page: { items: Activity[]; hasMore: boolean }) => {
@@ -1535,34 +1795,178 @@ function ChatView({
     }
   }
 
+  const dispatchConversationMessage = React.useCallback(
+    async (msg: string, atts: ChatAttachment[], max409Retries = 0): Promise<boolean> => {
+      setSending(true);
+      try {
+        for (let attempt = 0; attempt <= max409Retries; attempt++) {
+          try {
+            await api.sendConversationMessage(conv.id, msg, atts.length ? atts : undefined);
+            // The live loop pulls the persisted human turn immediately. Sharing that
+            // fetch avoids racing a separate post-send request against the poller.
+            setRunning(true);
+            return true;
+          } catch (e) {
+            const errMsg = (e as Error).message || "";
+            const is409 = errMsg.includes("409") || errMsg.toLowerCase().includes("still processing");
+            if (is409 && attempt < max409Retries) {
+              await new Promise((r) => setTimeout(r, 350));
+              continue;
+            }
+            throw e;
+          }
+        }
+        return false;
+      } finally {
+        setSending(false);
+      }
+    },
+    [conv.id],
+  );
+
+  // Auto-drain the head of the queue whenever the agent becomes idle.
+  // NOTE: Do NOT gate post-await cleanup on an effect-local `cancelled` flag, because
+  // `dispatchConversationMessage` flips `sending` -> true and re-runs this effect's
+  // cleanup while the POST is still in flight; instead guard with `activeConvIdRef`
+  // + `dispatchedIdsRef` so each queued message is guaranteed at-most-once delivery.
+  React.useEffect(() => {
+    if (running || sending || !historyLoaded || queuePaused || queuedMessages.length === 0) return;
+    if (drainingRef.current) return;
+    const head = queuedMessages[0];
+    if (dispatchedIdsRef.current.has(head.id)) {
+      setQueuedMessages((prev) => prev.filter((item) => item.id !== head.id));
+      return;
+    }
+    const targetConvId = conv.id;
+    drainingRef.current = true;
+    dispatchedIdsRef.current.add(head.id);
+    // Remove from the visible queue immediately as soon as dispatch begins, and
+    // restore + pause only if the HTTP send truly fails.
+    setQueuedMessages((prev) => prev.filter((item) => item.id !== head.id));
+    void (async () => {
+      try {
+        await dispatchConversationMessage(head.text, head.attachments, 10);
+        if (activeConvIdRef.current === targetConvId) {
+          setInterrupting(false);
+        }
+      } catch (e) {
+        dispatchedIdsRef.current.delete(head.id);
+        if (activeConvIdRef.current === targetConvId) {
+          setInterrupting(false);
+          setQueuePaused(true);
+          setQueuedMessages((prev) => (prev.some((x) => x.id === head.id) ? prev : [{ ...head, urgent: false }, ...prev]));
+          toast.error("Queued send failed: " + (e as Error).message);
+        }
+      } finally {
+        drainingRef.current = false;
+      }
+    })();
+  }, [running, sending, historyLoaded, queuePaused, queuedMessages, conv.id, dispatchConversationMessage]);
+
   async function send() {
     const msg = input.trim();
     const atts = attachments;
     if (side.handleCommand(msg, () => setInput(""))) return;
-    if ((!msg && atts.length === 0) || sending || running) return;
-    setSending(true);
+    if (!msg && atts.length === 0) return;
+    if (running || sending) {
+      const id = nextQueueIdRef.current++;
+      setQueuedMessages((prev) => [...prev, { id, text: msg, attachments: atts, createdAt: Date.now() }]);
+      setQueuePaused(false);
+      setInput("");
+      setAttachments([]);
+      return;
+    }
     setInput("");
     setAttachments([]);
     try {
-      await api.sendConversationMessage(conv.id, msg, atts.length ? atts : undefined);
-      // The live loop pulls the persisted human turn immediately. Sharing that
-      // fetch avoids racing a separate post-send request against the poller.
-      setRunning(true);
+      await dispatchConversationMessage(msg, atts, 0);
     } catch (e) {
       toast.error("Send failed: " + (e as Error).message);
       setInput(msg); // restore so the user doesn't lose their text
       setAttachments(atts); // and their attachments
-    } finally {
-      setSending(false);
     }
   }
 
-  // stop aborts the in-flight run for this conversation. running flips to false on
-  // the next 1s poll once the backend unwinds the agent; the trigger queue is not
-  // affected — the agent's next queued fire still starts.
+  async function sendImmediate() {
+    const msg = input.trim();
+    const atts = attachments;
+    if (side.handleCommand(msg, () => setInput(""))) return;
+    if (!msg && atts.length === 0) return;
+    if (!running && !sending) {
+      await send();
+      return;
+    }
+    const id = nextQueueIdRef.current++;
+    const urgentItem: QueuedChatMessage = { id, text: msg, attachments: atts, createdAt: Date.now(), urgent: true };
+    setQueuedMessages((prev) => [urgentItem, ...prev.map((x) => ({ ...x, urgent: false }))]);
+    setQueuePaused(false);
+    setInterrupting(true);
+    setInput("");
+    setAttachments([]);
+    try {
+      await api.stopConversation(conv.id);
+    } catch (e) {
+      // If the turn already finished just before stop landed, the auto-drain effect will send it.
+      const m = (e as Error).message || "";
+      if (!m.includes("404") && !m.toLowerCase().includes("not running")) {
+        toast.error("Stop before immediate send failed: " + m);
+      }
+    }
+  }
+
+  async function sendQueuedNow(id: number) {
+    setQueuedMessages((prev) => {
+      const target = prev.find((x) => x.id === id);
+      if (!target) return prev;
+      const rest = prev.filter((x) => x.id !== id).map((x) => ({ ...x, urgent: false }));
+      return [{ ...target, urgent: true }, ...rest];
+    });
+    setQueuePaused(false);
+    if (running) {
+      setInterrupting(true);
+      try {
+        await api.stopConversation(conv.id);
+      } catch (e) {
+        const m = (e as Error).message || "";
+        if (!m.includes("404") && !m.toLowerCase().includes("not running")) {
+          toast.error("Stop failed: " + m);
+        }
+      }
+    }
+  }
+
+  function editQueued(id: number) {
+    const target = queuedMessages.find((x) => x.id === id);
+    if (!target) return;
+    setQueuedMessages((prev) => prev.filter((x) => x.id !== id));
+    setInput((prev) => (prev.trim() ? `${target.text}\n${prev}` : target.text));
+    if (target.attachments.length > 0) {
+      setAttachments((prev) => {
+        const seen = new Set(prev.map((a) => a.path));
+        return [...prev, ...target.attachments.filter((a) => !seen.has(a.path))];
+      });
+    }
+  }
+
+  function removeQueued(id: number) {
+    setQueuedMessages((prev) => prev.filter((x) => x.id !== id));
+  }
+
+  function clearQueue() {
+    setQueuedMessages([]);
+    setInterrupting(false);
+    setQueuePaused(false);
+  }
+
+  // stop aborts the in-flight run for this conversation. If messages are queued,
+  // pause auto-drain so manual Stop doesn't immediately fire the next queued prompt.
   async function stop() {
     if (stopping) return;
     setStopping(true);
+    setInterrupting(false);
+    if (queuedMessages.length > 0) {
+      setQueuePaused(true);
+    }
     try {
       await api.stopConversation(conv.id);
     } catch (e) {
@@ -1629,9 +2033,14 @@ function ChatView({
         value={input}
         onChange={setInput}
         onSend={send}
+        onSendImmediate={sendImmediate}
         disabled={running || sending}
         allowBtw
-        placeholder={running ? "Agent is replying; type /btw to ask a side question…" : "พิมพ์คำสั่ง, @ อ้างอิงข้อมูล, หรือแนบโฟลเดอร์/Shared Workspace (Enter เพื่อส่ง)"}
+        placeholder={
+          running
+            ? "Agent กำลังทำงาน — พิมพ์เพื่อเข้าคิว (Enter), ส่งทันที (Alt+Enter), หรือ /btw ถามแทรก…"
+            : "พิมพ์คำสั่ง, @ อ้างอิงข้อมูล, หรือแนบโฟลเดอร์/Shared Workspace (Enter เพื่อส่ง)"
+        }
         running={running}
         onStop={stop}
         stopDisabled={stopping}
@@ -1641,6 +2050,14 @@ function ChatView({
         onAttachWorkspace={attachWorkspace}
         onRemoveAttachment={(path) => setAttachments((p) => p.filter((x) => x.path !== path))}
         uploading={uploading}
+        queuedMessages={queuedMessages}
+        onSendQueuedNow={sendQueuedNow}
+        onEditQueued={editQueued}
+        onRemoveQueued={removeQueued}
+        onClearQueue={clearQueue}
+        interrupting={interrupting}
+        queuePaused={queuePaused}
+        onResumeQueue={() => setQueuePaused(false)}
       />
       <LLMProfileRow
         profiles={profiles}
