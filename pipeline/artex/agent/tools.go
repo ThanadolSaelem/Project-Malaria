@@ -12,6 +12,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/toon"
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -1074,9 +1075,9 @@ func (t *ToolSet) listFindings() actool.CoreTool {
 						"id":                  f.ID,
 						"finding_id":          f.ID,
 						"vulnclass":           f.VulnClass,
-						"name":                f.Name,
+						"name":                toon.Clip(f.Name, 100),
 						"severity":            f.Severity,
-						"summary":             f.Summary,
+						"summary":             toon.Clip(f.Summary, 240),
 						"status":              f.Status,
 						"verification_status": f.VerificationStatus,
 						"traffic_count":       f.TrafficCount,
@@ -1090,7 +1091,12 @@ func (t *ToolSet) listFindings() actool.CoreTool {
 					}
 					out = append(out, m)
 				}
-				return jsonResult(out)
+				cols := []string{
+					"id", "finding_id", "finding_node_id", "task_id", "severity",
+					"vulnclass", "name", "status", "verification_status", "traffic_count", "asset_ids", "summary",
+				}
+				tbl := toon.CompactTable("findings", cols, out, "id", "severity", "summary")
+				return actool.Text(toon.Encode([]toon.KV{{Key: "count", Value: len(out)}}, tbl)), nil
 			}
 			f, _ := t.ts.ListByKindWithSources(db.KindFinding, 500)
 			if err := t.ts.PopulateFindingTrafficIDs(f); err != nil {
@@ -1104,6 +1110,9 @@ func (t *ToolSet) listFindings() actool.CoreTool {
 			out := make([]map[string]any, 0, len(f))
 			for _, n := range f {
 				m := compactFinding(n)
+				if s, ok := m["summary"].(string); ok {
+					m["summary"] = toon.Clip(s, 240)
+				}
 				if n.FindingID > 0 {
 					m["finding_id"], m["finding_node_id"], m["traffic_count"] = n.FindingID, n.ID, n.TrafficCount
 				}
@@ -1117,7 +1126,12 @@ func (t *ToolSet) listFindings() actool.CoreTool {
 				}
 				out = append(out, m)
 			}
-			return jsonResult(out)
+			cols := []string{
+				"id", "finding_id", "finding_node_id", "task_id", "intent_id",
+				"severity", "vulnclass", "state", "traffic_count", "inherited", "source_task_id", "summary",
+			}
+			tbl := toon.CompactTable("findings", cols, out, "id", "severity", "summary")
+			return actool.Text(toon.Encode([]toon.KV{{Key: "count", Value: len(out)}}, tbl)), nil
 		})
 }
 

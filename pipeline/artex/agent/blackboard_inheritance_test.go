@@ -12,6 +12,15 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
+func callReadText(t *testing.T, tool actool.CoreTool, input string) string {
+	t.Helper()
+	result, err := tool.Call(context.Background(), json.RawMessage(input), nil)
+	if err != nil {
+		t.Fatalf("tool call: %v", err)
+	}
+	return result.Flatten()
+}
+
 func callReadJSON(t *testing.T, tool actool.CoreTool, input string) any {
 	t.Helper()
 	result, err := tool.Call(context.Background(), json.RawMessage(input), nil)
@@ -107,21 +116,21 @@ func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
 	if hc, _ := coverage["host_count"].(int); hc < 1 {
 		t.Fatalf("company asset host not counted in agent context: %#v", coverage["host_count"])
 	}
-	untested := callReadJSON(t, tools.listUntestedAssets(), `{"type":"root_domain","page":1,"page_size":10}`)
-	if !strings.Contains(fmt.Sprint(untested), domain) {
-		t.Fatalf("company asset missing from untested backlog: %#v", untested)
+	untested := callReadText(t, tools.listUntestedAssets(), `{"type":"root_domain","page":1,"page_size":10}`)
+	if !strings.Contains(untested, domain) {
+		t.Fatalf("company asset missing from untested backlog: %s", untested)
 	}
-	byTask := callReadJSON(t, tools.listAssets(), fmt.Sprintf(
+	byTask := callReadText(t, tools.listAssets(), fmt.Sprintf(
 		`{"dsl":"task_id==%d","type":"root_domain","limit":10}`, task.ID,
 	))
-	if !strings.Contains(fmt.Sprint(byTask), domain) {
-		t.Fatalf("company asset missing from task-scoped agent query: %#v", byTask)
+	if !strings.Contains(byTask, domain) {
+		t.Fatalf("company asset missing from task-scoped agent query: %s", byTask)
 	}
-	byCompany := callReadJSON(t, tools.listAssets(), fmt.Sprintf(
+	byCompany := callReadText(t, tools.listAssets(), fmt.Sprintf(
 		`{"dsl":"company_id==%d","type":"root_domain","limit":10}`, companyID,
 	))
-	if !strings.Contains(fmt.Sprint(byCompany), domain) {
-		t.Fatalf("company asset missing from company-scoped agent query: %#v", byCompany)
+	if !strings.Contains(byCompany, domain) {
+		t.Fatalf("company asset missing from company-scoped agent query: %s", byCompany)
 	}
 	assetJSON, _ := json.Marshal(assetID)
 	intentID, err := tools.addOneIntent(intentItem{
@@ -329,13 +338,11 @@ func TestBlackboardToolsReadDirectSources(t *testing.T) {
 		t.Fatalf("list_facts direct-only: source=%v grand=%v payload=%#v", seenSource, seenGrand, facts)
 	}
 
-	findings := callReadJSON(t, tools.listFindings(), `{}`).([]any)
-	if len(findings) != 1 {
-		t.Fatalf("list_findings: %#v", findings)
-	}
-	finding := findings[0].(map[string]any)
-	if finding["inherited"] != true || int64(finding["task_id"].(float64)) != source.ID || int64(finding["intent_id"].(float64)) != sourceIntent {
-		t.Fatalf("inherited finding provenance: %#v", finding)
+	findings := callReadText(t, tools.listFindings(), `{}`)
+	if !strings.Contains(findings, "findings[1]{") ||
+		!strings.Contains(findings, fmt.Sprintf(",%d,%d,", source.ID, sourceIntent)) ||
+		!strings.Contains(findings, ",true,") {
+		t.Fatalf("inherited finding provenance (TOON): %s", findings)
 	}
 
 	detailInput, _ := json.Marshal(map[string]any{"id": sourceFact})

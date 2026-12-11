@@ -31,6 +31,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/toon"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
@@ -2037,20 +2038,19 @@ func (t *Traffic) Tools() []actool.CoreTool {
 			if len(rows) == 0 {
 				return actool.Text("No matching traffic."), nil
 			}
-			// Trimmed to a minimal index: only the fields needed to locate records + status/length, with no response content.
-			type liteRow struct {
-				ID      string `json:"id"`
-				Method  string `json:"method"`
-				URL     string `json:"url"`
-				Status  int    `json:"status"`
-				RespLen int    `json:"resp_len"`
-			}
-			lite := make([]liteRow, 0, len(rows))
+			// Trimmed to a minimal TOON table: only the fields needed to locate records + status/length.
+			rowsOut := make([]map[string]any, 0, len(rows))
 			for _, r := range rows {
-				lite = append(lite, liteRow{ID: r.ID, Method: r.Method, URL: r.URL, Status: r.Status, RespLen: r.RespLen})
+				rowsOut = append(rowsOut, map[string]any{
+					"id":       r.ID,
+					"method":   r.Method,
+					"url":      r.URL,
+					"status":   r.Status,
+					"resp_len": r.RespLen,
+				})
 			}
-			b, _ := json.Marshal(lite)
-			return actool.Text(string(b)), nil
+			tbl := toon.CompactTable("traffic", []string{"id", "method", "url", "status", "resp_len"}, rowsOut, "id", "method", "url", "status", "resp_len")
+			return actool.Text(toon.Encode(nil, tbl)), nil
 		},
 	})
 

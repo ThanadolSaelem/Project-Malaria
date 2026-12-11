@@ -673,7 +673,7 @@ func (s *Server) mcpToolCatalog() []mcpToolEntry {
 				if err != nil {
 					return actool.Errorf("asset query failed: " + err.Error()), nil
 				}
-				return jsonResult(map[string]any{"task_id": tid, "count": len(assets), "assets": assets})
+				return actool.Text(agent.FormatAssetsTOON(tid, assets)), nil
 			},
 		},
 		{

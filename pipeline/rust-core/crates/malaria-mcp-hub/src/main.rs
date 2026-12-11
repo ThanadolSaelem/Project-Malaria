@@ -2,6 +2,7 @@ mod mcp;
 mod memory;
 mod search;
 mod specialist;
+mod toon;
 
 use axum::{
     extract::State,

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/toon"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -569,9 +570,20 @@ func (t *ToolSet) listUntestedAssets() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			return jsonResult(map[string]any{
-				"assets": assets, "total": total, "page": a.Page, "page_size": a.PageSize,
-			})
+			rows := make([]map[string]any, 0, len(assets))
+			for _, item := range assets {
+				rows = append(rows, map[string]any{
+					"id":    item.ID,
+					"type":  item.Type,
+					"label": toon.Clip(item.Label, 140),
+				})
+			}
+			tbl := toon.CompactTable("assets", []string{"id", "type", "label"}, rows, "id", "type", "label")
+			return actool.Text(toon.Encode([]toon.KV{
+				{Key: "total", Value: total},
+				{Key: "page", Value: a.Page},
+				{Key: "page_size", Value: a.PageSize},
+			}, tbl)), nil
 		},
 	)
 }
@@ -625,12 +637,54 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf("DSL error: " + err.Error()), nil
 			}
-			return jsonResult(map[string]any{
-				"count":  len(assets),
-				"assets": assets,
-			})
+			return actool.Text(FormatAssetsTOON(0, assets)), nil
 		},
 	)
+}
+
+// FormatAssetsTOON projects high-signal db.Asset columns and encodes them in
+// compact TOON (auto-pruning any column empty across all rows in this batch).
+func FormatAssetsTOON(taskID int64, assets []*db.Asset) string {
+	rows := make([]map[string]any, 0, len(assets))
+	for _, item := range assets {
+		m := map[string]any{
+			"id":           item.ID,
+			"type":         item.Type,
+			"domain":       item.Domain,
+			"ip":           item.IP,
+			"method":       item.Method,
+			"url":          item.URL,
+			"service_name": item.ServiceName,
+			"app_name":     item.AppName,
+			"page_title":   toon.Clip(item.PageTitle, 80),
+			"technologies": item.Technologies,
+			"record_type":  item.RecordType,
+			"c_segment":    item.CSegment,
+			"icp":          toon.Clip(item.ICP, 60),
+		}
+		if item.CompanyID != nil && *item.CompanyID > 0 {
+			m["company_id"] = *item.CompanyID
+		}
+		if item.Port != nil && *item.Port > 0 {
+			m["port"] = *item.Port
+		}
+		if item.StatusCode != nil && *item.StatusCode > 0 {
+			m["status_code"] = *item.StatusCode
+		}
+		rows = append(rows, m)
+	}
+	cols := []string{
+		"id", "type", "company_id", "domain", "ip", "port",
+		"method", "url", "status_code", "service_name", "app_name",
+		"page_title", "technologies", "record_type", "c_segment", "icp",
+	}
+	tbl := toon.CompactTable("assets", cols, rows, "id", "type")
+	headers := make([]toon.KV, 0, 2)
+	if taskID > 0 {
+		headers = append(headers, toon.KV{Key: "task_id", Value: taskID})
+	}
+	headers = append(headers, toon.KV{Key: "count", Value: len(assets)})
+	return toon.Encode(headers, tbl)
 }
 
 // listCompanies lets an agent enumerate companies with their scope + asset count.

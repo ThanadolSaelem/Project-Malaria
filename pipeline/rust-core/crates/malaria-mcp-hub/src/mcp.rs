@@ -121,7 +121,8 @@ pub async fn handle_mcp_post<S: McpService>(
                 })
             } else {
                 let result_val = svc.call_tool(tool_name, args).await;
-                let text = serde_json::to_string(&result_val).unwrap_or_else(|_| "{}".into());
+                let text = crate::toon::encode_tool_result(tool_name, &result_val)
+                    .unwrap_or_else(|| serde_json::to_string(&result_val).unwrap_or_else(|_| "{}".into()));
                 let is_error = result_val.get("error").is_some();
                 json!({
                     "jsonrpc": "2.0",
