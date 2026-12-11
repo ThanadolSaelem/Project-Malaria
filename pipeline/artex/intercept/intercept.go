@@ -72,6 +72,27 @@ func taskInfoFromCtx(ctx context.Context) (taskID, agentName string) {
 	return "", ""
 }
 
+// TaskIDFromContext extracts the numeric task ID bound to ctx via either
+// WithTaskContext or WithTargetScope (returns 0 if absent or non-numeric).
+// Using this prevents concurrent task workers from ever falling back to the
+// global sharedContext.TaskID and leaking evidence/logs across tasks.
+func TaskIDFromContext(ctx context.Context) int64 {
+	if ctx == nil {
+		return 0
+	}
+	if raw, _ := taskInfoFromCtx(ctx); raw != "" {
+		if n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64); err == nil && n > 0 {
+			return n
+		}
+	}
+	if scope, ok := TargetScopeFromContext(ctx); ok && strings.TrimSpace(scope.TaskID) != "" {
+		if n, err := strconv.ParseInt(strings.TrimSpace(scope.TaskID), 10, 64); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
 func taskEmitFromCtx(ctx context.Context) func(db.Activity) {
 	f, _ := ctx.Value(taskEmitCtxKey).(func(db.Activity))
 	return f

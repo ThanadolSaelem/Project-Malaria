@@ -85,6 +85,11 @@ func logVectorStoreEventAsync(taskID int64, action, query, result, docType strin
 func (s *Server) resolveToolTaskID(ctx context.Context, rawTaskID json.RawMessage) int64 {
 	tid := parseProfileID(rawTaskID)
 	if tid <= 0 {
+		// Priority 1: task ID bound directly to this worker/planner/mainagent context.
+		// Never let an in-flight task worker drift onto another task's global sharedContext.
+		tid = intercept.TaskIDFromContext(ctx)
+	}
+	if tid <= 0 {
 		if cid := intercept.ConvIDFromContext(ctx); cid > 0 && s.m != nil && s.m.pg != nil {
 			if links, err := s.m.pg.ListConversationLinks(cid); err == nil {
 				for _, l := range links {
@@ -951,6 +956,13 @@ func (s *Server) toolCaptureEvidenceScreenshot() actool.CoreTool {
 			}
 			tid := s.resolveToolTaskID(ctx, a.TaskID)
 			fid := parseProfileID(a.FindingID)
+			// Cross-task guard: if finding_id belongs to a specific task in PostgreSQL
+			// and the caller did not pass an explicit task_id, bind to the finding's own task.
+			if fid > 0 && parseProfileID(a.TaskID) <= 0 && s.m != nil && s.m.pg != nil {
+				if fRec, err := s.m.pg.GetFinding(fid); err == nil && fRec != nil && fRec.TaskID != nil && *fRec.TaskID > 0 {
+					tid = *fRec.TaskID
+				}
+			}
 			payloadMap := map[string]any{
 				"task_id":          tid,
 				"url":              u,

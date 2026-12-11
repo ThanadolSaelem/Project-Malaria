@@ -990,6 +990,104 @@ def _artex_api_key() -> str:
         return "ak_project_malaria_artex_mcp_key_2026"
 
 
+def _parse_toon_scalar(tok: str) -> Any:
+    tok = tok.strip()
+    if tok == "" or tok == "null":
+        return ""
+    if tok == "true":
+        return True
+    if tok == "false":
+        return False
+    if tok.startswith('"') and tok.endswith('"') and len(tok) >= 2:
+        try:
+            return json.loads(tok)
+        except Exception:
+            return tok[1:-1]
+    if re.fullmatch(r"-?\d+", tok):
+        try:
+            return int(tok)
+        except Exception:
+            pass
+    if re.fullmatch(r"-?\d+\.\d+", tok):
+        try:
+            return float(tok)
+        except Exception:
+            pass
+    return tok
+
+
+def _split_toon_csv(line: str) -> list[str]:
+    cells: list[str] = []
+    buf: list[str] = []
+    in_q = False
+    esc = False
+    for ch in line:
+        if esc:
+            buf.append(ch)
+            esc = False
+        elif in_q:
+            if ch == "\\":
+                buf.append(ch)
+                esc = True
+            elif ch == '"':
+                buf.append(ch)
+                in_q = False
+            else:
+                buf.append(ch)
+        else:
+            if ch == '"':
+                buf.append(ch)
+                in_q = True
+            elif ch == ",":
+                cells.append("".join(buf))
+                buf = []
+            else:
+                buf.append(ch)
+    cells.append("".join(buf))
+    return cells
+
+
+def _parse_toon_payload(txt: str) -> Any:
+    """Parse TOON tabular tool responses back into structured dict/list for Report Studio."""
+    lines = txt.splitlines()
+    result: dict[str, Any] = {}
+    i = 0
+    matched_table = False
+    while i < len(lines):
+        raw_line = lines[i]
+        stripped = raw_line.strip()
+        if not stripped:
+            i += 1
+            continue
+        m_tbl = re.match(r"^([A-Za-z0-9_.-]+)\[(\d+)\](?:\{([^}]*)\})?:\s*$", stripped)
+        if m_tbl:
+            matched_table = True
+            tbl_name = m_tbl.group(1)
+            cols = [c.strip() for c in (m_tbl.group(3) or "").split(",") if c.strip()]
+            rows: list[dict[str, Any]] = []
+            i += 1
+            while i < len(lines) and (lines[i].startswith("  ") or lines[i].startswith("\t")):
+                row_str = lines[i].strip()
+                if row_str and cols:
+                    vals = _split_toon_csv(row_str)
+                    row_obj: dict[str, Any] = {}
+                    for idx, col in enumerate(cols):
+                        val = _parse_toon_scalar(vals[idx]) if idx < len(vals) else ""
+                        if val != "":
+                            row_obj[col] = val
+                    rows.append(row_obj)
+                i += 1
+            result[tbl_name] = rows
+            continue
+        m_kv = re.match(r"^([A-Za-z0-9_.-]+):\s*(.*)$", stripped)
+        if m_kv and not raw_line.startswith(" "):
+            result[m_kv.group(1)] = _parse_toon_scalar(m_kv.group(2))
+            i += 1
+            continue
+        i += 1
+    return result if matched_table else txt
+
+
 def _call_artex_mcp(tool_name: str, arguments: dict[str, Any], timeout: int = 12) -> Any:
     payload = {
         "jsonrpc": "2.0",
@@ -1022,7 +1120,7 @@ def _call_artex_mcp(tool_name: str, arguments: dict[str, Any], timeout: int = 12
             try:
                 return json.loads(txt)
             except Exception:
-                return txt
+                return _parse_toon_payload(txt)
         return msg.get("result")
     except Exception:
         return None
@@ -2793,7 +2891,14 @@ def harvest_task_dossier(
         import screenshot_manager as _sm
         if resolved_tid > 0:
             _listing = _sm.list_screenshots(resolved_tid)
-            evidence_screenshots = list(_listing.get("screenshots") or [])[:16]
+            _raw_shots = list(_listing.get("screenshots") or [])
+            evidence_screenshots = _filter_screenshots_for_task(
+                _raw_shots,
+                task_id=resolved_tid,
+                task_target=str(briefing.get("task_target") or briefing.get("target") or ""),
+                assets=assets if isinstance(assets, list) else [],
+                findings=detailed_findings,
+            )[:16]
             evidence_images = [str(s.get("rel_path") or s.get("name") or "") for s in evidence_screenshots if s.get("rel_path") or s.get("name")]
     except Exception:
         pass
@@ -4305,6 +4410,95 @@ def _fallback_guarantee_section(
     return blocks
 
 
+def _extract_allowed_hosts_for_task(
+    task_target: str,
+    assets: list[dict[str, Any]],
+    findings: list[dict[str, Any]],
+) -> set[str]:
+    """Collect normalized hostnames/IPs belonging strictly to this task."""
+    hosts: set[str] = set()
+    def _add_from_text(val: Any) -> None:
+        s = str(val or "").strip()
+        if not s:
+            return
+        for u in re.findall(r"https?://[^\s<>'\"`)\]},;]+", s, re.IGNORECASE):
+            try:
+                h = (urllib.parse.urlparse(u).hostname or "").strip().lower()
+                if h:
+                    hosts.add(h)
+            except Exception:
+                pass
+        for ip in re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", s):
+            hosts.add(ip)
+        # Bare hostname (e.g. example.com)
+        if "://" not in s and " " not in s and "/" not in s and "." in s:
+            h = s.split(":", 1)[0].strip().lower()
+            if h and re.fullmatch(r"[a-z0-9.-]+", h):
+                hosts.add(h)
+
+    _add_from_text(task_target)
+    for a in (assets or []):
+        if not isinstance(a, dict):
+            continue
+        for k in ("domain", "root_domain", "ip", "url", "host"):
+            _add_from_text(a.get(k))
+    for f in (findings or []):
+        if not isinstance(f, dict):
+            continue
+        for k in ("url", "host", "target"):
+            _add_from_text(f.get(k))
+    return hosts
+
+
+def _filter_screenshots_for_task(
+    shots: list[dict[str, Any]],
+    *,
+    task_id: int,
+    task_target: str = "",
+    assets: list[dict[str, Any]] | None = None,
+    findings: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Defense-in-depth cross-task isolation filter for report screenshots:
+    rejects screenshots whose task_id, finding_id, or URL host clearly belong to another task."""
+    if not shots or task_id <= 0:
+        return list(shots or [])
+    known_finding_ids: set[int] = set()
+    for f in (findings or []):
+        if not isinstance(f, dict):
+            continue
+        for k in ("id", "finding_id", "finding_node_id"):
+            v = f.get(k)
+            if v is not None and str(v).isdigit():
+                known_finding_ids.add(int(v))
+    allowed_hosts = _extract_allowed_hosts_for_task(task_target, assets or [], findings or [])
+
+    kept: list[dict[str, Any]] = []
+    for s in shots:
+        if not isinstance(s, dict):
+            continue
+        s_tid = int(s.get("task_id") or 0)
+        if s_tid > 0 and s_tid != task_id:
+            continue
+        s_fid = int(s.get("finding_id") or 0)
+        if s_fid > 0 and known_finding_ids and s_fid not in known_finding_ids:
+            continue
+        s_url = str(s.get("final_url") or s.get("url") or "").strip()
+        if s_url and allowed_hosts:
+            try:
+                s_host = (urllib.parse.urlparse(s_url).hostname or "").strip().lower()
+            except Exception:
+                s_host = ""
+            if s_host:
+                host_ok = any(
+                    s_host == ah or s_host.endswith("." + ah) or ah.endswith("." + s_host)
+                    for ah in allowed_hosts
+                )
+                if not host_ok:
+                    continue
+        kept.append(s)
+    return kept
+
+
 def _dedupe_evidence_screenshots(shots_raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Filter out repeated identical byte-hash captures (e.g., 3+ identical 404/error screenshots) and duplicates."""
     shots: list[dict[str, Any]] = []
@@ -4529,6 +4723,13 @@ def pull_images_into_blocks(
             shots_raw = list((_sm.list_screenshots(task_id).get("screenshots") or []))
         except Exception:
             shots_raw = []
+    shots_raw = _filter_screenshots_for_task(
+        shots_raw,
+        task_id=task_id,
+        task_target=str(dossier.get("task_target") or ""),
+        assets=dossier.get("assets") if isinstance(dossier.get("assets"), list) else [],
+        findings=dossier.get("findings") if isinstance(dossier.get("findings"), list) else [],
+    )
 
     shots = _dedupe_evidence_screenshots(shots_raw)
     valid_rels = {str(s.get("rel_path") or s.get("name") or "").strip() for s in shots}
