@@ -255,6 +255,7 @@ func (s *Server) enterpriseTaskOverview(w http.ResponseWriter, r *http.Request) 
 		"task_id":                     tid,
 		"gate":                        gate,
 		"profile":                     profile,
+		"quick_scan_running":          s.isQuickScanRunning(tid),
 		"quick_scan_gates":            quickscan.AllGates(),
 		"sast_gates":                  quickscan.SASTGates(),
 		"engine_capabilities":         s.detectEngineCapabilities(),

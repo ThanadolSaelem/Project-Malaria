@@ -92,7 +92,7 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
   const [busy, setBusy] = React.useState<string | null>(null);
   const [cveIntel, setCveIntel] = React.useState<Record<string, CveIntelItem>>({});
   const [scanEngine, setScanEngine] = React.useState<"quick" | "deep">("deep");
-  const [engineInitialized, setEngineInitialized] = React.useState(false);
+  const engineInitializedRef = React.useRef(false);
   const [rerunTemplate, setRerunTemplate] = React.useState<string>("__keep__");
   const [sastSourcePath, setSastSourcePath] = React.useState<string>("");
 
@@ -180,17 +180,17 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
     [pbQuery, taskId],
   );
 
-  const loadOverview = React.useCallback(async () => {
-    setLoading(true);
+  const loadOverview = React.useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const ov = await api.enterpriseTaskOverview(taskId);
       setData(ov);
-      if (!engineInitialized && (ov.profile?.scan_engine === "quick" || ov.profile?.scan_engine === "deep")) {
+      if (!engineInitializedRef.current && (ov.profile?.scan_engine === "quick" || ov.profile?.scan_engine === "deep")) {
+        engineInitializedRef.current = true;
         setScanEngine(ov.profile.scan_engine);
-        setEngineInitialized(true);
       }
-      if (ov.profile?.source_path && !sastSourcePath) {
-        setSastSourcePath(ov.profile.source_path);
+      if (ov.profile?.source_path) {
+        setSastSourcePath((prev) => (prev ? prev : ov.profile?.source_path || ""));
       }
       // Collect unique CVEs and enrich with EPSS + CISA KEV + VEX
       const cves = new Set<string>();
@@ -214,16 +214,40 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
           .catch(() => { });
       }
     } catch (e) {
-      toast.error("โหลดข้อมูล Governance ไม่สำเร็จ: " + (e as Error).message);
+      if (!silent) {
+        toast.error("โหลดข้อมูล Governance ไม่สำเร็จ: " + (e as Error).message);
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [taskId]);
 
+  // Reset per-task local state cleanly when switching between tasks so stale engine/SAST paths never bleed across tasks.
   React.useEffect(() => {
-    void loadOverview();
+    engineInitializedRef.current = false;
+    setSastSourcePath("");
+    setCveIntel({});
+    setKbHits([]);
+  }, [taskId]);
+
+  React.useEffect(() => {
+    void loadOverview(false);
     void loadPentagiModules("");
   }, [loadOverview, loadPentagiModules]);
+
+  // Auto-poll Live Telemetry & Gate Scorecard while Quick Scan is actively running (no full-page spinner flicker).
+  const isQuickRunning = Boolean(
+    data?.quick_scan_running ||
+      data?.profile?.telemetry?.exit_code === "Running" ||
+      (data?.profile?.gate_results ?? []).some((g) => g.outcome === "running" || g.stage === "pending"),
+  );
+  React.useEffect(() => {
+    if (!isQuickRunning) return;
+    const timer = window.setInterval(() => {
+      void loadOverview(true);
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [isQuickRunning, loadOverview]);
 
   async function runAction(key: string, fn: () => Promise<void>) {
     setBusy(key);
@@ -613,7 +637,14 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
           {(profile?.gate_results?.length ?? 0) > 0 && (
             <div className="grid gap-2 rounded-lg border bg-muted/15 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-medium text-foreground">Quick Scan Gate Scorecard</span>
+                <div className="flex items-center gap-2">
+                  <span className="font-medium text-foreground">Quick Scan Gate Scorecard</span>
+                  {isQuickRunning && (
+                    <Badge variant="default" className="gap-1 font-mono text-[10px]">
+                      <Loader2Icon className="size-3 animate-spin" /> Running · Live
+                    </Badge>
+                  )}
+                </div>
                 <span className="text-[11px] text-muted-foreground">
                   ด่านที่ติด WAF / Auth / Error จะถูกปล่อยตามสภาพ — เลือก Engine + Template ด้านบนแล้วกด Retry Failed Gates หรือ Test Only ได้ทันที
                 </span>

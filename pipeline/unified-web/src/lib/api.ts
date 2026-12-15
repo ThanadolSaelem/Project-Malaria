@@ -1068,6 +1068,7 @@ export const api = {
         finding_id?: number;
         created_at: string;
       }[];
+      quick_scan_running?: boolean;
       quick_scan_model_profile_id?: number;
       correlation: {
         task_id: number;

@@ -414,10 +414,13 @@ func buildRunReport(results []db.QuickGateResult, shortCircuit bool) RunReport {
 		ExitCode:     "Success",
 		ExitReason:   "All Quick Scan gates completed cleanly.",
 	}
-	var wafFails, authFails, unreachFails, otherFails int
+	var wafFails, authFails, unreachFails, otherFails, cancelledCount int
 	for _, r := range results {
 		if r.AIUsed {
 			rep.AIUsedCount++
+		}
+		if r.Stage == "cancelled" {
+			cancelledCount++
 		}
 		switch r.Outcome {
 		case OutcomePassed, OutcomePassedAIRefined, OutcomePassedAIFallback:
@@ -438,13 +441,23 @@ func buildRunReport(results []db.QuickGateResult, shortCircuit bool) RunReport {
 			otherFails++
 		}
 	}
+	if cancelledCount > 0 && rep.FailedCount == 0 {
+		rep.GateStatus = "ready_incomplete"
+		rep.ExitCode = "Cancelled"
+		rep.ExitReason = fmt.Sprintf("Quick Scan was cancelled by operator after %d completed gate(s) (%d gate(s) cancelled).", rep.PassedCount, cancelledCount)
+		return rep
+	}
 	if rep.FailedCount > 0 {
 		rep.GateStatus = "ready_incomplete"
 		switch {
 		case shortCircuit && unreachFails > 0:
 			rep.GateStatus = "failed"
 			rep.ExitCode = "UntestedAssetsRemaining"
-			rep.ExitReason = "Quick Scan halted at Gate G1 because target host was unreachable."
+			if len(results) > 0 && results[0].GateID == GateSASTDiscovery {
+				rep.ExitReason = "SAST Quick Scan halted at Gate S1 because source directory or git repository was unreachable."
+			} else {
+				rep.ExitReason = "Quick Scan halted at Gate G1 because target host was unreachable."
+			}
 		case wafFails > 0:
 			rep.ExitCode = "WAFBlocked"
 			rep.ExitReason = fmt.Sprintf("Quick Scan completed %d gate(s), but %d gate(s) were blocked by WAF/rate-limit; choose Quick Retry or Deep Scan in Governance & Safety.", rep.PassedCount, wafFails)
