@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "updated_at": "2026-12-11T13:43:53.120510+07:00",
+  "updated_at": "2026-12-15T23:34:25.559196+07:00",
   "harnesses": {
     "qwen-code": {
       "enabled": true,
@@ -286,6 +286,20 @@
       "api_key": "sk-local",
       "target_model": "openai/dark-frost-35b-ud-iq4-xs-00001-of-00002",
       "supports_vision": true
+    },
+    "qwen3-5-9b-ud-q4-k-xl": {
+      "enabled": true,
+      "label": "Qwen3.5-9B-UD-Q4_K_XL",
+      "type": "local_llama",
+      "alias": "qwen3-5-9b-ud-q4-k-xl",
+      "aliases": [
+        "qwen3-5-9b-ud-q4-k-xl"
+      ],
+      "port": 8096,
+      "api_base": "http://host.docker.internal:8096/v1",
+      "api_key": "sk-local",
+      "target_model": "openai/qwen3-5-9b-ud-q4-k-xl",
+      "supports_vision": false
     }
   },
   "mcp_servers": {
