@@ -540,7 +540,7 @@ func AuditAPICorsPosture(ctx context.Context, st *RunState) []CandidateFinding {
 		if checked >= 4 {
 			break
 		}
-		if MatchesExcludedPath(u, st.ExcludePaths) {
+		if isStaticAssetURL(u) || MatchesExcludedPath(u, st.ExcludePaths) {
 			continue
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)

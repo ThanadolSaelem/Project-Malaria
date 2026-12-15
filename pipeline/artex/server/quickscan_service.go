@@ -438,6 +438,9 @@ func (s *Server) startQuickScan(
 				if s.m == nil || s.m.pg == nil {
 					return nil
 				}
+				if s.taskHasSimilarFinding(taskID, cf.VulnClass, cf.Name) {
+					return nil
+				}
 				nodeID, _ := t.Store.AddNode(db.KindFinding, map[string]any{
 					"vulnclass":       cf.VulnClass,
 					"name":            cf.Name,
@@ -594,7 +597,7 @@ func (s *Server) invokeQuickScanSingleModel(
 			"Guidance: %s\n%s\n"+
 			"Final verdict format — respond ONLY with one compact JSON object (no markdown fences):\n"+
 			`{"resolved": true|false, "summary": "concise factual assessment", "confirmed_findings": [{"vulnclass":"...","name":"...","severity":"low|medium|high","summary":"...","evidence":"...","url":"..."}]}`+"\n"+
-			"Rules: Confirm ONLY vulnerabilities backed by concrete observed HTTP responses or deterministic evidence. Set resolved=false when blocked by WAF/403/429 or missing credentials and keep confirmed_findings empty. Never fabricate vulnerabilities.",
+			"Rules: Confirm ONLY vulnerabilities backed by concrete observed HTTP responses or deterministic evidence. Keep summary <= 180 chars, each finding evidence <= 200 chars, and at most 4 highest-signal confirmed_findings so the JSON never truncates. Set resolved=false when blocked by WAF/403/429 or missing credentials and keep confirmed_findings empty. Never fabricate vulnerabilities.",
 		spec.ID, spec.Name, stage, logicOut.Summary, logicOut.Detail,
 		logicOut.FailureCode, logicOut.FailureDetail, string(candJSON), logicOut.SuggestedPrompt, probeInstr,
 	)
@@ -620,7 +623,7 @@ func (s *Server) invokeQuickScanSingleModel(
 		msg, _, _, cerr := prov.Complete(ctx, llm.CompletionRequest{
 			System:    []string{"You are a concise, factual defensive security gate validator. Output strict JSON only."},
 			Messages:  messages,
-			MaxTokens: 900,
+			MaxTokens: 1800,
 			Thinking:  "disabled",
 		})
 		if cerr != nil {
@@ -669,9 +672,10 @@ func (s *Server) invokeQuickScanSingleModel(
 	}
 
 	if !parsedFinal {
-		// Plain-text fallback: treat non-empty refine summary as resolved for ai_refine only.
-		if stage == "ai_refine" && len(lastText) > 0 {
-			return firstLine(lastText, 220), 0, modelName, true, nil
+		// Cleanly extract "summary" if the model emitted truncated JSON instead of dumping raw JSON syntax to UI.
+		cleanFallback := extractPartialSummary(lastText)
+		if stage == "ai_refine" && len(cleanFallback) > 0 {
+			return cleanFallback, 0, modelName, true, nil
 		}
 		return "", 0, modelName, false, fmt.Errorf("quick AI returned non-JSON: %s", firstLine(lastRaw, 120))
 	}
@@ -683,6 +687,9 @@ func (s *Server) invokeQuickScanSingleModel(
 			continue
 		}
 		if s.m != nil && s.m.pg != nil && t != nil && t.Store != nil {
+			if s.taskHasSimilarFinding(taskID, cf.VulnClass, cf.Name) {
+				continue
+			}
 			nodeID, _ := t.Store.AddNode(db.KindFinding, map[string]any{
 				"vulnclass":       cf.VulnClass,
 				"name":            cf.Name,
@@ -717,6 +724,44 @@ func (s *Server) invokeQuickScanSingleModel(
 		return strings.TrimSpace(parsed.Summary), added, modelName, false, nil
 	}
 	return strings.TrimSpace(parsed.Summary), added, modelName, true, nil
+}
+
+// taskHasSimilarFinding prevents duplicate finding rows when Quick Scan is re-run on the same task.
+func (s *Server) taskHasSimilarFinding(taskID int64, vulnClass, name string) bool {
+	if s == nil || s.m == nil || s.m.pg == nil || taskID <= 0 {
+		return false
+	}
+	var exists bool
+	_ = s.m.pg.QueryRow(`
+		SELECT EXISTS(
+			SELECT 1 FROM findings
+			WHERE task_id = $1
+			  AND lower(trim(name)) = lower(trim($2))
+			  AND lower(trim(vulnclass)) = lower(trim($3))
+		)`, taskID, name, vulnClass).Scan(&exists)
+	return exists
+}
+
+// extractPartialSummary pulls a human-readable summary out of truncated JSON if a model hit max_tokens.
+func extractPartialSummary(raw string) string {
+	s := strings.TrimSpace(raw)
+	if idx := strings.Index(s, `"summary"`); idx >= 0 {
+		rest := s[idx+len(`"summary"`):]
+		if colon := strings.IndexByte(rest, ':'); colon >= 0 {
+			rest = strings.TrimSpace(rest[colon+1:])
+			if strings.HasPrefix(rest, `"`) {
+				rest = rest[1:]
+				if end := strings.IndexByte(rest, '"'); end > 0 {
+					return firstLine(rest[:end], 220)
+				}
+				return firstLine(rest, 220)
+			}
+		}
+	}
+	if strings.HasPrefix(s, "{") {
+		return ""
+	}
+	return firstLine(s, 220)
 }
 
 // parseQuickScanDirectiveWithLLM uses the fast single Quick Scan model (e.g. Qwen3.5-9B)

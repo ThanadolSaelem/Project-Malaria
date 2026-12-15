@@ -559,7 +559,9 @@ func runGate2Discovery(ctx context.Context, st *RunState) LogicOutput {
 				st.SPASearchInputs = append(st.SPASearchInputs, spaRes.StandaloneInputs...)
 				for _, u := range spaRes.APIURLs {
 					addURL(u)
-					st.DiscoveredAPIs = appendUnique(st.DiscoveredAPIs, u)
+					if !isStaticAssetURL(u) {
+						st.DiscoveredAPIs = appendUnique(st.DiscoveredAPIs, u)
+					}
 				}
 				for _, u := range spaRes.PageURLs {
 					addURL(u)
@@ -588,6 +590,9 @@ func runGate2Discovery(ctx context.Context, st *RunState) LogicOutput {
 
 	// Classify discovered API endpoints and candidate protected paths for Gates G4-G6.
 	for _, u := range urls {
+		if isStaticAssetURL(u) {
+			continue
+		}
 		low := strings.ToLower(u)
 		if strings.Contains(low, "/api/") || strings.Contains(low, "/rest/") || strings.Contains(low, "/graphql") || strings.Contains(low, "/v1/") || strings.Contains(low, "/v2/") {
 			st.DiscoveredAPIs = appendUnique(st.DiscoveredAPIs, u)
@@ -1044,6 +1049,24 @@ func runGate6AccessControl(ctx context.Context, st *RunState) LogicOutput {
 		Summary:   fmt.Sprintf("Access-control baseline passed (%d checked, %d properly returned 401/auth required)", len(candidates), authEnforced),
 		ToolsUsed: toolsUsed,
 	}
+}
+
+func isStaticAssetURL(u string) bool {
+	low := strings.ToLower(strings.TrimSpace(u))
+	if q := strings.IndexByte(low, '?'); q >= 0 {
+		low = low[:q]
+	}
+	for _, seg := range []string{"/assets/", "/i18n/", "/locales/", "/static/", "/fonts/", "/images/", "/img/"} {
+		if strings.Contains(low, seg) {
+			return true
+		}
+	}
+	for _, ext := range []string{".js", ".mjs", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff", ".woff2", ".ttf", ".map", "manifest.json"} {
+		if strings.HasSuffix(low, ext) {
+			return true
+		}
+	}
+	return false
 }
 
 func minInt(a, b int) int {
