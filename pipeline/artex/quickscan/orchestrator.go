@@ -3,6 +3,8 @@ package quickscan
 import (
 	"context"
 	"fmt"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -24,6 +26,7 @@ type Callbacks struct {
 	RecordFinding      func(ctx context.Context, intentID int64, f CandidateFinding) error
 	RecordAssets       func(ctx context.Context, intentID int64, urls []string) int
 	SaveScorecard      func(results []db.QuickGateResult, running bool) error
+	SaveTelemetry      func(tel db.ScanTelemetry) error
 	UpdateQualityGate  func(gateStatus, exitCode, exitReason string, checks []db.GateCheckItem) error
 	RunAI              AIHelperFunc
 	PerGateTimeout     time.Duration
@@ -32,6 +35,7 @@ type Callbacks struct {
 // RunReport summarizes a completed (or partially degraded) Quick Scan run.
 type RunReport struct {
 	Results       []db.QuickGateResult `json:"results"`
+	Telemetry     db.ScanTelemetry     `json:"telemetry"`
 	PassedCount   int                  `json:"passed_count"`
 	FailedCount   int                  `json:"failed_count"`
 	SkippedCount  int                  `json:"skipped_count"`
@@ -42,13 +46,115 @@ type RunReport struct {
 	ShortCircuit  bool                 `json:"short_circuit"`
 }
 
+func computeTrustScore(st *RunState, results []db.QuickGateResult, kind string) (int, string) {
+	if len(results) == 0 {
+		return 0, "Low (Review Required)"
+	}
+	passed := 0
+	failed := 0
+	for _, r := range results {
+		switch r.Outcome {
+		case OutcomePassed, OutcomePassedAIRefined, OutcomePassedAIFallback:
+			passed++
+		case OutcomeFailedWAF, OutcomeFailedAuth, OutcomeFailedUnreach, OutcomeFailedTool:
+			failed++
+		}
+	}
+	// 1) Gate completion coverage (0..45 pts)
+	score := (passed * 45) / len(results)
+
+	// 2) Anti-false-positive assurance (0..20 pts)
+	if kind == "sast" {
+		if len(st.SASTScanFiles) > 0 {
+			score += 20
+		}
+	} else if st.Soft404 != nil && st.Soft404.Calibrated {
+		score += 20
+	}
+
+	// 3) Evidence schema & SHA-256 grounding invariant (20 pts when at least 1 gate passed)
+	if passed > 0 {
+		score += 20
+	}
+
+	// 4) Multi-signal depth (0..15 pts based on distinct active deterministic engines)
+	toolBonus := len(st.ActiveTools) * 3
+	if toolBonus > 15 {
+		toolBonus = 15
+	}
+	score += toolBonus
+
+	// Deduct penalty for unresolved gate failures
+	score -= failed * 8
+	if score < 0 {
+		score = 0
+	}
+	if score > 100 {
+		score = 100
+	}
+
+	level := "Low (Review Required)"
+	switch {
+	case score >= 85 && failed == 0:
+		level = "High (Audit-Ready)"
+	case score >= 60:
+		level = "Moderate (Partial Coverage)"
+	}
+	return score, level
+}
+
+func buildLiveTelemetry(st *RunState, results []db.QuickGateResult, currentPhase, currentGate, exitCode string) db.ScanTelemetry {
+	kind := st.ScanKind
+	if kind == "" {
+		if len(results) > 0 && strings.HasPrefix(results[0].GateID, "S") {
+			kind = "sast"
+		} else {
+			kind = "dast"
+		}
+	}
+	findingsTotal := 0
+	for _, r := range results {
+		findingsTotal += r.FindingsCount
+	}
+	trustScore, assurance := computeTrustScore(st, results, kind)
+	softCal := st.Soft404 != nil && st.Soft404.Calibrated
+	return db.ScanTelemetry{
+		ScanKind:          kind,
+		VisitedPages:      len(st.VisitedURLSet),
+		RequestsSent:      st.RequestsSent,
+		FilesScanned:      len(st.SASTScanFiles),
+		FilesSkipped:      st.SASTSkipped,
+		DependenciesCount: st.DependenciesCount,
+		Languages:         append([]string(nil), st.SASTLanguages...),
+		CurrentPhase:      currentPhase,
+		CurrentGate:       currentGate,
+		ActiveTools:       append([]string(nil), st.ActiveTools...),
+		FindingsTotal:     findingsTotal,
+		Soft404Calibrated: softCal,
+		Soft404Suppressed: st.Soft404Suppressed,
+		TrustScore:        trustScore,
+		AssuranceLevel:    assurance,
+		ExitCode:          exitCode,
+		UpdatedAt:         time.Now().UTC().Format(time.RFC3339),
+	}
+}
+
 // ExecutePipeline runs the resolved Quick Scan Gate Plan sequentially using the
 // 3-Stage Gate State Machine (Logic -> AI Refine -> AI Fallback) with graceful
-// non-blocking error degradation so user controls remain in full command.
+// non-blocking error degradation, strict finding schema validation, and live telemetry.
 func ExecutePipeline(ctx context.Context, plan []GateSpec, st *RunState, cb Callbacks) RunReport {
+	defer func() {
+		if st != nil && st.SASTCleanupDir != "" {
+			_ = os.RemoveAll(st.SASTCleanupDir)
+		}
+	}()
+
 	perGate := cb.PerGateTimeout
 	if perGate <= 0 {
 		perGate = 60 * time.Second
+	}
+	if st.RecordedFingerprints == nil {
+		st.RecordedFingerprints = map[string]bool{}
 	}
 
 	results := make([]db.QuickGateResult, 0, len(plan))
@@ -66,6 +172,9 @@ func ExecutePipeline(ctx context.Context, plan []GateSpec, st *RunState, cb Call
 	if cb.SaveScorecard != nil {
 		_ = cb.SaveScorecard(results, true)
 	}
+	if cb.SaveTelemetry != nil {
+		_ = cb.SaveTelemetry(buildLiveTelemetry(st, results, "starting", "", "Running"))
+	}
 
 	shortCircuited := false
 	for idx, spec := range plan {
@@ -78,7 +187,7 @@ func ExecutePipeline(ctx context.Context, plan []GateSpec, st *RunState, cb Call
 		if shortCircuited {
 			results[idx].Outcome = OutcomeSkipped
 			results[idx].Stage = "skipped"
-			results[idx].Summary = "Skipped because Gate G1 confirmed target is unreachable"
+			results[idx].Summary = "Skipped because initial discovery gate halted"
 			continue
 		}
 
@@ -97,6 +206,9 @@ func ExecutePipeline(ctx context.Context, plan []GateSpec, st *RunState, cb Call
 		if cb.SaveScorecard != nil {
 			_ = cb.SaveScorecard(results, true)
 		}
+		if cb.SaveTelemetry != nil {
+			_ = cb.SaveTelemetry(buildLiveTelemetry(st, results, spec.Phase, spec.ID, "Running"))
+		}
 
 		gateCtx, cancel := context.WithTimeout(ctx, perGate)
 		logicOut := RunLogicGate(gateCtx, spec.ID, st)
@@ -109,10 +221,20 @@ func ExecutePipeline(ctx context.Context, plan []GateSpec, st *RunState, cb Call
 
 		findingsAdded := 0
 		for _, cf := range logicOut.Findings {
-			if cf.Confirmed && cb.RecordFinding != nil {
-				if err := cb.RecordFinding(ctx, intentID, cf); err == nil {
-					findingsAdded++
-				}
+			if !cf.Confirmed || cb.RecordFinding == nil {
+				continue
+			}
+			norm, verr := ValidateAndNormalizeFinding(cf)
+			if verr != nil {
+				continue
+			}
+			fp := FindingFingerprint(norm)
+			if st.RecordedFingerprints[fp] {
+				continue
+			}
+			if err := cb.RecordFinding(ctx, intentID, norm); err == nil {
+				st.RecordedFingerprints[fp] = true
+				findingsAdded++
 			}
 		}
 
@@ -127,6 +249,9 @@ func ExecutePipeline(ctx context.Context, plan []GateSpec, st *RunState, cb Call
 			FailureDetail: logicOut.FailureDetail,
 			AssetsCount:   assetsAdded,
 			FindingsCount: findingsAdded,
+			VisitedPages:  logicOut.VisitedPages,
+			RequestsSent:  logicOut.RequestsSent,
+			ToolsUsed:     append([]string(nil), logicOut.ToolsUsed...),
 		}
 
 		switch logicOut.Status {
@@ -206,7 +331,7 @@ func ExecutePipeline(ctx context.Context, plan []GateSpec, st *RunState, cb Call
 					if res.FailureCode == "" {
 						res.FailureCode = "Unreachable"
 					}
-					if spec.ID == GateReachability {
+					if spec.ID == GateReachability || spec.ID == GateSASTDiscovery {
 						shortCircuited = true
 					}
 				default:
@@ -248,13 +373,19 @@ func ExecutePipeline(ctx context.Context, plan []GateSpec, st *RunState, cb Call
 		if cb.SaveScorecard != nil {
 			_ = cb.SaveScorecard(results, true)
 		}
-	}
-
-	if cb.SaveScorecard != nil {
-		_ = cb.SaveScorecard(results, false)
+		if cb.SaveTelemetry != nil {
+			_ = cb.SaveTelemetry(buildLiveTelemetry(st, results, spec.Phase, spec.ID, "Running"))
+		}
 	}
 
 	report := buildRunReport(results, shortCircuited)
+	report.Telemetry = buildLiveTelemetry(st, results, "complete", "", report.ExitCode)
+	if cb.SaveTelemetry != nil {
+		_ = cb.SaveTelemetry(report.Telemetry)
+	}
+	if cb.SaveScorecard != nil {
+		_ = cb.SaveScorecard(results, false)
+	}
 	if cb.UpdateQualityGate != nil {
 		checks := make([]db.GateCheckItem, 0, len(results))
 		for _, r := range results {

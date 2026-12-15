@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -189,5 +191,319 @@ func TestExecutePipelineG1UnreachableShortCircuits(t *testing.T) {
 	}
 	if rep.SkippedCount != 5 {
 		t.Fatalf("expected remaining 5 gates skipped, got %d", rep.SkippedCount)
+	}
+}
+
+func TestValidateAndNormalizeFindingSchema(t *testing.T) {
+	// Valid finding should be enriched with canonical CWE & OWASP metadata.
+	f, err := ValidateAndNormalizeFinding(CandidateFinding{
+		VulnClass: "CORS Misconfiguration",
+		Name:      "Wildcard Origin With Credentials",
+		Severity:  "MED",
+		Summary:   "Server reflects arbitrary Origin header alongside Access-Control-Allow-Credentials: true.",
+		Evidence:  "GET /api/me -> ACAO: * | ACAC: true",
+		URL:       "https://app.example.test/api/me",
+	})
+	if err != nil {
+		t.Fatalf("expected valid finding, got error: %v", err)
+	}
+	if f.Severity != "medium" {
+		t.Fatalf("expected normalized severity=medium, got %q", f.Severity)
+	}
+	if f.CWE != "CWE-942" || !strings.Contains(f.Evidence, "CWE-942") {
+		t.Fatalf("expected CWE-942 enrichment, got cwe=%q ev=%q", f.CWE, f.Evidence)
+	}
+
+	// Placeholder/hallucinated evidence must be rejected.
+	if _, err := ValidateAndNormalizeFinding(CandidateFinding{
+		Name:     "Fake Finding",
+		Summary:  "Some long summary without real proof.",
+		Evidence: "TBD",
+	}); err == nil {
+		t.Fatalf("expected placeholder evidence to be rejected by schema validator")
+	}
+}
+
+func TestBundleParsersAndLoginSequence(t *testing.T) {
+	tmp := t.TempDir()
+	openapiPath := filepath.Join(tmp, "openapi.json")
+	_ = os.WriteFile(openapiPath, []byte(`{
+		"openapi": "3.0.0",
+		"paths": {
+			"/api/health": {"get": {}},
+			"/api/admin/users/{id}": {"get": {"security": [{"bearerAuth": []}]}},
+			"/logout": {"post": {}}
+		}
+	}`), 0o600)
+
+	postmanPath := filepath.Join(tmp, "postman.json")
+	_ = os.WriteFile(postmanPath, []byte(`{
+		"item": [{
+			"name": "Profile",
+			"request": {
+				"url": {"raw": "{{baseUrl}}/api/profile"},
+				"header": [{"key": "X-API-Key", "value": "demo-key-123"}]
+			}
+		}]
+	}`), 0o600)
+
+	harPath := filepath.Join(tmp, "explore.har")
+	_ = os.WriteFile(harPath, []byte(`{
+		"log": {"entries": [
+			{"request": {"url": "https://target.test/dashboard"}},
+			{"request": {"url": "https://target.test/logout"}}
+		]}
+	}`), 0o600)
+
+	bundle := &db.ScanContextBundle{
+		AuthType:          "login_sequence",
+		OpenAPIPath:       openapiPath,
+		PostmanPath:       postmanPath,
+		ManualExplorePath: harPath,
+		ExcludePaths:      []string{"/logout"},
+		RateLimitRPS:      8,
+	}
+	inputs := LoadBundleInputs(bundle, "https://target.test")
+	if len(inputs.SeedURLs) < 3 {
+		t.Fatalf("expected >=3 seed URLs from OpenAPI+Postman+HAR, got %v", inputs.SeedURLs)
+	}
+	for _, u := range inputs.SeedURLs {
+		if strings.Contains(u, "/logout") {
+			t.Fatalf("excluded /logout should not appear in SeedURLs: %v", inputs.SeedURLs)
+		}
+	}
+	if inputs.Headers["X-API-Key"] != "demo-key-123" {
+		t.Fatalf("expected Postman X-API-Key header, got %v", inputs.Headers)
+	}
+
+	// Verify deterministic LoginSequence replay against mock auth server.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/login" && r.Method == http.MethodPost {
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: "abc999"})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":{"access_token":"tok-xyz-123"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	hdrs, reqs, _, err := ExecuteLoginSequence(context.Background(), srv.Client(), srv.URL, map[string]any{
+		"login_url":       "/api/login",
+		"username":        "tester",
+		"password":        "pass1234",
+		"token_json_path": "data.access_token",
+	})
+	if err != nil {
+		t.Fatalf("expected LoginSequence success, got error: %v", err)
+	}
+	if reqs != 1 || hdrs["Authorization"] != "Bearer tok-xyz-123" || !strings.Contains(hdrs["Cookie"], "sid=abc999") {
+		t.Fatalf("unexpected LoginSequence result: reqs=%d hdrs=%v", reqs, hdrs)
+	}
+}
+
+func TestExternalToolParsers(t *testing.T) {
+	hx := ParseHTTPXJSON([]byte(`{"url":"https://app.test","status_code":200,"title":"Demo","webserver":"nginx","tech":["React","Express"]}` + "\n"))
+	if len(hx) != 1 || hx[0].WebServer != "nginx" || len(hx[0].Tech) != 2 {
+		t.Fatalf("unexpected httpx parse: %+v", hx)
+	}
+
+	kt := ParseKatanaJSONL([]byte(`{"request":{"endpoint":"https://app.test/api/v1/items"}}`+"\n"+`{"request":{"endpoint":"https://other.test/bad"}}`+"\n"+`{"request":{"endpoint":"https://app.test/logout"}}`+"\n"), "app.test", []string{"/logout"})
+	if len(kt) != 1 || kt[0] != "https://app.test/api/v1/items" {
+		t.Fatalf("unexpected katana parse: %v", kt)
+	}
+
+	nuc := ParseNucleiJSONL([]byte(`{"template-id":"cors-misconfig","matched-at":"https://app.test/api","info":{"name":"Permissive CORS","severity":"medium","description":"Reflects arbitrary origin","classification":{"cwe-id":["CWE-942"]}}}` + "\n"))
+	if len(nuc) != 1 || nuc[0].CWE != "CWE-942" || nuc[0].SourceTool != "nuclei" {
+		t.Fatalf("unexpected nuclei parse: %+v", nuc)
+	}
+
+	sg := ParseSemgrepJSON([]byte(`{"results":[{"check_id":"python.sql-injection","path":"/repo/app.py","start":{"line":42},"extra":{"message":"Unsanitized SQL query","severity":"ERROR","lines":"cur.execute(f'SELECT * FROM u WHERE id={uid}')","metadata":{"cwe":["CWE-89"]}}}]}`), "/repo", "opengrep")
+	if len(sg) != 1 || sg[0].FilePath != "app.py" || sg[0].Line != 42 || !sg[0].Confirmed {
+		t.Fatalf("unexpected semgrep/opengrep parse: %+v", sg)
+	}
+}
+
+func TestExecuteSASTFiveStagePipeline(t *testing.T) {
+	repo := t.TempDir()
+	_ = os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module demo\ngo 1.22\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(repo, "app.py"), []byte(
+		"import subprocess\n"+
+			"AWS_KEY = 'AKIA1234567890ABCDEF'\n"+
+			"def run_user(cmd):\n"+
+			"    subprocess.run(cmd, shell=True)\n"+
+			"def get_user(cur, uid):\n"+
+			"    cur.execute(f\"SELECT * FROM users WHERE id = {uid}\")\n",
+	), 0o600)
+	_ = os.WriteFile(filepath.Join(repo, "Dockerfile"), []byte("FROM python:3.12\nUSER root\n"), 0o600)
+	// Excluded vendor directory that must be skipped by S2
+	_ = os.MkdirAll(filepath.Join(repo, "node_modules", "pkg"), 0o755)
+	_ = os.WriteFile(filepath.Join(repo, "node_modules", "pkg", "bad.js"), []byte("eval(userInput)\n"), 0o600)
+
+	plan := ResolveGatePlan(PlanRequest{Operation: "sast"})
+	if len(plan) != 5 || plan[0].ID != GateSASTDiscovery || plan[4].ID != GateSASTConsolidate {
+		t.Fatalf("expected 5 SAST gates S1..S5, got %+v", plan)
+	}
+
+	st := &RunState{
+		TaskID:               99,
+		ScanKind:             "sast",
+		SourcePath:           repo,
+		DisableExternalTools: true,
+	}
+	var recorded []CandidateFinding
+	var lastTel db.ScanTelemetry
+	ifaCalled := false
+
+	rep := ExecutePipeline(context.Background(), plan, st, Callbacks{
+		RecordFinding: func(_ context.Context, _ int64, f CandidateFinding) error {
+			recorded = append(recorded, f)
+			return nil
+		},
+		SaveTelemetry: func(tel db.ScanTelemetry) error {
+			lastTel = tel
+			return nil
+		},
+		RunAI: func(_ context.Context, spec GateSpec, stage string, logicOut LogicOutput, _ int64) (string, int, string, bool, error) {
+			if spec.ID == GateSASTIFAVerify && stage == "ai_refine" {
+				ifaCalled = true
+				return "AI IFA verified SQLi and OS command injection candidates", 2, "qwen3.5-9b", true, nil
+			}
+			return "ok", 0, "qwen3.5-9b", true, nil
+		},
+	})
+
+	if rep.GateStatus != "ready" || rep.ExitCode != "Success" {
+		t.Fatalf("expected ready/Success, got %s/%s (%s)", rep.GateStatus, rep.ExitCode, rep.ExitReason)
+	}
+	if !ifaCalled {
+		t.Fatalf("expected Gate S4 AI IFA verifier to be invoked on ambiguous SAST candidates")
+	}
+	if len(recorded) == 0 {
+		t.Fatalf("expected at least 1 deterministic high-confidence SAST finding (hardcoded AWS key)")
+	}
+	for _, f := range recorded {
+		if strings.Contains(f.FilePath, "node_modules") {
+			t.Fatalf("excluded node_modules file should not produce findings: %+v", f)
+		}
+	}
+	if lastTel.ScanKind != "sast" || lastTel.FilesScanned < 2 || lastTel.FilesSkipped < 1 {
+		t.Fatalf("unexpected SAST telemetry: %+v", lastTel)
+	}
+}
+
+func TestSoft404CanarySuppressesSPAFalsePositives(t *testing.T) {
+	// SPA catch-all returns HTTP 200 index.html for EVERY path (the #1 cause of false positives in legacy DAST).
+	spaHTML := `<!doctype html><html><head><title>Gov Portal SPA</title></head><body><div id="root">Loading...</div></body></html>`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(spaHTML))
+	}))
+	defer srv.Close()
+
+	st := &RunState{TaskID: 201, TargetURL: srv.URL, HTTPClient: srv.Client(), DisableExternalTools: true}
+	exp := AuditSignedExposures(context.Background(), st)
+	if len(exp) != 0 {
+		t.Fatalf("expected 0 false-positive exposures on SPA catch-all, got %+v", exp)
+	}
+	if st.Soft404 == nil || !st.Soft404.Calibrated || st.Soft404Suppressed < 4 {
+		t.Fatalf("expected Soft-404 canary calibrated and >=4 suppressed, got cal=%v supp=%d", st.Soft404, st.Soft404Suppressed)
+	}
+
+	g6 := runGate6AccessControl(context.Background(), st)
+	if len(g6.Findings) != 0 {
+		t.Fatalf("expected Gate G6 to suppress SPA HTTP-200 catch-all on /admin, got %+v", g6.Findings)
+	}
+}
+
+func TestActiveCORSReflectionSignedExposuresAndJSMiner(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if orig := r.Header.Get("Origin"); orig != "" {
+			w.Header().Set("Access-Control-Allow-Origin", orig)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+		}
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><title>Target</title></head><body><script src="/static/app.js"></script></body></html>`))
+		case "/static/app.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte(`const ep = "/api/internal/export"; const key = "AKIA9988776655443322";`))
+		case "/.git/HEAD":
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("ref: refs/heads/main\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	plan := ResolveGatePlan(PlanRequest{Operation: "full", TemplateID: "adaptive_hunter"})
+	st := &RunState{TaskID: 202, TargetURL: srv.URL, HTTPClient: srv.Client(), DisableExternalTools: true}
+	var recorded []CandidateFinding
+	rep := ExecutePipeline(context.Background(), plan, st, Callbacks{
+		RecordFinding: func(_ context.Context, _ int64, f CandidateFinding) error {
+			recorded = append(recorded, f)
+			return nil
+		},
+	})
+
+	var sawCORS, sawGit, sawJSSecret bool
+	for _, f := range recorded {
+		if f.EvidenceSHA256 == "" || f.NCSAControl == "" || f.ISO27001 == "" {
+			t.Fatalf("expected SHA256 + ISO27001 + NCSA compliance refs on every finding, got %+v", f)
+		}
+		if f.CWE == "CWE-942" && f.Severity == "high" && f.POELevel == "L2" {
+			sawCORS = true
+		}
+		if f.CWE == "CWE-538" && strings.Contains(f.URL, "/.git/HEAD") {
+			sawGit = true
+		}
+		if f.CWE == "CWE-798" && strings.Contains(f.URL, "/static/app.js") {
+			sawJSSecret = true
+		}
+	}
+	if !sawCORS || !sawGit || !sawJSSecret {
+		t.Fatalf("expected CORS=%v, Git=%v, JSSecret=%v (all findings=%+v)", sawCORS, sawGit, sawJSSecret, recorded)
+	}
+	if rep.Telemetry.TrustScore < 85 || !strings.Contains(rep.Telemetry.AssuranceLevel, "High") {
+		t.Fatalf("expected High Audit-Ready trust score >=85, got %d (%s)", rep.Telemetry.TrustScore, rep.Telemetry.AssuranceLevel)
+	}
+}
+
+func TestSCADependencyAuditAndOfflineAdvisories(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"dependencies":{"lodash":"4.17.15","express":"*"}}`), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "requirements.txt"), []byte("pyyaml==5.3.1\nrequests==2.32.3\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module demo\ngo 1.22\nrequire golang.org/x/net v0.20.0\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte("FROM python:latest\nUSER app\n"), 0o600)
+
+	deps, rawFindings := AuditProjectDependencies(dir, []string{"package.json", "requirements.txt", "go.mod", "Dockerfile"})
+	if len(deps) < 5 {
+		t.Fatalf("expected >=5 SBOM dependencies, got %d", len(deps))
+	}
+	var cves, unpinned int
+	for _, rf := range rawFindings {
+		f, err := ValidateAndNormalizeFinding(rf)
+		if err != nil {
+			t.Fatalf("SCA finding failed schema validation: %v", err)
+		}
+		if f.CWE == "CWE-1104" {
+			cves++
+		}
+		if f.CWE == "CWE-1357" {
+			unpinned++
+		}
+		if !strings.Contains(f.NCSAControl, "NCSA-SupplyChain") {
+			t.Fatalf("expected NCSA-SupplyChain control mapping, got %q", f.NCSAControl)
+		}
+	}
+	if cves < 3 || unpinned < 2 {
+		t.Fatalf("expected >=3 offline CVE findings and >=2 unpinned dependency findings, got cves=%d unpinned=%d", cves, unpinned)
 	}
 }

@@ -109,32 +109,58 @@ type TaskQualityGate struct {
 
 // QuickGateResult records the deterministic + single-AI outcome of one Gate in Quick Scan mode.
 type QuickGateResult struct {
-	GateID        string `json:"gate_id"`                  // G1..G6 | GR
-	GateName      string `json:"gate_name"`                // human-readable gate title
-	Phase         string `json:"phase"`                    // explore | test | verify
-	IntentID      int64  `json:"intent_id,omitempty"`      // linked Exploration Graph intent node
-	Outcome       string `json:"outcome"`                  // passed | passed_ai_refined | passed_ai_fallback | failed_waf_blocked | failed_auth_required | failed_unreachable | failed_tool_error | skipped | running
-	Stage         string `json:"stage"`                    // logic | ai_refine | ai_fallback | skipped
-	DurationMs    int64  `json:"duration_ms"`
-	Summary       string `json:"summary"`
-	FailureCode   string `json:"failure_code,omitempty"`   // WAFBlocked | AuthRequired | Unreachable | ToolError
-	FailureDetail string `json:"failure_detail,omitempty"`
-	FindingsCount int    `json:"findings_count"`
-	AssetsCount   int    `json:"assets_count"`
-	AIUsed        bool   `json:"ai_used"`
-	ModelUsed     string `json:"model_used,omitempty"`
-	FinishedAt    string `json:"finished_at,omitempty"`
+	GateID        string   `json:"gate_id"`                  // G1..G6 | GR | S1..S5
+	GateName      string   `json:"gate_name"`                // human-readable gate title
+	Phase         string   `json:"phase"`                    // explore | test | verify | discover | filter | scan | ifa | report
+	IntentID      int64    `json:"intent_id,omitempty"`      // linked Exploration Graph intent node
+	Outcome       string   `json:"outcome"`                  // passed | passed_ai_refined | passed_ai_fallback | failed_waf_blocked | failed_auth_required | failed_unreachable | failed_tool_error | skipped | running
+	Stage         string   `json:"stage"`                    // logic | ai_refine | ai_fallback | skipped
+	DurationMs    int64    `json:"duration_ms"`
+	Summary       string   `json:"summary"`
+	FailureCode   string   `json:"failure_code,omitempty"`   // WAFBlocked | AuthRequired | Unreachable | ToolError
+	FailureDetail string   `json:"failure_detail,omitempty"`
+	FindingsCount int      `json:"findings_count"`
+	AssetsCount   int      `json:"assets_count"`
+	VisitedPages  int      `json:"visited_pages,omitempty"`
+	RequestsSent  int      `json:"requests_sent,omitempty"`
+	ToolsUsed     []string `json:"tools_used,omitempty"`
+	AIUsed        bool     `json:"ai_used"`
+	ModelUsed     string   `json:"model_used,omitempty"`
+	FinishedAt    string   `json:"finished_at,omitempty"`
 }
 
-// TaskScanProfile tracks AppScan-style ScanOperation mode, 2-tier ScanEngine (quick vs deep),
-// incremental baseline, attached bundle, and Quick Scan gate scorecard.
+// ScanTelemetry captures live per-run execution counters & audit assurance metrics for Quick Scan DAST & SAST pipelines.
+type ScanTelemetry struct {
+	ScanKind          string   `json:"scan_kind,omitempty"`          // dast | sast
+	VisitedPages      int      `json:"visited_pages"`
+	RequestsSent      int      `json:"requests_sent"`
+	FilesScanned      int      `json:"files_scanned,omitempty"`
+	FilesSkipped      int      `json:"files_skipped,omitempty"`
+	DependenciesCount int      `json:"dependencies_count,omitempty"`
+	Languages         []string `json:"languages,omitempty"`
+	CurrentPhase      string   `json:"current_phase,omitempty"`
+	CurrentGate       string   `json:"current_gate,omitempty"`
+	ActiveTools       []string `json:"active_tools,omitempty"`
+	FindingsTotal     int      `json:"findings_total"`
+	Soft404Calibrated bool     `json:"soft404_calibrated,omitempty"`
+	Soft404Suppressed int      `json:"soft404_suppressed,omitempty"`
+	TrustScore        int      `json:"trust_score,omitempty"`        // 0..100 deterministic audit assurance score
+	AssuranceLevel    string   `json:"assurance_level,omitempty"`    // High (Audit-Ready) | Moderate (Partial Coverage) | Low (Review Required)
+	ExitCode          string   `json:"exit_code,omitempty"`
+	UpdatedAt         string   `json:"updated_at,omitempty"`
+}
+
+// TaskScanProfile tracks ScanOperation mode, 2-tier ScanEngine (quick vs deep),
+// incremental baseline, attached bundle, live telemetry, SAST source path, and Quick Scan gate scorecard.
 type TaskScanProfile struct {
 	TaskID              int64             `json:"task_id"`
-	ScanMode            string            `json:"scan_mode"`                        // full | explore_only | test_only | retest | report_only | retry_failed
+	ScanMode            string            `json:"scan_mode"`                        // full | explore_only | test_only | retest | report_only | retry_failed | sast
 	ScanEngine          string            `json:"scan_engine"`                      // deep | quick
 	QuickModelProfileID int64             `json:"quick_model_profile_id,omitempty"` // optional per-task single-model override
-	QuickGates          []string          `json:"quick_gates,omitempty"`            // optional explicit gate subset (G1..G6)
+	QuickGates          []string          `json:"quick_gates,omitempty"`            // optional explicit gate subset (G1..G6 or S1..S5)
 	GateResults         []QuickGateResult `json:"gate_results,omitempty"`           // latest per-gate scorecard
+	Telemetry           *ScanTelemetry    `json:"telemetry,omitempty"`              // live execution counters
+	SourcePath          string            `json:"source_path,omitempty"`            // target repo path or git URL for SAST Quick Scan
 	QuickRunning        bool              `json:"quick_running,omitempty"`          // runtime flag populated by server
 	BaselineTaskID      int64             `json:"baseline_task_id,omitempty"`
 	BundleID            int64             `json:"bundle_id,omitempty"`
@@ -153,22 +179,23 @@ type ReferenceBaselineItem struct {
 	FindingCount int    `json:"finding_count"`
 }
 
-// ScanContextBundle stores reusable authentication, OpenAPI/Postman specs, and test policy rules.
+// ScanContextBundle stores reusable authentication, OpenAPI/Postman/HAR specs, and test policy rules.
 type ScanContextBundle struct {
-	ID            int64          `json:"id"`
-	Name          string         `json:"name"`
-	TargetPattern string         `json:"target_pattern"`
-	CompanyID     *int64         `json:"company_id,omitempty"`
-	AuthType      string         `json:"auth_type"` // none | api_key | bearer_token | cookie_session | login_sequence
-	AuthConfig    map[string]any `json:"auth_config"`
-	OpenAPIPath   string         `json:"openapi_path"`
-	PostmanPath   string         `json:"postman_path"`
-	TestPolicy    string         `json:"test_policy"` // standard | fast_passive | owasp_api_top10 | owasp_web_full | code_script_audit
-	ExcludePaths  []string       `json:"exclude_paths"`
-	RateLimitRPS  int            `json:"rate_limit_rps"`
-	Notes         string         `json:"notes"`
-	CreatedAt     time.Time      `json:"created_at"`
-	UpdatedAt     time.Time      `json:"updated_at"`
+	ID                int64          `json:"id"`
+	Name              string         `json:"name"`
+	TargetPattern     string         `json:"target_pattern"`
+	CompanyID         *int64         `json:"company_id,omitempty"`
+	AuthType          string         `json:"auth_type"` // none | api_key | bearer_token | cookie_session | login_sequence
+	AuthConfig        map[string]any `json:"auth_config"`
+	OpenAPIPath       string         `json:"openapi_path"`
+	PostmanPath       string         `json:"postman_path"`
+	ManualExplorePath string         `json:"manual_explore_path"` // HAR or newline URL seed file
+	TestPolicy        string         `json:"test_policy"`         // standard | fast_passive | owasp_api_top10 | owasp_web_full | code_script_audit
+	ExcludePaths      []string       `json:"exclude_paths"`
+	RateLimitRPS      int            `json:"rate_limit_rps"`
+	Notes             string         `json:"notes"`
+	CreatedAt         time.Time      `json:"created_at"`
+	UpdatedAt         time.Time      `json:"updated_at"`
 }
 
 // EnsureEnterpriseTables idempotently adds AppScan-inspired governance columns and tables.
@@ -233,6 +260,9 @@ ALTER TABLE task_scan_profiles ADD COLUMN IF NOT EXISTS scan_engine            T
 ALTER TABLE task_scan_profiles ADD COLUMN IF NOT EXISTS quick_model_profile_id BIGINT;
 ALTER TABLE task_scan_profiles ADD COLUMN IF NOT EXISTS quick_gates_json       JSONB NOT NULL DEFAULT '[]';
 ALTER TABLE task_scan_profiles ADD COLUMN IF NOT EXISTS gate_results_json      JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE task_scan_profiles ADD COLUMN IF NOT EXISTS telemetry_json         JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE task_scan_profiles ADD COLUMN IF NOT EXISTS source_path            TEXT NOT NULL DEFAULT '';
+ALTER TABLE scan_context_bundles ADD COLUMN IF NOT EXISTS manual_explore_path  TEXT NOT NULL DEFAULT '';
 `)
 	return err
 }
@@ -900,14 +930,16 @@ func (d *DB) GetTaskScanProfile(taskID int64) (*TaskScanProfile, error) {
 		PhaseTimings: map[string]int64{},
 	}
 	var baseID, bundleID, quickModelID sql.NullInt64
-	var timingsRaw, gatesRaw, resultsRaw []byte
+	var timingsRaw, gatesRaw, resultsRaw, telemetryRaw []byte
 	err := d.QueryRow(`
 		SELECT scan_mode, COALESCE(scan_engine, 'deep'), quick_model_profile_id,
 		       COALESCE(quick_gates_json, '[]'::jsonb), COALESCE(gate_results_json, '[]'::jsonb),
+		       COALESCE(telemetry_json, '{}'::jsonb), COALESCE(source_path, ''),
 		       baseline_task_id, bundle_id, is_reference_baseline, phase_timings_json, updated_at
 		FROM task_scan_profiles
 		WHERE task_id = $1`, taskID).Scan(
 		&p.ScanMode, &p.ScanEngine, &quickModelID, &gatesRaw, &resultsRaw,
+		&telemetryRaw, &p.SourcePath,
 		&baseID, &bundleID, &p.IsReferenceBaseline, &timingsRaw, &p.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
@@ -931,14 +963,20 @@ func (d *DB) GetTaskScanProfile(taskID int64) (*TaskScanProfile, error) {
 	_ = json.Unmarshal(gatesRaw, &p.QuickGates)
 	_ = json.Unmarshal(resultsRaw, &p.GateResults)
 	_ = json.Unmarshal(timingsRaw, &p.PhaseTimings)
+	if len(telemetryRaw) > 2 && string(telemetryRaw) != "{}" && string(telemetryRaw) != "null" {
+		var tel ScanTelemetry
+		if json.Unmarshal(telemetryRaw, &tel) == nil {
+			p.Telemetry = &tel
+		}
+	}
 	return p, nil
 }
 
 // UpsertTaskScanProfile persists ScanOperation mode, scan_engine (quick|deep), gate scorecard,
-// baseline linkage, and bundle attachment.
+// live telemetry, SAST source_path, baseline linkage, and bundle attachment.
 func (d *DB) UpsertTaskScanProfile(p TaskScanProfile) error {
 	validModes := map[string]bool{
-		"full": true, "explore_only": true, "test_only": true, "retest": true, "report_only": true, "retry_failed": true,
+		"full": true, "explore_only": true, "test_only": true, "retest": true, "report_only": true, "retry_failed": true, "sast": true,
 	}
 	mode := strings.ToLower(strings.TrimSpace(p.ScanMode))
 	if !validModes[mode] {
@@ -966,6 +1004,12 @@ func (d *DB) UpsertTaskScanProfile(p TaskScanProfile) error {
 	if len(resultsRaw) == 0 || string(resultsRaw) == "null" {
 		resultsRaw = []byte("[]")
 	}
+	telemetryRaw := []byte("{}")
+	if p.Telemetry != nil {
+		if b, err := json.Marshal(p.Telemetry); err == nil && len(b) > 0 && string(b) != "null" {
+			telemetryRaw = b
+		}
+	}
 	timingsRaw, _ := json.Marshal(p.PhaseTimings)
 	if len(timingsRaw) == 0 || string(timingsRaw) == "null" {
 		timingsRaw = []byte("{}")
@@ -973,21 +1017,24 @@ func (d *DB) UpsertTaskScanProfile(p TaskScanProfile) error {
 	_, err := d.Exec(`
 		INSERT INTO task_scan_profiles (
 		    task_id, scan_mode, scan_engine, quick_model_profile_id, quick_gates_json, gate_results_json,
-		    baseline_task_id, bundle_id, is_reference_baseline, phase_timings_json, updated_at
+		    telemetry_json, source_path, baseline_task_id, bundle_id, is_reference_baseline, phase_timings_json, updated_at
 		)
-		VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, $10::jsonb, now())
+		VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8, $9, $10, $11, $12::jsonb, now())
 		ON CONFLICT (task_id) DO UPDATE
 		SET scan_mode              = EXCLUDED.scan_mode,
 		    scan_engine            = EXCLUDED.scan_engine,
 		    quick_model_profile_id = EXCLUDED.quick_model_profile_id,
 		    quick_gates_json       = EXCLUDED.quick_gates_json,
 		    gate_results_json      = EXCLUDED.gate_results_json,
+		    telemetry_json         = EXCLUDED.telemetry_json,
+		    source_path            = EXCLUDED.source_path,
 		    baseline_task_id       = EXCLUDED.baseline_task_id,
 		    bundle_id              = EXCLUDED.bundle_id,
 		    is_reference_baseline  = EXCLUDED.is_reference_baseline,
 		    phase_timings_json     = EXCLUDED.phase_timings_json,
 		    updated_at             = now()`,
 		p.TaskID, mode, engine, quickModelPtr, string(gatesRaw), string(resultsRaw),
+		string(telemetryRaw), strings.TrimSpace(p.SourcePath),
 		basePtr, bundlePtr, p.IsReferenceBaseline, string(timingsRaw))
 	return err
 }
@@ -1018,11 +1065,11 @@ func (d *DB) ListReferenceBaselines() ([]ReferenceBaselineItem, error) {
 	return out, rows.Err()
 }
 
-// ListScanBundles returns all saved reusable Auth / OpenAPI / Postman / TestPolicy bundles.
+// ListScanBundles returns all saved reusable Auth / OpenAPI / Postman / HAR / TestPolicy bundles.
 func (d *DB) ListScanBundles() ([]ScanContextBundle, error) {
 	rows, err := d.Query(`
 		SELECT id, name, target_pattern, company_id, auth_type, auth_config_json,
-		       openapi_path, postman_path, test_policy, exclude_paths, rate_limit_rps, notes, created_at, updated_at
+		       openapi_path, postman_path, COALESCE(manual_explore_path, ''), test_policy, exclude_paths, rate_limit_rps, notes, created_at, updated_at
 		FROM scan_context_bundles
 		ORDER BY updated_at DESC, id DESC`)
 	if err != nil {
@@ -1036,7 +1083,7 @@ func (d *DB) ListScanBundles() ([]ScanContextBundle, error) {
 		var authRaw, exclRaw []byte
 		if rows.Scan(
 			&b.ID, &b.Name, &b.TargetPattern, &cid, &b.AuthType, &authRaw,
-			&b.OpenAPIPath, &b.PostmanPath, &b.TestPolicy, &exclRaw, &b.RateLimitRPS, &b.Notes, &b.CreatedAt, &b.UpdatedAt,
+			&b.OpenAPIPath, &b.PostmanPath, &b.ManualExplorePath, &b.TestPolicy, &exclRaw, &b.RateLimitRPS, &b.Notes, &b.CreatedAt, &b.UpdatedAt,
 		) != nil {
 			continue
 		}
@@ -1067,11 +1114,11 @@ func (d *DB) GetScanBundle(id int64) (*ScanContextBundle, error) {
 	var authRaw, exclRaw []byte
 	err := d.QueryRow(`
 		SELECT id, name, target_pattern, company_id, auth_type, auth_config_json,
-		       openapi_path, postman_path, test_policy, exclude_paths, rate_limit_rps, notes, created_at, updated_at
+		       openapi_path, postman_path, COALESCE(manual_explore_path, ''), test_policy, exclude_paths, rate_limit_rps, notes, created_at, updated_at
 		FROM scan_context_bundles
 		WHERE id = $1`, id).Scan(
 		&b.ID, &b.Name, &b.TargetPattern, &cid, &b.AuthType, &authRaw,
-		&b.OpenAPIPath, &b.PostmanPath, &b.TestPolicy, &exclRaw, &b.RateLimitRPS, &b.Notes, &b.CreatedAt, &b.UpdatedAt,
+		&b.OpenAPIPath, &b.PostmanPath, &b.ManualExplorePath, &b.TestPolicy, &exclRaw, &b.RateLimitRPS, &b.Notes, &b.CreatedAt, &b.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -1118,23 +1165,23 @@ func (d *DB) SaveScanBundle(b *ScanContextBundle) (int64, error) {
 		_, err := d.Exec(`
 			UPDATE scan_context_bundles
 			SET name = $2, target_pattern = $3, company_id = $4, auth_type = $5,
-			    auth_config_json = $6::jsonb, openapi_path = $7, postman_path = $8,
-			    test_policy = $9, exclude_paths = $10::jsonb, rate_limit_rps = $11,
-			    notes = $12, updated_at = now()
+			    auth_config_json = $6::jsonb, openapi_path = $7, postman_path = $8, manual_explore_path = $9,
+			    test_policy = $10, exclude_paths = $11::jsonb, rate_limit_rps = $12,
+			    notes = $13, updated_at = now()
 			WHERE id = $1`,
 			b.ID, name, strings.TrimSpace(b.TargetPattern), b.CompanyID, authType,
-			string(authRaw), strings.TrimSpace(b.OpenAPIPath), strings.TrimSpace(b.PostmanPath),
+			string(authRaw), strings.TrimSpace(b.OpenAPIPath), strings.TrimSpace(b.PostmanPath), strings.TrimSpace(b.ManualExplorePath),
 			policy, string(exclRaw), rps, strings.TrimSpace(b.Notes))
 		return b.ID, err
 	}
 	var id int64
 	err := d.QueryRow(`
 		INSERT INTO scan_context_bundles
-			(name, target_pattern, company_id, auth_type, auth_config_json, openapi_path, postman_path, test_policy, exclude_paths, rate_limit_rps, notes)
-		VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9::jsonb, $10, $11)
+			(name, target_pattern, company_id, auth_type, auth_config_json, openapi_path, postman_path, manual_explore_path, test_policy, exclude_paths, rate_limit_rps, notes)
+		VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10::jsonb, $11, $12)
 		RETURNING id`,
 		name, strings.TrimSpace(b.TargetPattern), b.CompanyID, authType, string(authRaw),
-		strings.TrimSpace(b.OpenAPIPath), strings.TrimSpace(b.PostmanPath),
+		strings.TrimSpace(b.OpenAPIPath), strings.TrimSpace(b.PostmanPath), strings.TrimSpace(b.ManualExplorePath),
 		policy, string(exclRaw), rps, strings.TrimSpace(b.Notes)).Scan(&id)
 	return id, err
 }

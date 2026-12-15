@@ -93,6 +93,7 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
   const [scanEngine, setScanEngine] = React.useState<"quick" | "deep">("deep");
   const [engineInitialized, setEngineInitialized] = React.useState(false);
   const [rerunTemplate, setRerunTemplate] = React.useState<string>("__keep__");
+  const [sastSourcePath, setSastSourcePath] = React.useState<string>("");
 
   // Bundle editor state
   const [showNewBundle, setShowNewBundle] = React.useState(false);
@@ -102,6 +103,7 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
   const [bAuthHeader, setBAuthHeader] = React.useState("");
   const [bOpenAPI, setBOpenAPI] = React.useState("");
   const [bPostman, setBPostman] = React.useState("");
+  const [bManualExplore, setBManualExplore] = React.useState("");
   const [bPolicy, setBPolicy] = React.useState("standard");
   const [bRateLimit, setBRateLimit] = React.useState("5");
   const [bExcludes, setBExcludes] = React.useState("");
@@ -144,6 +146,7 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
 
   const openApiInputRef = React.useRef<HTMLInputElement>(null);
   const postmanInputRef = React.useRef<HTMLInputElement>(null);
+  const manualExploreInputRef = React.useRef<HTMLInputElement>(null);
 
   const loadPentagiModules = React.useCallback(
     async (searchQ?: string) => {
@@ -185,6 +188,9 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
         setScanEngine(ov.profile.scan_engine);
         setEngineInitialized(true);
       }
+      if (ov.profile?.source_path && !sastSourcePath) {
+        setSastSourcePath(ov.profile.source_path);
+      }
       // Collect unique CVEs and enrich with EPSS + CISA KEV + VEX
       const cves = new Set<string>();
       const vexMap: Record<string, { status: string; justification: string }> = {};
@@ -204,7 +210,7 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
             for (const it of res.items ?? []) byId[it.cve] = it;
             setCveIntel(byId);
           })
-          .catch(() => {});
+          .catch(() => { });
       }
     } catch (e) {
       toast.error("โหลดข้อมูล Governance ไม่สำเร็จ: " + (e as Error).message);
@@ -230,12 +236,13 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
     }
   }
 
-  async function uploadSpec(kind: "openapi" | "postman", file: File) {
+  async function uploadSpec(kind: "openapi" | "postman" | "manual_explore", file: File) {
     setBusy(`upload-${kind}`);
     try {
       const res = await api.enterpriseUploadBundleSpec(kind, file);
       if (kind === "openapi") setBOpenAPI(res.path);
-      else setBPostman(res.path);
+      else if (kind === "postman") setBPostman(res.path);
+      else setBManualExplore(res.path);
       toast.success(`อัปโหลดไฟล์ ${res.name} ลง ${res.path} สำเร็จ`);
     } catch (e) {
       toast.error((e as Error).message);
@@ -250,12 +257,19 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
       return;
     }
     await runAction("save-bundle", async () => {
-      const authConfig: Record<string, unknown> = {};
+      let authConfig: Record<string, unknown> = {};
       if (bAuthType !== "none" && bAuthHeader.trim()) {
         if (bAuthType === "cookie_session") authConfig.cookie = bAuthHeader.trim();
-        else if (bAuthType === "api_key") authConfig.api_key = bAuthHeader.trim();
-        else if (bAuthType === "login_sequence") authConfig.login_steps = bAuthHeader.trim();
-        else authConfig.authorization = bAuthHeader.trim();
+        else if (bAuthType === "api_key") authConfig.value = bAuthHeader.trim();
+        else if (bAuthType === "login_sequence") {
+          try {
+            const parsed = JSON.parse(bAuthHeader.trim());
+            if (parsed && typeof parsed === "object") authConfig = parsed as Record<string, unknown>;
+            else authConfig.login_steps = bAuthHeader.trim();
+          } catch {
+            authConfig.login_steps = bAuthHeader.trim();
+          }
+        } else authConfig.token = bAuthHeader.trim();
       }
       const excludes = bExcludes
         .split(/[\n,]/)
@@ -268,6 +282,7 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
         auth_config: authConfig,
         openapi_path: bOpenAPI.trim(),
         postman_path: bPostman.trim(),
+        manual_explore_path: bManualExplore.trim(),
         test_policy: bPolicy,
         exclude_paths: excludes,
         rate_limit_rps: Number(bRateLimit) || 5,
@@ -280,6 +295,7 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
       setBAuthHeader("");
       setBOpenAPI("");
       setBPostman("");
+      setBManualExplore("");
       setBExcludes("");
       setBNotes("");
       toast.success("บันทึกและผูก Scan Context Bundle กับภารกิจนี้แล้ว");
@@ -470,7 +486,7 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
                       });
                       toast.success(
                         res.message ||
-                          `รันโหมด ${m.label} (${scanEngine === "quick" ? "Quick Scan" : "Deep Scan"}) เรียบร้อย`,
+                        `รันโหมด ${m.label} (${scanEngine === "quick" ? "Quick Scan" : "Deep Scan"}) เรียบร้อย`,
                       );
                       if (m.id === "report_only" && onOpenReport) onOpenReport();
                     })
@@ -489,6 +505,89 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
               );
             })}
           </div>
+
+          {/* 5-Stage SAST Quick Scan Runner */}
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/20 p-3 text-xs">
+            <div className="flex flex-col gap-0.5 mr-2">
+              <span className="font-medium text-foreground">SAST Quick Scan (5-Stage + AI IFA)</span>
+              <span className="text-[11px] text-muted-foreground">
+                Discovery → Exclusions → Static RE2 / Semgrep → AI IFA False-Positive Filter → Report Studio
+              </span>
+            </div>
+            <Input
+              value={sastSourcePath}
+              onChange={(e) => setSastSourcePath(e.target.value)}
+              placeholder="/workspace/task-repo หรือ https://github.com/org/repo.git"
+              className="h-8 min-w-[260px] flex-1 font-mono text-xs"
+            />
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy !== null}
+              onClick={() =>
+                void runAction("op-sast", async () => {
+                  const res = await api.enterpriseRunScanOperation(taskId, {
+                    operation: "sast",
+                    scan_engine: "quick",
+                    source_path: sastSourcePath.trim(),
+                    bundle_id: profile?.bundle_id || 0,
+                  });
+                  toast.success(res.message || "เริ่ม SAST Quick Scan (5-Stage + AI IFA) เรียบร้อย");
+                })
+              }
+            >
+              {busy === "op-sast" ? <Loader2Icon className="mr-1.5 size-3.5 animate-spin" /> : <PlayIcon className="mr-1.5 size-3.5" />}
+              Run SAST Quick Scan
+            </Button>
+          </div>
+
+          {profile?.telemetry && (
+            <div className="flex flex-wrap items-center gap-3 rounded-lg border bg-card/60 px-3 py-2 font-mono text-[11px] text-muted-foreground">
+              <Badge variant="outline" className="text-[10px] uppercase">
+                {profile.telemetry.scan_kind === "sast" ? "SAST + SCA Telemetry" : "DAST Assurance Telemetry"}
+              </Badge>
+              {typeof profile.telemetry.trust_score === "number" && (
+                <Badge
+                  variant={profile.telemetry.trust_score >= 85 ? "default" : "secondary"}
+                  className="text-[10px]"
+                >
+                  Trust: {profile.telemetry.trust_score}/100 · {profile.telemetry.assurance_level || "Verified"}
+                </Badge>
+              )}
+              {profile.telemetry.scan_kind === "sast" ? (
+                <>
+                  <span>files: <b className="text-foreground">{profile.telemetry.files_scanned ?? 0}</b></span>
+                  <span>skipped: <b className="text-foreground">{profile.telemetry.files_skipped ?? 0}</b></span>
+                  {(profile.telemetry.dependencies_count ?? 0) > 0 && (
+                    <span>deps(SBOM): <b className="text-foreground">{profile.telemetry.dependencies_count}</b></span>
+                  )}
+                  {(profile.telemetry.languages?.length ?? 0) > 0 && (
+                    <span>langs: <b className="text-foreground">{profile.telemetry.languages?.join(", ")}</b></span>
+                  )}
+                </>
+              ) : (
+                <>
+                  <span>visited_pages: <b className="text-foreground">{profile.telemetry.visited_pages}</b></span>
+                  <span>requests_sent: <b className="text-foreground">{profile.telemetry.requests_sent}</b></span>
+                  {profile.telemetry.soft404_calibrated && (
+                    <span>soft404_fp_blocked: <b className="text-foreground">{profile.telemetry.soft404_suppressed ?? 0}</b></span>
+                  )}
+                </>
+              )}
+              <span>findings: <b className="text-foreground">{profile.telemetry.findings_total}</b></span>
+              {profile.telemetry.current_phase && (
+                <span>phase: <b className="text-foreground">{profile.telemetry.current_phase}{profile.telemetry.current_gate ? ` (${profile.telemetry.current_gate})` : ""}</b></span>
+              )}
+              {(profile.telemetry.active_tools?.length ?? 0) > 0 && (
+                <span>tools: <b className="text-foreground">{profile.telemetry.active_tools?.join(", ")}</b></span>
+              )}
+              {profile.telemetry.exit_code && (
+                <Badge variant="secondary" className="ml-auto text-[10px]">
+                  exit: {profile.telemetry.exit_code}
+                </Badge>
+              )}
+            </div>
+          )}
 
           {(profile?.gate_results?.length ?? 0) > 0 && (
             <div className="grid gap-2 rounded-lg border bg-muted/15 p-3">
@@ -514,8 +613,11 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
                       <p className="mt-1 line-clamp-2 text-[11px] text-muted-foreground">{gr.summary}</p>
                       <div className="mt-1.5 flex flex-wrap items-center gap-2 font-mono text-[10px] text-muted-foreground">
                         <span>{gr.duration_ms}ms</span>
+                        {(gr.visited_pages ?? 0) > 0 && <span>{gr.visited_pages}p</span>}
+                        {(gr.requests_sent ?? 0) > 0 && <span>{gr.requests_sent} req</span>}
                         {gr.assets_count > 0 && <span>+{gr.assets_count} assets</span>}
                         {gr.findings_count > 0 && <span>+{gr.findings_count} findings</span>}
+                        {(gr.tools_used?.length ?? 0) > 0 && <span>[{gr.tools_used?.join("+")}]</span>}
                         {gr.ai_used && <span>AI: {gr.model_used || "quickscan"}</span>}
                         {gr.failure_code && <span className="text-amber-600 dark:text-amber-400">{gr.failure_code}</span>}
                       </div>
@@ -839,14 +941,18 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
 
               {bAuthType !== "none" && (
                 <Input
-                  placeholder="Authorization header / Cookie / API Key หรือขั้นตอน Login"
+                  placeholder={
+                    bAuthType === "login_sequence"
+                      ? `JSON เช่น {"login_url":"/api/login","username":"admin","password":"...","token_json_path":"access_token"}`
+                      : "Authorization token / Cookie / API Key"
+                  }
                   value={bAuthHeader}
                   onChange={(e) => setBAuthHeader(e.target.value)}
                   className="h-8 font-mono text-xs"
                 />
               )}
 
-              <div className="grid gap-2 sm:grid-cols-2">
+              <div className="grid gap-2 sm:grid-cols-3">
                 <div className="flex gap-1.5">
                   <Input placeholder="/workspace/profiles/openapi.json" value={bOpenAPI} onChange={(e) => setBOpenAPI(e.target.value)} className="h-8 font-mono text-xs" />
                   <input ref={openApiInputRef} type="file" accept=".json,.yaml,.yml" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void uploadSpec("openapi", f); }} />
@@ -859,6 +965,13 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
                   <input ref={postmanInputRef} type="file" accept=".json" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void uploadSpec("postman", f); }} />
                   <Button size="sm" variant="outline" className="h-8 shrink-0" onClick={() => postmanInputRef.current?.click()}>
                     <UploadIcon className="size-3.5" /> Postman
+                  </Button>
+                </div>
+                <div className="flex gap-1.5">
+                  <Input placeholder="/workspace/profiles/explore.har หรือ urls.txt" value={bManualExplore} onChange={(e) => setBManualExplore(e.target.value)} className="h-8 font-mono text-xs" />
+                  <input ref={manualExploreInputRef} type="file" accept=".har,.json,.txt" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void uploadSpec("manual_explore", f); }} />
+                  <Button size="sm" variant="outline" className="h-8 shrink-0" onClick={() => manualExploreInputRef.current?.click()}>
+                    <UploadIcon className="size-3.5" /> HAR/URLs
                   </Button>
                 </div>
               </div>
@@ -900,6 +1013,7 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
                         {b.target_pattern && <span>target: {b.target_pattern}</span>}
                         {b.openapi_path && <span>openapi: {b.openapi_path.split("/").pop()}</span>}
                         {b.postman_path && <span>postman: {b.postman_path.split("/").pop()}</span>}
+                        {b.manual_explore_path && <span>har/urls: {b.manual_explore_path.split("/").pop()}</span>}
                         {b.exclude_paths?.length > 0 && <span>exclude: {b.exclude_paths.join(", ")}</span>}
                       </div>
                     </div>
@@ -1148,9 +1262,9 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
                     const res = await api.sandboxExec(taskId, sbCommand, 60);
                     setSbOutput(
                       `[exit=${res.exit_code ?? "?"} · ${res.duration_ms ?? 0}ms · ${res.container ?? ""}]\n` +
-                        (res.stdout || "") +
-                        (res.stderr ? `\n[stderr]\n${res.stderr}` : "") +
-                        (res.error ? `\n[error] ${res.error}` : ""),
+                      (res.stdout || "") +
+                      (res.stderr ? `\n[stderr]\n${res.stderr}` : "") +
+                      (res.error ? `\n[error] ${res.error}` : ""),
                     );
                     await loadPentagiModules(pbQuery);
                   });
@@ -1169,9 +1283,9 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
                   const res = await api.sandboxExec(taskId, sbCommand, 60);
                   setSbOutput(
                     `[exit=${res.exit_code ?? "?"} · ${res.duration_ms ?? 0}ms · ${res.container ?? ""}]\n` +
-                      (res.stdout || "") +
-                      (res.stderr ? `\n[stderr]\n${res.stderr}` : "") +
-                      (res.error ? `\n[error] ${res.error}` : ""),
+                    (res.stdout || "") +
+                    (res.stderr ? `\n[stderr]\n${res.stderr}` : "") +
+                    (res.error ? `\n[error] ${res.error}` : ""),
                   );
                   await loadPentagiModules(pbQuery);
                 })

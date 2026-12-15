@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -17,16 +19,17 @@ import (
 
 var reQuickTargetURL = regexp.MustCompile(`https?://[^\s"'<>)\]}]+`)
 
-// ScanOperationOptions carries 2-tier execution options (Quick Scan vs Deep Scan),
-// single-model override, template switching, and gate subset selection.
+// ScanOperationOptions carries 2-tier execution options (Quick Scan DAST/SAST vs Deep Scan),
+// single-model override, template switching, source_path for SAST, and gate subset selection.
 type ScanOperationOptions struct {
-	Operation           string   `json:"operation"` // full | explore_only | test_only | retest | retry_failed | report_only
+	Operation           string   `json:"operation"`   // full | explore_only | test_only | retest | retry_failed | report_only | sast
 	ScanEngine          string   `json:"scan_engine"` // deep | quick
 	BaselineTaskID      int64    `json:"baseline_task_id"`
 	BundleID            int64    `json:"bundle_id"`
 	TemplateID          string   `json:"template_id"`
 	QuickModelProfileID int64    `json:"quick_model_profile_id"`
 	QuickGates          []string `json:"quick_gates"`
+	SourcePath          string   `json:"source_path"`
 }
 
 func (s *Server) isQuickScanRunning(taskID int64) bool {
@@ -143,6 +146,17 @@ func (s *Server) loadBundleAuthHeaders(bundleID int64) map[string]string {
 	return out
 }
 
+func (s *Server) loadScanBundle(bundleID int64) *db.ScanContextBundle {
+	if bundleID <= 0 || s.m == nil || s.m.pg == nil {
+		return nil
+	}
+	b, err := s.m.pg.GetScanBundle(bundleID)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
 func (s *Server) startQuickScan(
 	taskID int64,
 	t *Task,
@@ -152,8 +166,25 @@ func (s *Server) startQuickScan(
 	if t == nil || t.Store == nil {
 		return nil, fmt.Errorf("task #%d store not ready", taskID)
 	}
+	isSAST := opts.Operation == "sast" || opts.Operation == "sast_full"
 	targetURL := s.resolveTaskTargetURL(taskID, t)
-	if targetURL == "" {
+	sourcePath := strings.TrimSpace(opts.SourcePath)
+	if sourcePath == "" && prof != nil {
+		sourcePath = strings.TrimSpace(prof.SourcePath)
+	}
+	if isSAST && sourcePath == "" {
+		// Fall back to task's workspace directory if source files were uploaded/cloned there.
+		candDir := filepath.Join(sharedWorkspaceRoot, fmt.Sprintf("task-%d", taskID))
+		if fi, err := os.Stat(candDir); err == nil && fi.IsDir() {
+			sourcePath = candDir
+		} else if targetURL != "" && (strings.HasSuffix(strings.ToLower(targetURL), ".git") || strings.Contains(strings.ToLower(targetURL), "github.com/") || strings.Contains(strings.ToLower(targetURL), "gitlab.com/")) {
+			sourcePath = targetURL
+		}
+	}
+	if isSAST && sourcePath == "" {
+		return nil, fmt.Errorf("task #%d requires source_path (local directory or git URL) for SAST Quick Scan", taskID)
+	}
+	if !isSAST && targetURL == "" {
 		return nil, fmt.Errorf("task #%d has no target URL to scan", taskID)
 	}
 
@@ -232,17 +263,41 @@ func (s *Server) startQuickScan(
 	s.quickCancels[taskID] = cancel
 	s.quickMu.Unlock()
 
+	bundleObj := s.loadScanBundle(prof.BundleID)
+	bundleInputs := quickscan.LoadBundleInputs(bundleObj, targetURL)
+	authHeaders := map[string]string{}
+	for k, v := range bundleInputs.Headers {
+		authHeaders[k] = v
+	}
+	for k, v := range s.loadBundleAuthHeaders(prof.BundleID) {
+		if _, exists := authHeaders[k]; !exists {
+			authHeaders[k] = v
+		}
+	}
+
+	scanKind := "dast"
+	if isSAST {
+		scanKind = "sast"
+	}
 	runState := &quickscan.RunState{
 		TaskID:       taskID,
+		ScanKind:     scanKind,
 		TargetURL:    targetURL,
+		SourcePath:   sourcePath,
 		TemplateID:   tplID,
-		AuthHeaders:  s.loadBundleAuthHeaders(prof.BundleID),
+		AuthHeaders:  authHeaders,
+		Bundle:       bundleInputs,
+		ExcludePaths: bundleInputs.ExcludePaths,
+		RateLimitRPS: bundleInputs.RateLimitRPS,
 		KnownURLs:    knownURLs,
 		OpenFindings: openFindings,
 		HTTPClient:   quickscan.NewDefaultHTTPClient(12 * time.Second),
 	}
 
 	profileCopy := *prof
+	if sourcePath != "" {
+		profileCopy.SourcePath = sourcePath
+	}
 	go func() {
 		defer func() {
 			s.quickMu.Lock()
@@ -314,12 +369,23 @@ func (s *Server) startQuickScan(
 					return nil
 				}
 				nodeID, _ := t.Store.AddNode(db.KindFinding, map[string]any{
-					"vulnclass":      cf.VulnClass,
-					"name":           cf.Name,
-					"severity":       cf.Severity,
-					"summary":        cf.Summary,
-					"evidence":       cf.Evidence,
-					"execution_tier": "quick",
+					"vulnclass":       cf.VulnClass,
+					"name":            cf.Name,
+					"severity":        cf.Severity,
+					"summary":         cf.Summary,
+					"evidence":        cf.Evidence,
+					"cwe":             cf.CWE,
+					"owasp":           cf.OWASP,
+					"iso27001":        cf.ISO27001,
+					"nist":            cf.NIST,
+					"ncsa_control":    cf.NCSAControl,
+					"poe_level":       cf.POELevel,
+					"confidence":      cf.Confidence,
+					"evidence_sha256": cf.EvidenceSHA256,
+					"source_tool":     cf.SourceTool,
+					"file_path":       cf.FilePath,
+					"line":            cf.Line,
+					"execution_tier":  "quick",
 				}, 0, "confirmed", "quickscan", nil)
 				if intentID > 0 && nodeID > 0 {
 					_ = t.Store.Link(intentID, db.RelYields, nodeID)
@@ -341,6 +407,14 @@ func (s *Server) startQuickScan(
 				if opts.Operation == "explore_only" && !running {
 					profileCopy.IsReferenceBaseline = true
 				}
+				return s.m.pg.UpsertTaskScanProfile(profileCopy)
+			},
+			SaveTelemetry: func(tel db.ScanTelemetry) error {
+				if s.m == nil || s.m.pg == nil {
+					return nil
+				}
+				tCopy := tel
+				profileCopy.Telemetry = &tCopy
 				return s.m.pg.UpsertTaskScanProfile(profileCopy)
 			},
 			UpdateQualityGate: func(gateStatus, exitCode, exitReason string, checks []db.GateCheckItem) error {
@@ -477,28 +551,39 @@ func (s *Server) invokeQuickScanSingleModel(
 	}
 
 	added := 0
-	for _, cf := range parsed.ConfirmedFindings {
-		if strings.TrimSpace(cf.Name) == "" || strings.TrimSpace(cf.Summary) == "" {
+	for _, rawCF := range parsed.ConfirmedFindings {
+		cf, verr := quickscan.ValidateAndNormalizeFinding(rawCF)
+		if verr != nil {
 			continue
-		}
-		if cf.Severity == "" {
-			cf.Severity = "low"
 		}
 		if s.m != nil && s.m.pg != nil && t != nil && t.Store != nil {
 			nodeID, _ := t.Store.AddNode(db.KindFinding, map[string]any{
-				"vulnclass":      cf.VulnClass,
-				"name":           cf.Name,
-				"severity":       cf.Severity,
-				"summary":        cf.Summary,
-				"evidence":       cf.Evidence,
-				"execution_tier": "quick",
-				"ai_verified":    true,
+				"vulnclass":       cf.VulnClass,
+				"name":            cf.Name,
+				"severity":        cf.Severity,
+				"summary":         cf.Summary,
+				"evidence":        cf.Evidence,
+				"cwe":             cf.CWE,
+				"owasp":           cf.OWASP,
+				"iso27001":        cf.ISO27001,
+				"nist":            cf.NIST,
+				"ncsa_control":    cf.NCSAControl,
+				"poe_level":       cf.POELevel,
+				"confidence":      cf.Confidence,
+				"evidence_sha256": cf.EvidenceSHA256,
+				"file_path":       cf.FilePath,
+				"line":            cf.Line,
+				"execution_tier":  "quick",
+				"ai_verified":     true,
 			}, 0, "confirmed", "quickscan", nil)
 			if intentID > 0 && nodeID > 0 {
 				_ = t.Store.Link(intentID, db.RelYields, nodeID)
 			}
-			if _, aerr := s.m.pg.AddFinding(taskID, nodeID, cf.VulnClass, cf.Name, cf.Severity, cf.Summary, cf.Evidence, "quickscan-ai", nil); aerr == nil {
+			if fid, aerr := s.m.pg.AddFinding(taskID, nodeID, cf.VulnClass, cf.Name, cf.Severity, cf.Summary, cf.Evidence, "quickscan-ai", nil); aerr == nil {
 				added++
+				if fid > 0 && cf.FilePath == "" {
+					s.notifyAutoCaptureFinding(taskID, fid, cf.Name, cf.Summary, cf.Evidence)
+				}
 			}
 		}
 	}

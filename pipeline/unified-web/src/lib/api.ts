@@ -1001,16 +1001,45 @@ export const api = {
           failure_detail?: string;
           findings_count: number;
           assets_count: number;
+          visited_pages?: number;
+          requests_sent?: number;
+          tools_used?: string[];
           ai_used: boolean;
           model_used?: string;
           finished_at?: string;
         }[];
+        telemetry?: {
+          scan_kind?: "dast" | "sast" | string;
+          visited_pages: number;
+          requests_sent: number;
+          files_scanned?: number;
+          files_skipped?: number;
+          dependencies_count?: number;
+          languages?: string[];
+          current_phase?: string;
+          current_gate?: string;
+          active_tools?: string[];
+          findings_total: number;
+          soft404_calibrated?: boolean;
+          soft404_suppressed?: number;
+          trust_score?: number;
+          assurance_level?: string;
+          exit_code?: string;
+          updated_at?: string;
+        } | null;
+        source_path?: string;
         quick_running?: boolean;
         baseline_task_id?: number;
         bundle_id?: number;
         is_reference_baseline: boolean;
       } | null;
       quick_scan_gates?: {
+        id: string;
+        name: string;
+        phase: string;
+        description: string;
+      }[];
+      sast_gates?: {
         id: string;
         name: string;
         phase: string;
@@ -1074,6 +1103,7 @@ export const api = {
         auth_config: Record<string, unknown>;
         openapi_path: string;
         postman_path: string;
+        manual_explore_path?: string;
         test_policy: string;
         exclude_paths: string[];
         rate_limit_rps: number;
@@ -1095,6 +1125,7 @@ export const api = {
         auth_config: Record<string, unknown>;
         openapi_path: string;
         postman_path: string;
+        manual_explore_path?: string;
         test_policy: string;
         exclude_paths: string[];
         rate_limit_rps: number;
@@ -1137,6 +1168,7 @@ export const api = {
       template_id?: string;
       quick_model_profile_id?: number;
       quick_gates?: string[];
+      source_path?: string;
       baseline_task_id?: number;
       bundle_id?: number;
     },
@@ -1152,6 +1184,7 @@ export const api = {
         auth_config: Record<string, unknown>;
         openapi_path: string;
         postman_path: string;
+        manual_explore_path?: string;
         test_policy: string;
         exclude_paths: string[];
         rate_limit_rps: number;

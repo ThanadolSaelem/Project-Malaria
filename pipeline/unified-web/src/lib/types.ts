@@ -818,9 +818,32 @@ export interface QuickGateResult {
   failure_detail?: string;
   findings_count: number;
   assets_count: number;
+  visited_pages?: number;
+  requests_sent?: number;
+  tools_used?: string[];
   ai_used: boolean;
   model_used?: string;
   finished_at?: string;
+}
+
+export interface ScanTelemetry {
+  scan_kind?: "dast" | "sast" | string;
+  visited_pages: number;
+  requests_sent: number;
+  files_scanned?: number;
+  files_skipped?: number;
+  dependencies_count?: number;
+  languages?: string[];
+  current_phase?: string;
+  current_gate?: string;
+  active_tools?: string[];
+  findings_total: number;
+  soft404_calibrated?: boolean;
+  soft404_suppressed?: number;
+  trust_score?: number;
+  assurance_level?: string;
+  exit_code?: string;
+  updated_at?: string;
 }
 
 export interface QuickGateSpec {

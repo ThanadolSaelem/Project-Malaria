@@ -9,7 +9,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-// Gate identifiers for the 6+1 Quick Scan pipeline.
+// Gate identifiers for the 6+1 DAST Quick Scan pipeline and 5-Stage SAST pipeline.
 const (
 	GateReachability  = "G1" // Reachability, TLS & Stack Fingerprint
 	GateDiscovery     = "G2" // Attack Surface & Route Discovery
@@ -18,6 +18,13 @@ const (
 	GateInputSurface  = "G5" // Input Surface & Form/CSRF Audit
 	GateAccessControl = "G6" // Protected Route Access & Evidence Check
 	GateRetest        = "GR" // Open Finding Re-Verification
+
+	// 5-Stage SAST Quick Scan pipeline gates
+	GateSASTDiscovery   = "S1" // Language, Source & Build Discovery
+	GateSASTExclusions  = "S2" // Per-Language Exclusions & Scope Filter
+	GateSASTStaticScan  = "S3" // Static Rule, Secret & Taint Sink Scanner
+	GateSASTIFAVerify   = "S4" // AI IFA False-Positive & Sanitizer Verifier
+	GateSASTConsolidate = "S5" // Findings Consolidation, Taxonomy & Quality Gate
 )
 
 // Gate outcomes emitted by the 3-Stage Gate State Machine.
@@ -97,10 +104,56 @@ func AllGates() []GateSpec {
 	}
 }
 
-// GateSpecByID looks up a gate definition by ID.
+// SASTGates returns the ordered 5-stage SAST Quick Scan gate definitions.
+func SASTGates() []GateSpec {
+	return []GateSpec{
+		{
+			ID:          GateSASTDiscovery,
+			Name:        "Source & Build Discovery",
+			Phase:       "discover",
+			Description: "Inspect target repository or local path, identify programming languages, frameworks, and build manifests.",
+			Categories:  []string{"sast", "discovery"},
+		},
+		{
+			ID:          GateSASTExclusions,
+			Name:        "Per-Language Exclusions & Scope Filter",
+			Phase:       "filter",
+			Description: "Exclude vendor, node_modules, minified bundles, build artifacts, binaries, and custom excluded paths.",
+			Categories:  []string{"sast", "exclusions"},
+		},
+		{
+			ID:          GateSASTStaticScan,
+			Name:        "Static Rule & Taint Sink Scanner",
+			Phase:       "scan",
+			Description: "Run RE2-safe multi-language security rules (plus Semgrep/Opengrep/Bandit/Gosec when available) and sanitizer-context heuristics.",
+			Categories:  []string{"sast", "injection", "secrets", "crypto", "iac"},
+		},
+		{
+			ID:          GateSASTIFAVerify,
+			Name:        "AI IFA False-Positive & Sanitizer Verifier",
+			Phase:       "ifa",
+			Description: "Use the single Quick Scan AI model to verify ambiguous SAST candidates, detect sanitizers, and filter false positives.",
+			Categories:  []string{"sast", "ifa", "triage"},
+		},
+		{
+			ID:          GateSASTConsolidate,
+			Name:        "SAST Findings & FixGroup Consolidation",
+			Phase:       "report",
+			Description: "Validate findings against canonical CWE/OWASP schema, deduplicate, and correlate into FixGroups for reporting.",
+			Categories:  []string{"sast", "report"},
+		},
+	}
+}
+
+// GateSpecByID looks up a gate definition by ID across both DAST (G1..G6/GR) and SAST (S1..S5).
 func GateSpecByID(id string) (GateSpec, bool) {
 	up := strings.ToUpper(strings.TrimSpace(id))
 	for _, g := range AllGates() {
+		if g.ID == up {
+			return g, true
+		}
+	}
+	for _, g := range SASTGates() {
 		if g.ID == up {
 			return g, true
 		}
@@ -160,6 +213,24 @@ func ResolveGatePlan(req PlanRequest) []GateSpec {
 	if op == "retest" {
 		spec, _ := GateSpecByID(GateRetest)
 		return []GateSpec{spec}
+	}
+
+	// 2b) 5-stage SAST Quick Scan pipeline (S1..S5).
+	if op == "sast" || op == "sast_full" {
+		if len(req.ExplicitGates) > 0 {
+			var subset []GateSpec
+			seen := map[string]bool{}
+			for _, gid := range req.ExplicitGates {
+				if spec, ok := GateSpecByID(gid); ok && strings.HasPrefix(spec.ID, "S") && !seen[spec.ID] {
+					seen[spec.ID] = true
+					subset = append(subset, spec)
+				}
+			}
+			if len(subset) > 0 {
+				return subset
+			}
+		}
+		return SASTGates()
 	}
 
 	// 3) Explicit user-selected gates override template inference (still honoring phase mode).

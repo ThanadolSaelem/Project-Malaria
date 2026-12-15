@@ -25,15 +25,29 @@ const (
 	LogicFailError  LogicStatus = "error"       // unexpected runtime/parsing error
 )
 
-// CandidateFinding is a structured configuration/hygiene observation emitted by a Logic Runner.
+// CandidateFinding is a structured configuration/hygiene, DAST, SAST, or SCA observation.
 type CandidateFinding struct {
-	VulnClass string `json:"vulnclass"`
-	Name      string `json:"name"`
-	Severity  string `json:"severity"` // low | medium | high | info
-	Summary   string `json:"summary"`
-	Evidence  string `json:"evidence"`
-	URL       string `json:"url"`
-	Confirmed bool   `json:"confirmed"` // true only for deterministic config facts (e.g. missing HSTS/permissive CORS)
+	VulnClass      string   `json:"vulnclass"`
+	Name           string   `json:"name"`
+	Severity       string   `json:"severity"` // info | low | medium | high | critical
+	Summary        string   `json:"summary"`
+	Evidence       string   `json:"evidence"`
+	URL            string   `json:"url,omitempty"`
+	CWE            string   `json:"cwe,omitempty"`
+	OWASP          string   `json:"owasp,omitempty"`
+	ISO27001       string   `json:"iso27001,omitempty"`
+	NIST           string   `json:"nist,omitempty"`
+	NCSAControl    string   `json:"ncsa_control,omitempty"`
+	POELevel       string   `json:"poe_level,omitempty"`       // L0 | L1 | L2 | L3
+	Confidence     int      `json:"confidence,omitempty"`      // 0..100
+	EvidenceSHA256 string   `json:"evidence_sha256,omitempty"` // immutable digest of concrete proof
+	FilePath       string   `json:"file_path,omitempty"`
+	Line           int      `json:"line,omitempty"`
+	RuleID         string   `json:"rule_id,omitempty"`
+	SourceTool     string   `json:"source_tool,omitempty"`
+	Snippet        string   `json:"snippet,omitempty"`
+	ComplianceRefs []string `json:"compliance_refs,omitempty"`
+	Confirmed      bool     `json:"confirmed"` // true for high-confidence deterministic findings; false for AI IFA verification
 }
 
 // LogicOutput is the structured result returned by executing one deterministic Gate.
@@ -47,20 +61,50 @@ type LogicOutput struct {
 	StackHints      []string           `json:"stack_hints,omitempty"`
 	Findings        []CandidateFinding `json:"findings,omitempty"`
 	SuggestedPrompt string             `json:"suggested_prompt,omitempty"`
+	VisitedPages    int                `json:"visited_pages,omitempty"`
+	RequestsSent    int                `json:"requests_sent,omitempty"`
+	ToolsUsed       []string           `json:"tools_used,omitempty"`
 }
 
-// RunState carries shared discovered context across sequential Gates within one Quick Scan run.
+// RunState carries shared discovered context across sequential Gates within one Quick Scan run
+// (for both DAST Gates G1..G6/GR and SAST Gates S1..S5).
 type RunState struct {
-	TaskID         int64
-	TargetURL      string
-	NormalizedBase string
-	TemplateID     string
-	AuthHeaders    map[string]string
-	KnownURLs      []string
-	ProtectedURLs  []string
-	StackHints     []string
-	OpenFindings   []string
-	HTTPClient     *http.Client
+	TaskID               int64
+	ScanKind             string // dast | sast
+	TargetURL            string
+	NormalizedBase       string
+	TemplateID           string
+	AuthHeaders          map[string]string
+	Bundle               BundleInputs
+	ExcludePaths         []string
+	RateLimitRPS         int
+	DisableExternalTools bool
+	KnownURLs            []string
+	ProtectedURLs        []string
+	StackHints           []string
+	OpenFindings         []string
+	HTTPClient           *http.Client
+
+	// SAST pipeline shared state (populated sequentially across S1..S5)
+	SourcePath     string
+	ResolvedRoot   string
+	SASTCleanupDir string
+	SASTAllFiles   []string
+	SASTScanFiles  []string
+	SASTSkipped    int
+	SASTLanguages  []string
+	SASTBuildFiles []string
+	SASTCandidates []CandidateFinding
+	SASTVerified   []CandidateFinding
+
+	// Live telemetry & anti-false-positive assurance state
+	Soft404              *Soft404Baseline
+	Soft404Suppressed    int
+	VisitedURLSet        map[string]bool
+	RequestsSent         int
+	ActiveTools          []string
+	RecordedFingerprints map[string]bool
+	DependenciesCount    int
 }
 
 var (
@@ -111,7 +155,27 @@ func (st *RunState) client() *http.Client {
 	return NewDefaultHTTPClient(12 * time.Second)
 }
 
+func (st *RunState) recordTool(name string) {
+	if strings.TrimSpace(name) == "" {
+		return
+	}
+	st.ActiveTools = appendUnique(st.ActiveTools, name)
+}
+
+func (st *RunState) trackRequest(targetURL string) {
+	st.RequestsSent++
+	if st.VisitedURLSet == nil {
+		st.VisitedURLSet = map[string]bool{}
+	}
+	if u := strings.TrimSpace(targetURL); u != "" {
+		st.VisitedURLSet[u] = true
+	}
+}
+
 func (st *RunState) doGet(ctx context.Context, targetURL string, includeAuth bool) (*http.Response, string, error) {
+	if MatchesExcludedPath(targetURL, st.ExcludePaths) {
+		return nil, "", fmt.Errorf("excluded path: %s", targetURL)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, "", err
@@ -124,6 +188,7 @@ func (st *RunState) doGet(ctx context.Context, targetURL string, includeAuth boo
 			}
 		}
 	}
+	st.trackRequest(targetURL)
 	resp, err := st.client().Do(req)
 	if err != nil {
 		return nil, "", err
@@ -152,8 +217,13 @@ func detectWAFBlock(status int, hdr http.Header, body string) (bool, string) {
 	return false, ""
 }
 
-// RunLogicGate dispatches the deterministic Logic Runner for gateID.
+// RunLogicGate dispatches the deterministic Logic Runner for gateID (DAST G1..G6/GR or SAST S1..S5).
 func RunLogicGate(ctx context.Context, gateID string, st *RunState) LogicOutput {
+	id := strings.ToUpper(strings.TrimSpace(gateID))
+	if strings.HasPrefix(id, "S") {
+		return runSASTLogicGate(ctx, id, st)
+	}
+
 	if st.NormalizedBase == "" {
 		st.NormalizedBase = normalizeTargetBase(st.TargetURL)
 	}
@@ -166,21 +236,25 @@ func RunLogicGate(ctx context.Context, gateID string, st *RunState) LogicOutput 
 		}
 	}
 
-	switch strings.ToUpper(strings.TrimSpace(gateID)) {
+	reqBefore := st.RequestsSent
+	pagesBefore := len(st.VisitedURLSet)
+
+	var out LogicOutput
+	switch id {
 	case GateReachability:
-		return runGate1Reachability(ctx, st)
+		out = runGate1Reachability(ctx, st)
 	case GateDiscovery:
-		return runGate2Discovery(ctx, st)
+		out = runGate2Discovery(ctx, st)
 	case GateAuthBaseline:
-		return runGate3AuthBaseline(ctx, st)
+		out = runGate3AuthBaseline(ctx, st)
 	case GateConfigHygiene:
-		return runGate4ConfigHygiene(ctx, st)
+		out = runGate4ConfigHygiene(ctx, st)
 	case GateInputSurface:
-		return runGate5InputSurface(ctx, st)
+		out = runGate5InputSurface(ctx, st)
 	case GateAccessControl:
-		return runGate6AccessControl(ctx, st)
+		out = runGate6AccessControl(ctx, st)
 	case GateRetest:
-		return runGateRetest(ctx, st)
+		out = runGateRetest(ctx, st)
 	default:
 		return LogicOutput{
 			Status:        LogicFailError,
@@ -189,6 +263,14 @@ func RunLogicGate(ctx context.Context, gateID string, st *RunState) LogicOutput 
 			FailureDetail: "unrecognized gate identifier",
 		}
 	}
+
+	if out.RequestsSent == 0 && st.RequestsSent > reqBefore {
+		out.RequestsSent = st.RequestsSent - reqBefore
+	}
+	if out.VisitedPages == 0 && len(st.VisitedURLSet) > pagesBefore {
+		out.VisitedPages = len(st.VisitedURLSet) - pagesBefore
+	}
+	return out
 }
 
 func runGate1Reachability(ctx context.Context, st *RunState) LogicOutput {
@@ -226,6 +308,8 @@ func runGate1Reachability(ctx context.Context, st *RunState) LogicOutput {
 	}
 
 	var hints []string
+	toolsUsed := []string{"http-probe"}
+	st.recordTool("http-probe")
 	for _, h := range []string{"Server", "X-Powered-By", "X-AspNet-Version", "Via"} {
 		if v := strings.TrimSpace(resp.Header.Get(h)); v != "" {
 			hints = append(hints, fmt.Sprintf("%s: %s", h, v))
@@ -239,6 +323,41 @@ func runGate1Reachability(ctx context.Context, st *RunState) LogicOutput {
 	if m := reTitleTag.FindStringSubmatch(body); len(m) >= 2 {
 		title = strings.TrimSpace(strings.Join(strings.Fields(m[1]), " "))
 	}
+
+	// Enrich stack fingerprint with installed `httpx` binary when available.
+	if !st.DisableExternalTools {
+		if hres, ran := runHTTPX(ctx, st.NormalizedBase+"/", st.AuthHeaders); ran {
+			toolsUsed = appendUnique(toolsUsed, "httpx")
+			st.recordTool("httpx")
+			st.RequestsSent++
+			if hres != nil {
+				if title == "" && hres.Title != "" {
+					title = hres.Title
+				}
+				if hres.WebServer != "" {
+					hints = appendUnique(hints, "WebServer: "+hres.WebServer)
+				}
+				for _, tech := range hres.Tech {
+					if strings.TrimSpace(tech) != "" {
+						hints = appendUnique(hints, "Tech: "+strings.TrimSpace(tech))
+					}
+				}
+			}
+		}
+	}
+
+	// Deep TLS / Cryptographic handshake & certificate expiry audit (deterministic).
+	tlsFindings, tlsHints := AuditTLSCrypto(st.NormalizedBase+"/", resp)
+	if len(tlsHints) > 0 {
+		toolsUsed = appendUnique(toolsUsed, "tls-auditor")
+		st.recordTool("tls-auditor")
+		for _, th := range tlsHints {
+			hints = appendUnique(hints, th)
+		}
+	}
+	// Calibrate Soft-404 Canary baseline for zero-false-positive SPA/custom-404 filtering.
+	_ = CalibrateSoft404Canary(ctx, st)
+
 	st.StackHints = append(st.StackHints, hints...)
 	finalURL := st.NormalizedBase + "/"
 	if resp.Request != nil && resp.Request.URL != nil {
@@ -246,26 +365,47 @@ func runGate1Reachability(ctx context.Context, st *RunState) LogicOutput {
 	}
 	return LogicOutput{
 		Status:         LogicPass,
-		Summary:        fmt.Sprintf("Target reachable (HTTP %d, final=%s, title=%q, stack=%d hints)", resp.StatusCode, finalURL, title, len(hints)),
+		Summary:        fmt.Sprintf("Target reachable (HTTP %d, final=%s, title=%q, stack=%d hints, tls_findings=%d)", resp.StatusCode, finalURL, title, len(hints), len(tlsFindings)),
 		Detail:         strings.Join(hints, "; "),
 		DiscoveredURLs: []string{finalURL},
 		StackHints:     hints,
+		Findings:       tlsFindings,
+		ToolsUsed:      toolsUsed,
 	}
 }
 
 func runGate2Discovery(ctx context.Context, st *RunState) LogicOutput {
 	seen := map[string]bool{}
 	var urls []string
+	toolsUsed := []string{"surface-crawler"}
+	st.recordTool("surface-crawler")
 	addURL := func(u string) {
 		u = strings.TrimSpace(u)
-		if u == "" || seen[u] {
+		if u == "" || seen[u] || MatchesExcludedPath(u, st.ExcludePaths) {
 			return
 		}
 		seen[u] = true
 		urls = append(urls, u)
+		if st.VisitedURLSet == nil {
+			st.VisitedURLSet = map[string]bool{}
+		}
+		st.VisitedURLSet[u] = true
 	}
 	for _, u := range st.KnownURLs {
 		addURL(u)
+	}
+	// Ingest seed URLs from attached ScanContextBundle (OpenAPI / Postman / Manual Explore HAR).
+	for _, u := range st.Bundle.SeedURLs {
+		addURL(u)
+	}
+	for _, u := range st.Bundle.ProtectedURLs {
+		if !MatchesExcludedPath(u, st.ExcludePaths) {
+			st.ProtectedURLs = appendUnique(st.ProtectedURLs, u)
+		}
+	}
+	if len(st.Bundle.SourcesLoaded) > 0 {
+		toolsUsed = appendUnique(toolsUsed, "bundle-specs")
+		st.recordTool("bundle-specs")
 	}
 
 	baseU, _ := url.Parse(st.NormalizedBase + "/")
@@ -326,36 +466,93 @@ func runGate2Discovery(ctx context.Context, st *RunState) LogicOutput {
 		}
 	}
 
+	// Mine same-origin JS bundles for hidden SPA API routes & client-side secret leaks.
+	jsRoutes, jsSecretFindings := MineSameOriginJSBundles(ctx, st, body)
+	if len(jsRoutes) > 0 || len(jsSecretFindings) > 0 {
+		toolsUsed = appendUnique(toolsUsed, "js-miner")
+		for _, u := range jsRoutes {
+			addURL(u)
+		}
+	}
+
+	// Run bounded JS-aware same-origin crawl via `katana` when installed.
+	if !st.DisableExternalTools {
+		if kurls, ran := runKatana(ctx, st.NormalizedBase+"/", st.AuthHeaders, st.ExcludePaths, st.RateLimitRPS); ran {
+			toolsUsed = appendUnique(toolsUsed, "katana")
+			st.recordTool("katana")
+			st.RequestsSent += len(kurls)
+			for _, u := range kurls {
+				addURL(u)
+			}
+		}
+	}
+
 	sort.Strings(urls)
 	st.KnownURLs = urls
 
 	// Identify candidate protected paths for Gate 6.
 	for _, u := range urls {
-		low := strings.ToLower(u)
-		if strings.Contains(low, "/admin") || strings.Contains(low, "/dashboard") ||
-			strings.Contains(low, "/api/") || strings.Contains(low, "/account") ||
-			strings.Contains(low, "/settings") || strings.Contains(low, "/profile") {
-			st.ProtectedURLs = append(st.ProtectedURLs, u)
+		if looksProtectedRoute(u) || strings.Contains(strings.ToLower(u), "/api/") {
+			st.ProtectedURLs = appendUnique(st.ProtectedURLs, u)
 		}
 	}
 
+	detail := ""
+	if len(st.Bundle.SourcesLoaded) > 0 {
+		detail = "bundle=" + strings.Join(st.Bundle.SourcesLoaded, ", ")
+	}
 	// If SPA shell returned zero links/routes, ask Quick AI to inspect JS bundle/SPA routes.
 	if len(urls) <= 1 && (strings.Contains(strings.ToLower(body), "<div id=\"root\"") || strings.Contains(strings.ToLower(body), "<div id=\"app\"")) {
 		return LogicOutput{
 			Status:         LogicNeedsAI,
 			Summary:        fmt.Sprintf("SPA shell detected with only %d static route(s); needs Quick AI JS/route inspection", len(urls)),
+			Detail:         detail,
 			DiscoveredURLs: urls,
+			ToolsUsed:      toolsUsed,
 			SuggestedPrompt: fmt.Sprintf("Gate G2 detected an SPA shell on %s with only %d statically parsed routes. Inspect the main JavaScript bundle(s) to extract API routes and record them as assets/facts.", st.NormalizedBase, len(urls)),
 		}
 	}
 	return LogicOutput{
 		Status:         LogicPass,
-		Summary:        fmt.Sprintf("Discovered %d same-origin route(s) and %d protected candidate path(s)", len(urls), len(st.ProtectedURLs)),
+		Summary:        fmt.Sprintf("Discovered %d same-origin route(s), %d protected candidate(s), %d JS secret finding(s)", len(urls), len(st.ProtectedURLs), len(jsSecretFindings)),
+		Detail:         detail,
 		DiscoveredURLs: urls,
+		Findings:       jsSecretFindings,
+		ToolsUsed:      toolsUsed,
 	}
 }
 
 func runGate3AuthBaseline(ctx context.Context, st *RunState) LogicOutput {
+	toolsUsed := []string{"auth-audit"}
+	st.recordTool("auth-audit")
+	var loginDetail string
+
+	// Replay attached LoginSequence bundle if configured and no session headers captured yet.
+	if st.Bundle.AuthType == "login_sequence" && len(st.AuthHeaders) == 0 && len(st.Bundle.AuthConfig) > 0 {
+		toolsUsed = appendUnique(toolsUsed, "login-sequence")
+		st.recordTool("login-sequence")
+		hdrs, reqs, detail, lerr := ExecuteLoginSequence(ctx, st.client(), st.NormalizedBase, st.Bundle.AuthConfig)
+		st.RequestsSent += reqs
+		loginDetail = detail
+		if lerr != nil {
+			return LogicOutput{
+				Status:        LogicFailAuth,
+				Summary:       fmt.Sprintf("LoginSequence replay failed (%s)", lerr.Error()),
+				Detail:        detail,
+				FailureCode:   "FailureToLogin",
+				FailureDetail: lerr.Error(),
+				ToolsUsed:     toolsUsed,
+				SuggestedPrompt: fmt.Sprintf("Gate G3 LoginSequence failed on %s (%v). Verify login endpoint fields/status and determine whether credentials or MFA block automated login.", st.NormalizedBase, lerr),
+			}
+		}
+		if st.AuthHeaders == nil {
+			st.AuthHeaders = map[string]string{}
+		}
+		for k, v := range hdrs {
+			st.AuthHeaders[k] = v
+		}
+	}
+
 	resp, body, err := st.doGet(ctx, st.NormalizedBase+"/", true)
 	if err != nil {
 		return LogicOutput{
@@ -403,16 +600,20 @@ func runGate3AuthBaseline(ctx context.Context, st *RunState) LogicOutput {
 	hasLoginHint := strings.Contains(strings.ToLower(body), `type="password"`) || strings.Contains(strings.ToLower(body), `type='password'`)
 	if hasLoginHint && len(st.AuthHeaders) == 0 {
 		return LogicOutput{
-			Status:   LogicNeedsAI,
-			Summary:  fmt.Sprintf("Login form detected on %s with no active session headers (%d cookie issue(s) noted)", st.NormalizedBase, len(findings)),
-			Findings: findings,
+			Status:    LogicNeedsAI,
+			Summary:   fmt.Sprintf("Login form detected on %s with no active session headers (%d cookie issue(s) noted)", st.NormalizedBase, len(findings)),
+			Detail:    loginDetail,
+			Findings:  findings,
+			ToolsUsed: toolsUsed,
 			SuggestedPrompt: fmt.Sprintf("Gate G3 detected a password login form on %s without attached session credentials. Inspect authentication endpoints and session handling safely; if valid test credentials are unavailable, note AuthRequired cleanly.", st.NormalizedBase),
 		}
 	}
 	return LogicOutput{
-		Status:   LogicPass,
-		Summary:  fmt.Sprintf("Audited %d cookie(s); identified %d session hygiene finding(s)", len(cookies), len(findings)),
-		Findings: findings,
+		Status:    LogicPass,
+		Summary:   fmt.Sprintf("Audited %d cookie(s); identified %d session hygiene finding(s)", len(cookies), len(findings)),
+		Detail:    loginDetail,
+		Findings:  findings,
+		ToolsUsed: toolsUsed,
 	}
 }
 
@@ -472,10 +673,37 @@ func runGate4ConfigHygiene(ctx context.Context, st *RunState) LogicOutput {
 		})
 	}
 
+	toolsUsed := []string{"config-hygiene"}
+	st.recordTool("config-hygiene")
+
+	// Active non-destructive CORS reflection, OPTIONS/TRACE, and Cache-Control checks.
+	corsMethodFindings := AuditCORSAndMethods(ctx, st, resp)
+	if len(corsMethodFindings) > 0 {
+		toolsUsed = appendUnique(toolsUsed, "cors-probe")
+		st.recordTool("cors-probe")
+		findings = append(findings, corsMethodFindings...)
+	}
+
+	// Content-signed high-impact exposure checks gated by Soft-404 Canary diff.
+	expFindings := AuditSignedExposures(ctx, st)
+	toolsUsed = appendUnique(toolsUsed, "signed-exposure-audit")
+	st.recordTool("signed-exposure-audit")
+	findings = append(findings, expFindings...)
+
+	// Also run policy-mapped defensive nuclei templates when binary & local templates exist.
+	if !st.DisableExternalTools {
+		if nFindings, ran := runNucleiDefensive(ctx, st.NormalizedBase+"/", st.TemplateID, st.Bundle.TestPolicy, st.AuthHeaders, st.RateLimitRPS); ran {
+			toolsUsed = appendUnique(toolsUsed, "nuclei")
+			st.recordTool("nuclei")
+			findings = append(findings, nFindings...)
+		}
+	}
+
 	return LogicOutput{
-		Status:   LogicPass,
-		Summary:  fmt.Sprintf("Security configuration hygiene audit completed (%d finding(s), %d missing header(s))", len(findings), len(missingHdrs)),
-		Findings: findings,
+		Status:    LogicPass,
+		Summary:   fmt.Sprintf("Security configuration & signed exposure audit completed (%d finding(s), %d missing header(s), %d soft-404 suppressed, tools=%s)", len(findings), len(missingHdrs), st.Soft404Suppressed, strings.Join(toolsUsed, "+")),
+		Findings:  findings,
+		ToolsUsed: toolsUsed,
 	}
 }
 
@@ -557,6 +785,7 @@ func runGate6AccessControl(ctx context.Context, st *RunState) LogicOutput {
 	wafCount := 0
 	authEnforced := 0
 	var lastWAF string
+	canary := CalibrateSoft404Canary(ctx, st)
 	for _, u := range candidates {
 		resp, body, err := st.doGet(ctx, u, false) // intentionally unauthenticated baseline check
 		if err != nil {
@@ -572,14 +801,21 @@ func runGate6AccessControl(ctx context.Context, st *RunState) LogicOutput {
 			continue
 		}
 		if resp.StatusCode == http.StatusOK && !strings.Contains(strings.ToLower(body), `type="password"`) {
+			if canary.IsSoft404(resp.StatusCode, resp.Header.Get("Content-Type"), body) {
+				st.Soft404Suppressed++
+				continue
+			}
 			findings = append(findings, CandidateFinding{
-				VulnClass: "Broken Access Control",
-				Name:      fmt.Sprintf("Unauthenticated HTTP 200 on Protected-Looking Path (%s)", u),
-				Severity:  "medium",
-				Summary:   fmt.Sprintf("Unauthenticated GET to %s returned HTTP 200 without an obvious login form.", u),
-				Evidence:  fmt.Sprintf("GET %s (no auth) -> HTTP 200 (%d bytes)", u, len(body)),
-				URL:       u,
-				Confirmed: false, // candidate: Quick AI verifies whether this is genuinely sensitive or an SPA shell
+				VulnClass:  "broken-access-control",
+				Name:       fmt.Sprintf("Unauthenticated HTTP 200 on Protected-Looking Path (%s)", u),
+				Severity:   "medium",
+				Summary:    fmt.Sprintf("Unauthenticated GET to %s returned distinct HTTP 200 content (passed Soft-404 canary diff) without a login form.", u),
+				Evidence:   fmt.Sprintf("GET %s (no auth) -> HTTP 200 (%d bytes, soft404_diff=pass)", u, len(body)),
+				URL:        u,
+				POELevel:   "L1",
+				Confidence: 82,
+				SourceTool: "access-control-audit",
+				Confirmed:  false, // candidate: Quick AI verifies whether this is genuinely sensitive or public page
 			})
 		}
 	}

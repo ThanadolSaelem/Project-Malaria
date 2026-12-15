@@ -201,6 +201,9 @@ func formatScanBundleBriefing(b *db.ScanContextBundle) string {
 	if b.PostmanPath != "" {
 		fmt.Fprintf(&sb, "  Postman Collection: %s\n", b.PostmanPath)
 	}
+	if b.ManualExplorePath != "" {
+		fmt.Fprintf(&sb, "  Manual Explore (HAR / URL Seed): %s\n", b.ManualExplorePath)
+	}
 	if len(b.ExcludePaths) > 0 {
 		fmt.Fprintf(&sb, "  Excluded Paths (DO NOT TEST): %s\n", strings.Join(b.ExcludePaths, ", "))
 	}
@@ -252,13 +255,14 @@ func (s *Server) enterpriseTaskOverview(w http.ResponseWriter, r *http.Request) 
 		"gate":                        gate,
 		"profile":                     profile,
 		"quick_scan_gates":            quickscan.AllGates(),
+		"sast_gates":                  quickscan.SASTGates(),
 		"quick_scan_model_profile_id": quickModelPID,
 		"correlation":                 corr,
 		"fix_groups":                  fixGroups,
-		"findings":    findings,
-		"bundle":      bundle,
-		"baselines":   baselines,
-		"bundles":     bundles,
+		"findings":                    findings,
+		"bundle":                      bundle,
+		"baselines":                   baselines,
+		"bundles":                     bundles,
 	})
 }
 
@@ -515,6 +519,13 @@ func (s *Server) executeScanOperationWithOptions(ctx context.Context, taskID int
 	eng := strings.ToLower(strings.TrimSpace(opts.ScanEngine))
 	if eng == "quick" || eng == "deep" {
 		prof.ScanEngine = eng
+	}
+	if op == "sast" || op == "sast_full" {
+		prof.ScanMode = "sast"
+		prof.ScanEngine = "quick"
+	}
+	if strings.TrimSpace(opts.SourcePath) != "" {
+		prof.SourcePath = strings.TrimSpace(opts.SourcePath)
 	}
 	if prof.ScanEngine == "" {
 		prof.ScanEngine = "deep"
