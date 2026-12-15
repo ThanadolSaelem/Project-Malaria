@@ -10,6 +10,7 @@ import {
   CopyIcon,
   DownloadIcon,
   FileTextIcon,
+  LayersIcon,
   Loader2Icon,
   RefreshCwIcon,
   ShieldCheckIcon,
@@ -148,7 +149,18 @@ interface FilteredCveEntry {
   summary?: string;
 }
 
-type ReportDossierFilter = "assets" | "findings" | "cves" | "kev" | "cwes" | "owasp" | "mitre" | "facts";
+type ReportDossierFilter = "assets" | "findings" | "fixgroups" | "cves" | "kev" | "cwes" | "owasp" | "mitre" | "facts";
+
+type EnterpriseOverviewData = Awaited<ReturnType<typeof api.enterpriseTaskOverview>>;
+
+const TRIAGE_OPTIONS = ["new", "open", "in_progress", "noise", "fixed", "reopened"] as const;
+const VEX_OPTIONS = [
+  { value: "none", label: "— VEX —" },
+  { value: "affected", label: "Affected" },
+  { value: "not_affected", label: "Not Affected" },
+  { value: "fixed", label: "Fixed" },
+  { value: "under_investigation", label: "Investigating" },
+] as const;
 
 interface DossierCatalogItem {
   key: string;
@@ -317,6 +329,10 @@ export function ReportTab({ taskId }: { taskId: string }) {
   const [previewMarkdown, setPreviewMarkdown] = React.useState<string>("");
   const [legacyReport, setLegacyReport] = React.useState<string>("");
   const [mappingData, setMappingData] = React.useState<TaskStandardsMapping | null>(null);
+  const [enterpriseData, setEnterpriseData] = React.useState<EnterpriseOverviewData | null>(null);
+  const [showNoiseFindings, setShowNoiseFindings] = React.useState(false);
+  const [triageBusyKey, setTriageBusyKey] = React.useState<string | null>(null);
+  const [correlating, setCorrelating] = React.useState(false);
   const [refreshingMapping, setRefreshingMapping] = React.useState(false);
   const [expandedCves, setExpandedCves] = React.useState<Record<string, boolean>>({});
   const [cveFilter, setCveFilter] = React.useState<"all" | "confirmed" | "candidate" | "filtered">("all");
@@ -358,14 +374,49 @@ export function ReportTab({ taskId }: { taskId: string }) {
   const loadMapping = React.useCallback(async (showSpinner = false) => {
     if (showSpinner) setRefreshingMapping(true);
     try {
-      const mRes = await reportStudioApi<TaskStandardsMapping>(
-        `/mapping?task_id=${encodeURIComponent(taskId)}${showSpinner ? "&refresh=1" : ""}`,
-      ).catch(() => null);
+      const [mRes, ovRes] = await Promise.all([
+        reportStudioApi<TaskStandardsMapping>(
+          `/mapping?task_id=${encodeURIComponent(taskId)}${showSpinner ? "&refresh=1" : ""}`,
+        ).catch(() => null),
+        api.enterpriseTaskOverview(taskId).catch(() => null),
+      ]);
       if (mRes?.ok) setMappingData(mRes);
+      if (ovRes?.ok) setEnterpriseData(ovRes);
     } finally {
       if (showSpinner) setRefreshingMapping(false);
     }
   }, [taskId]);
+
+  async function handleRunCorrelation() {
+    setCorrelating(true);
+    try {
+      await api.enterpriseCorrelateTask(taskId);
+      toast.success("รัน Cross-Run Correlation และจัดกลุ่ม FixGroups เรียบร้อย");
+      await loadMapping(true);
+    } catch (e) {
+      toast.error("รัน Correlation ไม่สำเร็จ: " + (e as Error).message);
+    } finally {
+      setCorrelating(false);
+    }
+  }
+
+  async function handleFindingLifecycleUpdate(
+    findingId: number,
+    patch: { triage_status?: string; vex_status?: string },
+    successMsg: string,
+  ) {
+    const key = `${findingId}:${patch.triage_status ?? patch.vex_status ?? "upd"}`;
+    setTriageBusyKey(key);
+    try {
+      await api.enterpriseTriageFinding(findingId, patch);
+      toast.success(successMsg);
+      await loadMapping(true);
+    } catch (e) {
+      toast.error("อัปเดตสถานะ Finding ไม่สำเร็จ: " + (e as Error).message);
+    } finally {
+      setTriageBusyKey(null);
+    }
+  }
 
   async function handleDismissCve(cve: string, action: "dismiss" | "restore") {
     setDismissingCve(cve);
@@ -391,7 +442,7 @@ export function ReportTab({ taskId }: { taskId: string }) {
   const loadAll = React.useCallback(async () => {
     setLoading(true);
     try {
-      const [tplRes, listRes, jobsRes, mapRes, legacyTxt, studioRes] = await Promise.all([
+      const [tplRes, listRes, jobsRes, mapRes, ovRes, legacyTxt, studioRes] = await Promise.all([
         reportStudioApi<{ ok: boolean; templates: ReportTemplateInfo[] }>("/templates").catch(() => ({
           ok: false,
           templates: [],
@@ -405,6 +456,7 @@ export function ReportTab({ taskId }: { taskId: string }) {
         reportStudioApi<TaskStandardsMapping>(
           `/mapping?task_id=${encodeURIComponent(taskId)}`,
         ).catch(() => null),
+        api.enterpriseTaskOverview(taskId).catch(() => null),
         api.report(taskId).catch(() => ""),
         fetch("/model-studio-api/state", { cache: "no-store" })
           .then((r) => (r.ok ? r.json() : null))
@@ -478,6 +530,9 @@ export function ReportTab({ taskId }: { taskId: string }) {
 
       if (mapRes?.ok) {
         setMappingData(mapRes);
+      }
+      if (ovRes?.ok) {
+        setEnterpriseData(ovRes);
       }
 
       // Automatically re-attach to any in-flight backend report job when returning to this tab or refreshing!
@@ -733,9 +788,27 @@ export function ReportTab({ taskId }: { taskId: string }) {
     if (dossierFilter !== "cves" || cveFilter === "filtered") return [];
     return mappingData.cve_intel.filter((c) => cveFilter === "all" || c.confirmation_status === cveFilter);
   }, [mappingData, dossierFilter, cveFilter, kevEntries]);
+  const enterpriseFindingsById = React.useMemo(() => {
+    const m = new Map<number, EnterpriseOverviewData["findings"][number]>();
+    for (const f of enterpriseData?.findings ?? []) m.set(f.id, f);
+    return m;
+  }, [enterpriseData]);
+  const noiseFindings = React.useMemo(
+    () => (enterpriseData?.findings ?? []).filter((f) => f.triage_status === "noise"),
+    [enterpriseData],
+  );
+  const fixGroups = enterpriseData?.fix_groups ?? [];
+  const corr = enterpriseData?.correlation ?? null;
+  const cveIntelById = React.useMemo(() => {
+    const m = new Map<string, CveIntelEntry>();
+    for (const c of mappingData?.cve_intel ?? []) m.set(c.cve, c);
+    return m;
+  }, [mappingData]);
+
   const dossierFilterOptions: { key: ReportDossierFilter; label: string; count: number }[] = [
     { key: "assets", label: "Assets · dossier-linked", count: linkedAssets.length },
-    { key: "findings", label: "Active Findings", count: mappingData?.findings.length ?? 0 },
+    { key: "findings", label: "Findings & Triage/VEX", count: mappingData?.findings.length ?? 0 },
+    { key: "fixgroups", label: "Root-Cause FixGroups", count: fixGroups.length },
     { key: "cves", label: "CVEs", count: mappingData?.cve_intel.length ?? 0 },
     { key: "kev", label: "CISA KEV", count: kevEntries.length },
     { key: "cwes", label: "CWEs", count: cweValues.length },
@@ -1081,10 +1154,10 @@ export function ReportTab({ taskId }: { taskId: string }) {
         <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 pb-3">
           <div>
             <CardTitle className="flex items-center gap-2 text-sm">
-              <ShieldCheckIcon className="size-4" /> Mission Intelligence & Evidence Explorer (CVE · CWE · Asset/Path · PoC & Reproduce)
+              <ShieldCheckIcon className="size-4" /> Mission Intelligence, FixGroups & Evidence Explorer (CVE · CWE · Triage/VEX · PoC)
             </CardTitle>
             <p className="mt-1 text-muted-foreground text-xs">
-              คลิกที่แต่ละแถวเพื่อกางดูคำอธิบายภาษาไทย, Asset และ Path ที่เกี่ยวข้อง, หลักฐานจริงจากเป้าหมาย, และขั้นตอนการตรวจสอบซ้ำ (Verify / Reproduce) ได้ครบในหน้าเดียว
+              รวมการคัดกรอง Finding (Fingerprint · Triage · Noise · VEX), การจัดกลุ่ม Root-Cause FixGroups, Asset/Path, หลักฐานจริง และวิธี Reproduce ไว้ครบในหน้า Report เดียว
             </p>
           </div>
           <Button
@@ -1122,6 +1195,12 @@ export function ReportTab({ taskId }: { taskId: string }) {
                   </Badge>
                 )}
                 <Badge variant="secondary">Active Findings: {mappingData.active_finding_count}</Badge>
+                {fixGroups.length > 0 && (
+                  <Badge className="bg-foreground text-background">FixGroups: {fixGroups.length}</Badge>
+                )}
+                {noiseFindings.length > 0 && (
+                  <Badge variant="outline">Noise Suppressed: {noiseFindings.length}</Badge>
+                )}
                 <Badge
                   className={cn(mappingData.cve_count > 0 ? "bg-foreground text-background" : "")}
                   variant={mappingData.cve_count > 0 ? "default" : "outline"}
@@ -1499,14 +1578,43 @@ export function ReportTab({ taskId }: { taskId: string }) {
                 </div>
               )}
 
-              {/* Active Findings */}
+              {/* Active Findings + Inline Fingerprint Lifecycle, Triage & VEX */}
               {dossierFilter === "findings" && <div className="flex flex-col gap-2">
-                <span className="font-semibold text-foreground">
-                  Active Findings · คลิกแถวเพื่อดู Asset, Path, PoC Evidence และวิธี Reproduce
-                </span>
-                {mappingData.findings.length === 0 ? (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="font-semibold text-foreground">
+                      Findings · Fingerprint Lifecycle, Triage/VEX & PoC Evidence
+                    </span>
+                    <p className="text-[11px] text-muted-foreground">
+                      ตั้งสถานะเป็น <code className="font-mono">noise</code> เพื่อปิด False Positive ถาวรข้ามรอบ หรือระบุ VEX (<code className="font-mono">not_affected</code>) เพื่อให้ Report Studio คำนวณความเสี่ยงจริงทันที · คลิกแถวเพื่อกางดู PoC และวิธี Reproduce
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {noiseFindings.length > 0 && (
+                      <Button
+                        size="sm"
+                        variant={showNoiseFindings ? "default" : "outline"}
+                        className="h-7 px-2.5 text-[11px]"
+                        onClick={() => setShowNoiseFindings((v) => !v)}
+                      >
+                        {showNoiseFindings ? "ซ่อน Noise" : `ดู Noise ที่ปิดไว้ (${noiseFindings.length})`}
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 px-2.5 text-[11px]"
+                      disabled={correlating}
+                      onClick={() => void handleRunCorrelation()}
+                    >
+                      {correlating ? <Loader2Icon className="size-3 animate-spin" /> : <LayersIcon className="size-3" />}
+                      Run Correlation
+                    </Button>
+                  </div>
+                </div>
+                {mappingData.findings.length === 0 && (!showNoiseFindings || noiseFindings.length === 0) ? (
                   <div className="rounded-md border border-dashed py-5 text-center text-muted-foreground">
-                    ยังไม่มี Active Finding ใน task นี้ — เลือกหมวด CVEs หรือ Recon Facts ด้านบนเพื่อตรวจข้อมูลประเภทอื่น
+                    ยังไม่มี Active Finding ใน task นี้ — เลือกหมวด CVEs, FixGroups หรือ Recon Facts ด้านบนเพื่อตรวจข้อมูลประเภทอื่น
                   </div>
                 ) : (
                   <div className="divide-y rounded-md border">
@@ -1516,40 +1624,102 @@ export function ReportTab({ taskId }: { taskId: string }) {
                       const aiText = aiSummaries[`finding:${fKey}`];
                       const primaryAsset = fm.affected_assets?.[0]?.label ?? "—";
                       const primaryPath = fm.affected_paths?.[0] ?? "";
+                      const numericId = typeof fm.finding_id === "number" ? fm.finding_id : Number(fm.finding_id) || 0;
+                      const ent = numericId > 0 ? enterpriseFindingsById.get(numericId) : undefined;
+                      const isBusy = triageBusyKey !== null && triageBusyKey.startsWith(`${numericId}:`);
                       return (
                         <div key={fKey} className="bg-card/40">
-                          <button
-                            type="button"
-                            onClick={() => toggleExpand(setExpandedFindings, fKey)}
-                            className="flex w-full flex-col gap-1 px-3 py-2.5 text-left transition-colors hover:bg-muted/40"
-                          >
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex flex-wrap items-center gap-2">
-                                {isOpen ? (
-                                  <ChevronDownIcon className="size-4 shrink-0 text-foreground" />
-                                ) : (
-                                  <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
-                                )}
-                                <Badge className="bg-foreground text-background font-mono text-[10px] uppercase">
-                                  {fm.severity}
+                          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 transition-colors hover:bg-muted/40">
+                            <button
+                              type="button"
+                              onClick={() => toggleExpand(setExpandedFindings, fKey)}
+                              className="flex min-w-0 flex-1 flex-wrap items-center gap-2 text-left"
+                            >
+                              {isOpen ? (
+                                <ChevronDownIcon className="size-4 shrink-0 text-foreground" />
+                              ) : (
+                                <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
+                              )}
+                              <Badge className="bg-foreground text-background font-mono text-[10px] uppercase">
+                                {fm.severity}
+                              </Badge>
+                              <span className="font-medium text-sm">
+                                {numericId > 0 ? `#${numericId} ` : ""}{fm.title}
+                              </span>
+                              {fm.cves.length > 0 ? (
+                                <Badge variant="default" className="font-mono text-[10px]">
+                                  {fm.cves.join(", ")}
                                 </Badge>
-                                <span className="font-medium text-sm">{fm.title}</span>
-                                {fm.cves.length > 0 ? (
-                                  <Badge variant="default" className="font-mono text-[10px]">
-                                    {fm.cves.join(", ")}
-                                  </Badge>
-                                ) : (
-                                  <Badge variant="outline" className="font-mono text-[10px]">
-                                    {fm.cwes.join(", ")}
-                                  </Badge>
-                                )}
-                                <span className="text-[11px] text-muted-foreground">{fm.owasp}</span>
-                              </div>
-                              <span className="max-w-[260px] truncate font-mono text-[11px] text-muted-foreground">
+                              ) : (
+                                <Badge variant="outline" className="font-mono text-[10px]">
+                                  {fm.cwes.join(", ")}
+                                </Badge>
+                              )}
+                              {ent?.fingerprint && (
+                                <span className="font-mono text-[10px] text-muted-foreground">
+                                  fp:{ent.fingerprint.slice(0, 10)}
+                                </span>
+                              )}
+                              {(ent?.seen_count ?? 0) > 1 && (
+                                <Badge variant="secondary" className="font-mono text-[10px]">
+                                  seen {ent?.seen_count}x
+                                </Badge>
+                              )}
+                              <span className="text-[11px] text-muted-foreground">{fm.owasp}</span>
+                              <span className="max-w-[220px] truncate font-mono text-[11px] text-muted-foreground">
                                 {primaryAsset}{primaryPath ? ` · ${primaryPath}` : ""}
                               </span>
-                            </div>
-                          </button>
+                            </button>
+
+                            {numericId > 0 && (
+                              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                                <Select
+                                  value={ent?.triage_status || "new"}
+                                  disabled={isBusy}
+                                  onValueChange={(v) =>
+                                    void handleFindingLifecycleUpdate(
+                                      numericId,
+                                      { triage_status: v },
+                                      `อัปเดต Finding #${numericId} เป็น ${v}`,
+                                    )
+                                  }
+                                >
+                                  <SelectTrigger className="h-7 w-28 font-mono text-[11px]">
+                                    <SelectValue />
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    {TRIAGE_OPTIONS.map((opt) => (
+                                      <SelectItem key={opt} value={opt} className="font-mono text-xs">
+                                        {opt}
+                                      </SelectItem>
+                                    ))}
+                                  </SelectContent>
+                                </Select>
+                                <Select
+                                  value={ent?.vex_status || "none"}
+                                  disabled={isBusy}
+                                  onValueChange={(v) =>
+                                    void handleFindingLifecycleUpdate(
+                                      numericId,
+                                      { vex_status: v === "none" ? "" : v },
+                                      `บันทึก VEX ของ Finding #${numericId} แล้ว`,
+                                    )
+                                  }
+                                >
+                                  <SelectTrigger className="h-7 w-28 font-mono text-[11px]">
+                                    <SelectValue />
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    {VEX_OPTIONS.map((opt) => (
+                                      <SelectItem key={opt.value} value={opt.value} className="text-xs">
+                                        {opt.label}
+                                      </SelectItem>
+                                    ))}
+                                  </SelectContent>
+                                </Select>
+                              </div>
+                            )}
+                          </div>
 
                           {isOpen && (
                             <div className="grid gap-3 border-t bg-muted/20 px-4 py-3.5 lg:grid-cols-2">
@@ -1652,9 +1822,172 @@ export function ReportTab({ taskId }: { taskId: string }) {
                         </div>
                       );
                     })}
+                    {showNoiseFindings &&
+                      noiseFindings.map((nf) => {
+                        const isBusy = triageBusyKey !== null && triageBusyKey.startsWith(`${nf.id}:`);
+                        return (
+                          <div
+                            key={`noise-${nf.id}`}
+                            className="flex flex-wrap items-center justify-between gap-2 bg-muted/20 px-3 py-2.5 opacity-75"
+                          >
+                            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                              <Badge variant="outline" className="font-mono text-[10px] uppercase">
+                                {nf.severity || "info"}
+                              </Badge>
+                              <span className="truncate font-medium line-through">
+                                #{nf.id} {nf.name || nf.vulnclass}
+                              </span>
+                              <Badge variant="secondary" className="font-mono text-[10px]">
+                                noise
+                              </Badge>
+                              {nf.fingerprint && (
+                                <span className="font-mono text-[10px] text-muted-foreground">
+                                  fp:{nf.fingerprint.slice(0, 10)}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                              <Select
+                                value={nf.triage_status || "noise"}
+                                disabled={isBusy}
+                                onValueChange={(v) =>
+                                  void handleFindingLifecycleUpdate(
+                                    nf.id,
+                                    { triage_status: v },
+                                    `อัปเดต Finding #${nf.id} เป็น ${v}`,
+                                  )
+                                }
+                              >
+                                <SelectTrigger className="h-7 w-28 font-mono text-[11px]">
+                                  <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  {TRIAGE_OPTIONS.map((opt) => (
+                                    <SelectItem key={opt} value={opt} className="font-mono text-xs">
+                                      {opt}
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                              <Select
+                                value={nf.vex_status || "none"}
+                                disabled={isBusy}
+                                onValueChange={(v) =>
+                                  void handleFindingLifecycleUpdate(
+                                    nf.id,
+                                    { vex_status: v === "none" ? "" : v },
+                                    `บันทึก VEX ของ Finding #${nf.id} แล้ว`,
+                                  )
+                                }
+                              >
+                                <SelectTrigger className="h-7 w-28 font-mono text-[11px]">
+                                  <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  {VEX_OPTIONS.map((opt) => (
+                                    <SelectItem key={opt.value} value={opt.value} className="text-xs">
+                                      {opt.label}
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                            </div>
+                          </div>
+                        );
+                      })}
                   </div>
                 )}
               </div>}
+
+              {/* Root-Cause FixGroups & Cross-Run Issue Correlation (merged from Governance) */}
+              {dossierFilter === "fixgroups" && (
+                <div className="flex flex-col gap-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="font-semibold text-foreground">
+                        Root-Cause FixGroups & Cross-Run Issue Correlation
+                      </span>
+                      <p className="text-[11px] text-muted-foreground">
+                        จัดกลุ่มช่องโหว่ตามจุดแก้ไขจริง (&ldquo;แก้ 1 จุด ปิดได้ N ช่องโหว่&rdquo;) และจับคู่ Fingerprint ข้ามรอบเพื่อคัดกรอง Noise / ตรวจจับ Reopened / ปิด Fixed อัตโนมัติ
+                      </p>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 px-2.5 text-[11px]"
+                      disabled={correlating}
+                      onClick={() => void handleRunCorrelation()}
+                    >
+                      {correlating ? <Loader2Icon className="size-3 animate-spin" /> : <RefreshCwIcon className="size-3" />}
+                      Run Correlation
+                    </Button>
+                  </div>
+
+                  {corr && (
+                    <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
+                      <Badge variant="secondary">Total: {corr.total}</Badge>
+                      <Badge variant="outline">New: {corr.new_count}</Badge>
+                      <Badge variant="outline">Open: {corr.open_count}</Badge>
+                      <Badge variant="outline">Reopened: {corr.reopened_count}</Badge>
+                      <Badge variant="outline">Fixed: {corr.fixed_count}</Badge>
+                      <Badge variant="secondary">Noise Suppressed: {corr.noise_count}</Badge>
+                      <Badge className="bg-foreground text-background hover:bg-foreground">
+                        FixGroups: {corr.fix_group_count}
+                      </Badge>
+                    </div>
+                  )}
+
+                  {fixGroups.length === 0 ? (
+                    <div className="rounded-md border border-dashed py-6 text-center text-muted-foreground text-xs">
+                      ยังไม่มี FixGroup สำหรับ Task #{taskId} — กดปุ่ม Run Correlation ด้านบนเพื่อจัดกลุ่มช่องโหว่ตาม Root Cause
+                    </div>
+                  ) : (
+                    <div className="grid gap-2">
+                      {fixGroups.map((fg) => (
+                        <div key={fg.fix_group_key} className="rounded-lg border bg-card/50 p-3 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Badge variant="outline" className="font-mono text-[10px] uppercase">
+                                {fg.highest_severity}
+                              </Badge>
+                              <Badge variant="secondary" className="font-mono text-[10px]">
+                                {fg.type}
+                              </Badge>
+                              <span className="font-medium text-foreground">{fg.subject}</span>
+                            </div>
+                            <Badge className="bg-foreground text-background font-mono text-[10px] hover:bg-foreground">
+                              แก้จุดเดียว ปิดได้ {fg.active_count} ช่องโหว่ (รวม {fg.total_count})
+                            </Badge>
+                          </div>
+                          <p className="mt-1.5 text-muted-foreground">{fg.remediation_hint}</p>
+                          {fg.cves && fg.cves.length > 0 && (
+                            <div className="mt-2 flex flex-wrap gap-1.5 font-mono text-[10px]">
+                              {fg.cves.map((c) => {
+                                const intel = cveIntelById.get(c);
+                                return (
+                                  <Badge
+                                    key={c}
+                                    variant={intel?.in_cisa_kev ? "default" : "outline"}
+                                    className={cn(
+                                      "font-mono text-[10px]",
+                                      intel?.in_cisa_kev && "bg-foreground text-background",
+                                    )}
+                                  >
+                                    {c}
+                                    {intel?.cvss != null ? ` · CVSS ${intel.cvss}` : ""}
+                                    {intel?.epss_pct != null ? ` · EPSS ${intel.epss_pct}%` : ""}
+                                    {intel?.in_cisa_kev ? " · CISA KEV" : ""}
+                                  </Badge>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Technical Recon Facts */}
               {dossierFilter === "facts" && (

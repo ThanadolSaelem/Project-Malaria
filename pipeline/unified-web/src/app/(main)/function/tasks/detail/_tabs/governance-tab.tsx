@@ -33,7 +33,6 @@ import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 type OverviewData = Awaited<ReturnType<typeof api.enterpriseTaskOverview>>;
-type CveIntelItem = Awaited<ReturnType<typeof api.enterpriseEnrichCves>>["items"][number];
 type PlaybookItem = Awaited<ReturnType<typeof api.enterpriseListPlaybooks>>["playbooks"][number];
 type SandboxInfo = Awaited<ReturnType<typeof api.sandboxStatus>>["sandbox"];
 
@@ -77,20 +76,10 @@ function gateOutcomeBadge(outcome: string): { label: string; tone: string } {
   }
 }
 
-const TRIAGE_OPTIONS = ["new", "open", "in_progress", "noise", "fixed", "reopened"];
-const VEX_OPTIONS = [
-  { value: "none", label: "— VEX —" },
-  { value: "affected", label: "Affected" },
-  { value: "not_affected", label: "Not Affected" },
-  { value: "fixed", label: "Fixed" },
-  { value: "under_investigation", label: "Investigating" },
-];
-
 export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpenReport?: () => void }) {
   const [data, setData] = React.useState<OverviewData | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [busy, setBusy] = React.useState<string | null>(null);
-  const [cveIntel, setCveIntel] = React.useState<Record<string, CveIntelItem>>({});
   const [scanEngine, setScanEngine] = React.useState<"quick" | "deep">("deep");
   const engineInitializedRef = React.useRef(false);
   const [rerunTemplate, setRerunTemplate] = React.useState<string>("__keep__");
@@ -192,27 +181,6 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
       if (ov.profile?.source_path) {
         setSastSourcePath((prev) => (prev ? prev : ov.profile?.source_path || ""));
       }
-      // Collect unique CVEs and enrich with EPSS + CISA KEV + VEX
-      const cves = new Set<string>();
-      const vexMap: Record<string, { status: string; justification: string }> = {};
-      for (const f of ov.findings ?? []) {
-        for (const c of f.cves ?? []) {
-          cves.add(c);
-          if (f.vex_status) {
-            vexMap[c] = { status: f.vex_status, justification: f.vex_justification || "" };
-          }
-        }
-      }
-      if (cves.size > 0) {
-        api
-          .enterpriseEnrichCves([...cves], vexMap)
-          .then((res) => {
-            const byId: Record<string, CveIntelItem> = {};
-            for (const it of res.items ?? []) byId[it.cve] = it;
-            setCveIntel(byId);
-          })
-          .catch(() => { });
-      }
     } catch (e) {
       if (!silent) {
         toast.error("โหลดข้อมูล Governance ไม่สำเร็จ: " + (e as Error).message);
@@ -226,7 +194,6 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
   React.useEffect(() => {
     engineInitializedRef.current = false;
     setSastSourcePath("");
-    setCveIntel({});
     setKbHits([]);
   }, [taskId]);
 
@@ -814,199 +781,28 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
         </CardContent>
       </Card>
 
-      {/* 3. Root-Cause FixGroups & Cross-Run Correlation */}
-      <Card>
-        <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 pb-3">
-          <div>
-            <CardTitle className="flex items-center gap-2 text-sm">
-              <LayersIcon className="size-4" /> Root-Cause FixGroups & Cross-Run Issue Correlation
-            </CardTitle>
-            <CardDescription className="text-xs">
-              จัดกลุ่มช่องโหว่ตามจุดแก้ไขจริง ("แก้ 1 จุด ปิดได้ N ช่องโหว่") และจับคู่ Fingerprint ข้ามรอบเพื่อคัดกรอง Noise / ตรวจจับ Reopened / ปิด Fixed อัตโนมัติ
-            </CardDescription>
+      {/* 3. Root-Cause FixGroups, Finding Triage & VEX (Consolidated in Report Tab) */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-card/60 px-4 py-3 text-xs">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+          <LayersIcon className="size-4 shrink-0 text-muted-foreground" />
+          <span className="font-medium text-foreground">
+            Root-Cause FixGroups, Finding Lifecycle (Triage / Noise / VEX) & EPSS / CISA KEV
+          </span>
+          <span className="text-muted-foreground">รวมไว้ใน Mission Intelligence &amp; Evidence Explorer หน้า Report แล้ว</span>
+          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+            <Badge variant="secondary">Findings: {findings.length}</Badge>
+            <Badge variant="outline">FixGroups: {fixGroups.length}</Badge>
+            {(corr?.noise_count ?? 0) > 0 && (
+              <Badge variant="outline">Noise: {corr?.noise_count}</Badge>
+            )}
           </div>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={busy !== null}
-            onClick={() =>
-              void runAction("correlate", async () => {
-                await api.enterpriseCorrelateTask(taskId);
-                toast.success("รัน Cross-Run Correlation และจัดกลุ่ม FixGroups เรียบร้อย");
-              })
-            }
-          >
-            {busy === "correlate" ? <Loader2Icon className="size-3.5 animate-spin" /> : <RefreshCwIcon className="size-3.5" />}
-            Run Correlation
+        </div>
+        {onOpenReport && (
+          <Button size="sm" variant="outline" className="h-7 shrink-0 text-xs" onClick={onOpenReport}>
+            จัดการในหน้า Report →
           </Button>
-        </CardHeader>
-        <CardContent className="grid gap-3">
-          {corr && (
-            <div className="flex flex-wrap gap-2 font-mono text-xs">
-              <Badge variant="secondary">Total: {corr.total}</Badge>
-              <Badge variant="outline">New: {corr.new_count}</Badge>
-              <Badge variant="outline">Open: {corr.open_count}</Badge>
-              <Badge variant="outline">Reopened: {corr.reopened_count}</Badge>
-              <Badge variant="outline">Fixed: {corr.fixed_count}</Badge>
-              <Badge variant="secondary">Noise Suppressed: {corr.noise_count}</Badge>
-              <Badge className="bg-foreground text-background hover:bg-foreground">FixGroups: {corr.fix_group_count}</Badge>
-            </div>
-          )}
-
-          {fixGroups.length === 0 ? (
-            <div className="rounded-md border border-dashed py-8 text-center text-muted-foreground text-xs">
-              ยังไม่มี FixGroup สำหรับ Task #{taskId}
-            </div>
-          ) : (
-            <div className="grid gap-2">
-              {fixGroups.map((fg) => (
-                <div key={fg.fix_group_key} className="rounded-lg border bg-card/50 p-3 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Badge variant="outline" className="font-mono text-[10px] uppercase">
-                        {fg.highest_severity}
-                      </Badge>
-                      <Badge variant="secondary" className="font-mono text-[10px]">
-                        {fg.type}
-                      </Badge>
-                      <span className="font-medium text-foreground">{fg.subject}</span>
-                    </div>
-                    <Badge className="bg-foreground text-background font-mono text-[10px] hover:bg-foreground">
-                      แก้จุดเดียว ปิดได้ {fg.active_count} ช่องโหว่ (รวม {fg.total_count})
-                    </Badge>
-                  </div>
-                  <p className="mt-1.5 text-muted-foreground">{fg.remediation_hint}</p>
-                  {fg.cves && fg.cves.length > 0 && (
-                    <div className="mt-2 flex flex-wrap gap-1.5 font-mono text-[10px]">
-                      {fg.cves.map((c) => {
-                        const intel = cveIntel[c];
-                        return (
-                          <Badge key={c} variant="outline" className="font-mono text-[10px]">
-                            {c}
-                            {intel?.epss_pct != null ? ` · EPSS ${intel.epss_pct}%` : ""}
-                            {intel?.in_cisa_kev ? " · CISA KEV" : ""}
-                          </Badge>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </CardContent>
-      </Card>
-
-      {/* 4. Finding Lifecycle Triage, Fingerprints, VEX & Live EPSS/KEV */}
-      <Card>
-        <CardHeader className="pb-3">
-          <CardTitle className="text-sm">Finding Fingerprint Lifecycle, VEX & EPSS / CISA KEV</CardTitle>
-          <CardDescription className="text-xs">
-            ตั้งสถานะเป็น <code className="font-mono">noise</code> เพื่อปิด False Positive ถาวรข้ามรอบสแกน หรือระบุ VEX (<code className="font-mono">not_affected</code>) เพื่อให้ Report Studio นำไปคำนวณความเสี่ยงจริง
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="grid gap-2">
-          {findings.length === 0 ? (
-            <div className="rounded-md border border-dashed py-8 text-center text-muted-foreground text-xs">
-              ยังไม่มี Finding ใน Task #{taskId}
-            </div>
-          ) : (
-            findings.map((f) => (
-              <div
-                key={f.id}
-                className={cn(
-                  "flex flex-col gap-2 rounded-lg border p-3 text-xs",
-                  f.triage_status === "noise" ? "border-dashed bg-muted/20 opacity-70" : "bg-card/60",
-                )}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-                    <Badge variant="outline" className="font-mono text-[10px] uppercase">
-                      {f.severity || "info"}
-                    </Badge>
-                    <span className="truncate font-medium text-foreground">
-                      #{f.id} {f.name || f.vulnclass}
-                    </span>
-                    <span className="font-mono text-[10px] text-muted-foreground">fp:{f.fingerprint.slice(0, 10)}</span>
-                    {f.seen_count > 1 && (
-                      <Badge variant="secondary" className="font-mono text-[10px]">
-                        seen {f.seen_count}x
-                      </Badge>
-                    )}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Select
-                      value={f.triage_status || "new"}
-                      onValueChange={(v) =>
-                        void runAction(`triage-${f.id}`, async () => {
-                          await api.enterpriseTriageFinding(f.id, { triage_status: v });
-                          toast.success(`อัปเดต Finding #${f.id} เป็น ${v}`);
-                        })
-                      }
-                    >
-                      <SelectTrigger className="h-7 w-32 font-mono text-[11px]">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {TRIAGE_OPTIONS.map((opt) => (
-                          <SelectItem key={opt} value={opt} className="font-mono text-xs">
-                            {opt}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-
-                    <Select
-                      value={f.vex_status || "none"}
-                      onValueChange={(v) =>
-                        void runAction(`vex-${f.id}`, async () => {
-                          await api.enterpriseTriageFinding(f.id, { vex_status: v === "none" ? "" : v });
-                          toast.success(`บันทึก VEX ของ Finding #${f.id} แล้ว`);
-                        })
-                      }
-                    >
-                      <SelectTrigger className="h-7 w-32 font-mono text-[11px]">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {VEX_OPTIONS.map((opt) => (
-                          <SelectItem key={opt.value} value={opt.value} className="text-xs">
-                            {opt.label}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                </div>
-
-                {f.cves && f.cves.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 font-mono text-[10px]">
-                    {f.cves.map((c) => {
-                      const intel = cveIntel[c];
-                      return (
-                        <Badge
-                          key={c}
-                          variant={intel?.in_cisa_kev ? "default" : "secondary"}
-                          className={cn(
-                            "font-mono text-[10px]",
-                            intel?.in_cisa_kev && "bg-foreground text-background",
-                          )}
-                        >
-                          {c}
-                          {intel?.cvss ? ` · CVSS ${intel.cvss}` : ""}
-                          {intel?.epss_pct != null ? ` · EPSS ${intel.epss_pct}%` : ""}
-                          {intel?.in_cisa_kev ? " · CISA KEV" : ""}
-                        </Badge>
-                      );
-                    })}
-                  </div>
-                )}
-                {f.triage_note && <p className="text-[11px] text-muted-foreground">{f.triage_note}</p>}
-              </div>
-            ))
-          )}
-        </CardContent>
-      </Card>
+        )}
+      </div>
 
       {/* 5. Reusable Auth, OpenAPI / Postman & TestPolicy Bundles */}
       <Card>
