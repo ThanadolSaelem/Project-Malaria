@@ -507,3 +507,83 @@ func TestSCADependencyAuditAndOfflineAdvisories(t *testing.T) {
 		t.Fatalf("expected >=3 offline CVE findings and >=2 unpinned dependency findings, got cves=%d unpinned=%d", cves, unpinned)
 	}
 }
+
+func TestParseTrivyJSONAndBrowserLoginOutput(t *testing.T) {
+	trivyRaw := []byte(`{
+		"Results": [{
+			"Target": "package-lock.json",
+			"Vulnerabilities": [{
+				"VulnerabilityID": "CVE-2024-99999",
+				"PkgName": "lodash",
+				"InstalledVersion": "4.17.19",
+				"FixedVersion": "4.17.21",
+				"Severity": "HIGH",
+				"Title": "Prototype Pollution",
+				"Description": "Transitive prototype pollution in lodash",
+				"CweIDs": ["CWE-1321"]
+			}],
+			"Misconfigurations": [{
+				"ID": "DS002",
+				"Title": "Image user should not be root",
+				"Description": "Container runs as root user",
+				"Severity": "HIGH",
+				"Status": "FAIL",
+				"Resolution": "Add USER nonroot"
+			}]
+		}]
+	}`)
+	findings, vcnt := ParseTrivyJSON(trivyRaw)
+	if vcnt != 1 || len(findings) != 2 {
+		t.Fatalf("expected 1 vuln and 2 total Trivy findings, got vcnt=%d len=%d", vcnt, len(findings))
+	}
+	if findings[0].SourceTool != "trivy" || findings[0].POELevel != "L2" || findings[0].EvidenceSHA256 == "" {
+		t.Fatalf("unexpected Trivy finding metadata: %+v", findings[0])
+	}
+
+	hdrs, det, err := ParseBrowserLoginOutput([]byte(`{"ok":true,"final_url":"https://sso.gov.test/dashboard","cookie_count":2,"token_source":"access_token","headers":{"Cookie":"JSESSIONID=xyz","Authorization":"Bearer eyJabc"}}`))
+	if err != nil || hdrs["Cookie"] != "JSESSIONID=xyz" || !strings.Contains(det, "Playwright browser login succeeded") {
+		t.Fatalf("unexpected browser login parse: hdrs=%v det=%q err=%v", hdrs, det, err)
+	}
+	if _, _, err := ParseBrowserLoginOutput([]byte(`{"ok":false,"error":"MFA challenge required"}`)); err == nil {
+		t.Fatalf("expected failed browser login to return error")
+	}
+}
+
+func TestParseAndGroundDirectiveAntiHallucination(t *testing.T) {
+	// 1) Valid Thai natural-language directive with inline excludes, Bearer token, and specific gates.
+	msg := "ช่วยตรวจเว็บ https://portal.gov.th ห้ามแตะ /logout และใช้ Authorization Bearer tok_real_123 เฉพาะ G1 กับ G4"
+	llmJSON := `{"scan_kind":"dast","operation":"full","target_url":"https://portal.gov.th","template_id":"owasp_top10_2021","quick_gates":["G1","G4","FAKE"],"exclude_paths":["/logout","/hallucinated"],"auth_headers":{"Authorization":"Bearer tok_real_123","X-Fake":"invented_secret"},"notes":"Check headers only"}`
+	assigned, err := ParseAndGroundDirective(llmJSON, msg, "", []string{"https://portal.gov.th"}, "adaptive_hunter", "full")
+	if err != nil {
+		t.Fatalf("expected clean parse, got err=%v", err)
+	}
+	if assigned.TargetURL != "https://portal.gov.th" || assigned.TemplateID != "owasp_top10_2021" {
+		t.Fatalf("unexpected target/template: %+v", assigned)
+	}
+	if len(assigned.QuickGates) != 2 || assigned.QuickGates[0] != "G1" || assigned.QuickGates[1] != "G4" {
+		t.Fatalf("expected grounded gates [G1 G4], got %v", assigned.QuickGates)
+	}
+	if len(assigned.ExcludePaths) != 1 || assigned.ExcludePaths[0] != "/logout" {
+		t.Fatalf("expected hallucinated exclude stripped, got %v", assigned.ExcludePaths)
+	}
+	if assigned.AuthHeaders["Authorization"] != "Bearer tok_real_123" || assigned.AuthHeaders["X-Fake"] != "" {
+		t.Fatalf("expected grounded Authorization only, got %v", assigned.AuthHeaders)
+	}
+
+	// 2) Hallucinated target URL from LLM must be replaced with real fallback target.
+	badLLM := `{"scan_kind":"dast","operation":"full","target_url":"https://hallucinated.invalid"}`
+	grounded, err := ParseAndGroundDirective(badLLM, "สแกน 10.255.250.102", "", []string{"10.255.250.102"}, "owasp_wstg_v42", "full")
+	if err != nil {
+		t.Fatalf("expected parse ok, got %v", err)
+	}
+	if grounded.TargetURL != "10.255.250.102" {
+		t.Fatalf("expected hallucinated target replaced with 10.255.250.102, got %q", grounded.TargetURL)
+	}
+
+	// 3) SAST natural-language directive with attached workspace folder.
+	sastLLM := `{"scan_kind":"sast","operation":"sast","source_path":"/workspace/task-repo"}`
+	sastAssigned, err := ParseAndGroundDirective(sastLLM, "รัน SAST ตรวจโค้ดโฟลเดอร์นี้", "/workspace/task-repo", nil, "adaptive_hunter", "full")
+	if err != nil || sastAssigned.ScanKind != "sast" || sastAssigned.Operation != "sast" || sastAssigned.SourcePath != "/workspace/task-repo" {
+		t.Fatalf("unexpected SAST assignment: %+v err=%v", sastAssigned, err)
+	}
+}

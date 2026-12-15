@@ -307,7 +307,7 @@ func runSASTGate3StaticScan(ctx context.Context, st *RunState) LogicOutput {
 		}
 	}
 
-	// 1b) Offline-safe SCA dependency & container base-image audit across build manifests.
+	// 1b) Offline-safe SCA dependency & container base-image audit across build manifests + Trivy 100K+ CVE DB.
 	if len(st.SASTBuildFiles) > 0 {
 		deps, scaFindings := AuditProjectDependencies(st.ResolvedRoot, st.SASTBuildFiles)
 		st.DependenciesCount = len(deps)
@@ -319,10 +319,19 @@ func runSASTGate3StaticScan(ctx context.Context, st *RunState) LogicOutput {
 			}
 		}
 	}
-
-	// 2) Optional external open-source SAST engines (opengrep / semgrep / bandit) when installed.
 	if !st.DisableExternalTools && st.ResolvedRoot != "" {
-		if extFindings, toolName := runExternalSemgrepOrOpengrep(ctx, st.ResolvedRoot); toolName != "" {
+		if trivyFindings, _, ran := RunTrivyFS(ctx, st.ResolvedRoot); ran {
+			toolsUsed = appendUnique(toolsUsed, "trivy")
+			st.recordTool("trivy")
+			for _, tf := range trivyFindings {
+				addCand(tf)
+			}
+		}
+	}
+
+	// 2) External AST + Inter-procedural Taint SAST engine (opengrep / semgrep) using offline rules when installed.
+	if !st.DisableExternalTools && st.ResolvedRoot != "" {
+		if extFindings, toolName := runExternalSemgrepOrOpengrep(ctx, st.ResolvedRoot, st.SASTLanguages); toolName != "" {
 			toolsUsed = appendUnique(toolsUsed, toolName)
 			st.recordTool(toolName)
 			for _, f := range extFindings {
@@ -474,7 +483,19 @@ func ParseSemgrepJSON(raw []byte, rootDir, toolName string) []CandidateFinding {
 	return out
 }
 
-func runExternalSemgrepOrOpengrep(ctx context.Context, rootDir string) ([]CandidateFinding, string) {
+func findLocalOpengrepRules() string {
+	for _, dir := range []string{os.Getenv("OPENGREP_RULES_DIR"), "/opt/opengrep-rules"} {
+		if dir == "" {
+			continue
+		}
+		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+			return dir
+		}
+	}
+	return ""
+}
+
+func runExternalSemgrepOrOpengrep(ctx context.Context, rootDir string, detectedLangs []string) ([]CandidateFinding, string) {
 	var bin, toolName string
 	for _, cand := range []string{"opengrep", "semgrep"} {
 		if p, err := exec.LookPath(cand); err == nil {
@@ -486,18 +507,70 @@ func runExternalSemgrepOrOpengrep(ctx context.Context, rootDir string) ([]Candid
 	if bin == "" {
 		return nil, ""
 	}
-	cctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, bin, "scan", "--config", "auto", "--json", "--quiet", "--metrics=off", rootDir)
+
+	args := []string{"scan", "--json", "--quiet"}
+	if toolName == "semgrep" {
+		args = append(args, "--metrics=off")
+	}
+	if rulesRoot := findLocalOpengrepRules(); rulesRoot != "" {
+		// Load only security rule subdirectories matching discovered languages for fast, 100% offline AST+Taint analysis.
+		langDirs := map[string]string{
+			"python":     "python",
+			"go":         "go",
+			"javascript": "javascript",
+			"typescript": "typescript",
+			"java":       "java",
+			"php":        "php",
+			"csharp":     "csharp",
+			"ruby":       "ruby",
+			"rust":       "rust",
+			"kotlin":     "kotlin",
+			"docker":     "dockerfile",
+			"terraform":  "terraform",
+			"yaml":       "yaml",
+		}
+		addedCfg := 0
+		for _, l := range detectedLangs {
+			sub := langDirs[l]
+			if sub == "" {
+				continue
+			}
+			secDir := filepath.Join(rulesRoot, sub, "lang", "security")
+			if fi, err := os.Stat(secDir); err == nil && fi.IsDir() {
+				args = append(args, "--config", secDir)
+				addedCfg++
+				continue
+			}
+			langDir := filepath.Join(rulesRoot, sub)
+			if fi, err := os.Stat(langDir); err == nil && fi.IsDir() {
+				args = append(args, "--config", langDir)
+				addedCfg++
+			}
+		}
+		if addedCfg == 0 {
+			genSec := filepath.Join(rulesRoot, "generic", "secrets")
+			if fi, err := os.Stat(genSec); err == nil && fi.IsDir() {
+				args = append(args, "--config", genSec)
+			} else {
+				args = append(args, "--config", rulesRoot)
+			}
+		}
+	} else {
+		args = append(args, "--config", "auto")
+	}
+	args = append(args, rootDir)
+
+	cmd := exec.CommandContext(cctx, bin, args...)
 	var outBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	_ = cmd.Run()
 	if outBuf.Len() == 0 {
 		return nil, toolName
 	}
-	// Strip any non-JSON preamble safely.
 	sc := bufio.NewScanner(&outBuf)
-	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if strings.HasPrefix(line, "{") {

@@ -2736,6 +2736,14 @@ def save_role_routing(payload: dict[str, Any]) -> dict[str, Any]:
                 if res_r.get("ok"):
                     restarted_slots.append(sid)
 
+    # Refresh ARTEX profiles AFTER _sync_downstream so newly synced local servers
+    # (such as a newly added Quick Scan model on :8096) always resolve to their real profile_id.
+    raw_p_after = _artex_json("/api/llm/profiles")
+    if isinstance(raw_p_after, dict) and raw_p_after.get("profiles"):
+        profiles = list(raw_p_after["profiles"])
+    elif isinstance(raw_p_after, list) and raw_p_after:
+        profiles = list(raw_p_after)
+
     # Re-analyze post-scale & propagate profile + llm_slot pins to ARTEX agents
     post_analysis = analyze_role_routing(role_routing=norm_routing, slots=slots_snapshot, profiles=profiles)
     slots_by_id = {str(s.get("id") or ""): s for s in slots_snapshot}

@@ -157,18 +157,18 @@ func runKatana(ctx context.Context, targetURL string, authHeaders map[string]str
 	return ParseKatanaJSONL(out, baseHost, excludePaths), true
 }
 
-// NucleiPolicyTags maps Malaria Assessment Policy TemplateID to safe, defensive nuclei tags.
+// NucleiPolicyTags maps Malaria Assessment Policy TemplateID to safe, high-coverage nuclei tags.
 func NucleiPolicyTags(templateID, testPolicy string) string {
 	low := strings.ToLower(strings.TrimSpace(templateID + " " + testPolicy))
 	switch {
 	case strings.Contains(low, "api"):
-		return "misconfig,exposure,cors,headers,swagger,openapi,graphql,token"
+		return "misconfig,exposure,cors,headers,swagger,openapi,graphql,token,cve"
 	case strings.Contains(low, "fast_passive") || strings.Contains(low, "passive"):
 		return "headers,ssl,tech,cors"
 	case strings.Contains(low, "wstg"):
-		return "misconfig,exposure,headers,cors,ssl,panel,config,token"
+		return "misconfig,exposure,headers,cors,ssl,panel,config,token,default-login,cve"
 	default:
-		return "misconfig,exposure,headers,cors,ssl,config"
+		return "misconfig,exposure,headers,cors,ssl,config,panel,cve"
 	}
 }
 

@@ -248,6 +248,7 @@ func (s *Server) enterpriseTaskOverview(w http.ResponseWriter, r *http.Request) 
 	}
 	baselines, _ := s.m.pg.ListReferenceBaselines()
 	bundles, _ := s.m.pg.ListScanBundles()
+	iastEvents, _ := s.m.pg.ListIASTEvents(tid, 30)
 
 	writeJSON(w, 200, map[string]any{
 		"ok":                          true,
@@ -256,6 +257,8 @@ func (s *Server) enterpriseTaskOverview(w http.ResponseWriter, r *http.Request) 
 		"profile":                     profile,
 		"quick_scan_gates":            quickscan.AllGates(),
 		"sast_gates":                  quickscan.SASTGates(),
+		"engine_capabilities":         s.detectEngineCapabilities(),
+		"iast_events":                 iastEvents,
 		"quick_scan_model_profile_id": quickModelPID,
 		"correlation":                 corr,
 		"fix_groups":                  fixGroups,

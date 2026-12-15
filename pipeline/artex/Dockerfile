@@ -169,6 +169,42 @@ RUN npm install -g "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" "@playwright/cli@
     && playwright-cli --help \
     && playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
+
+# Government-grade offline-capable DAST/SAST/SCA engines (Trivy SCA + Opengrep AST/Taint SAST + Nuclei Templates).
+ARG TRIVY_VERSION=0.77.0
+ARG OPENGREP_VERSION=v2.1.0
+RUN set -eux; \
+    case "${TARGETARCH:-amd64}" in \
+      amd64) TRIVY_ARCH=64bit; OG_ARCH=x86 ;; \
+      arm64) TRIVY_ARCH=ARM64; OG_ARCH=aarch64 ;; \
+      *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    # 1) Trivy SCA/SBOM/IaC scanner (verified against official release checksums)
+    TRIVY_BASE="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}"; \
+    TRIVY_ASSET="trivy_${TRIVY_VERSION}_Linux-${TRIVY_ARCH}.tar.gz"; \
+    curl -fsSL "${TRIVY_BASE}/${TRIVY_ASSET}" -o "/tmp/${TRIVY_ASSET}"; \
+    curl -fsSL "${TRIVY_BASE}/trivy_${TRIVY_VERSION}_checksums.txt" -o /tmp/trivy_sums.txt; \
+    WANT="$(awk -v a="${TRIVY_ASSET}" '$2 == a { print $1 }' /tmp/trivy_sums.txt)"; \
+    GOT="$(sha256sum "/tmp/${TRIVY_ASSET}" | cut -d' ' -f1)"; \
+    [ -n "${WANT}" ] && [ "${WANT}" = "${GOT}" ]; \
+    tar -xzf "/tmp/${TRIVY_ASSET}" -C /usr/local/bin trivy; \
+    chmod 0755 /usr/local/bin/trivy; \
+    rm -f "/tmp/${TRIVY_ASSET}" /tmp/trivy_sums.txt; \
+    trivy --version; \
+    trivy image --download-db-only || true; \
+    # 2) Opengrep AST + Inter-procedural Taint SAST engine + offline community rules
+    curl -fsSL "https://github.com/opengrep/opengrep/releases/download/${OPENGREP_VERSION}/opengrep_linux_${OG_ARCH}" -o /usr/local/bin/opengrep; \
+    chmod 0755 /usr/local/bin/opengrep; \
+    opengrep --version; \
+    git clone --quiet --depth 1 https://github.com/opengrep/opengrep-rules /opt/opengrep-rules; \
+    rm -rf /opt/opengrep-rules/.git; \
+    # 3) ProjectDiscovery official nuclei-templates (~10,000+ detection templates cached offline)
+    git clone --quiet --depth 1 https://github.com/projectdiscovery/nuclei-templates /opt/nuclei-templates; \
+    rm -rf /opt/nuclei-templates/.git
+
+ENV NUCLEI_TEMPLATES_DIR=/opt/nuclei-templates \
+    OPENGREP_RULES_DIR=/opt/opengrep-rules
+
 WORKDIR /app
 # Binary compiled from source in the build stage above.
 COPY --from=build /out/artex /app/artex
@@ -176,7 +212,9 @@ COPY --from=build /out/artex /app/artex
 # to artex — docker stop only signals PID 1; without forwarding, artex never receives it,
 # cannot shut down gracefully, and is hard-killed by SIGKILL after 10 seconds.
 COPY start.sh /app/start.sh
-RUN chmod +x /app/artex /app/start.sh && mkdir -p /app/keys
+COPY scripts/ /app/scripts/
+COPY iast-sdks/ /app/iast-sdks/
+RUN chmod +x /app/artex /app/start.sh /app/scripts/browser_login.mjs && mkdir -p /app/keys
 COPY skills/ /app/skills/
 # persistence points: data/ (SQLite, task files) and keys/ (jwt.key, via ARTEX_JWT_KEY_DIR)
 VOLUME ["/app/data", "/app/keys"]

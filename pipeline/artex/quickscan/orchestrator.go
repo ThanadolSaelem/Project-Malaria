@@ -291,10 +291,11 @@ func ExecutePipeline(ctx context.Context, plan []GateSpec, st *RunState, cb Call
 			}
 
 		case LogicFailWAF, LogicFailAuth, LogicFailUnreach, LogicFailError:
-			// Stage 3: Attempt bounded single-model AI fallback; if AI also fails,
-			// degrade gracefully to typed failure outcome and let operator decide next action.
+			// Stage 3: Attempt bounded single-model AI fallback on ALL failed gates (including G1 Unreachable
+			// so the Quick Scan model produces a clear root-cause diagnostic on VPN/proxy/port issues);
+			// if AI also cannot resolve it, degrade gracefully to typed failure outcome.
 			fallbackSolved := false
-			if cb.RunAI != nil && !(spec.ID == GateReachability && logicOut.Status == LogicFailUnreach) {
+			if cb.RunAI != nil {
 				res.Stage = "ai_fallback"
 				res.AIUsed = true
 				aiCtx, aiCancel := context.WithTimeout(ctx, perGate*2)
@@ -310,8 +311,13 @@ func ExecutePipeline(ctx context.Context, plan []GateSpec, st *RunState, cb Call
 					if aiSum != "" {
 						res.Summary = aiSum
 					}
-				} else if aiErr != nil && res.FailureDetail == "" {
-					res.FailureDetail = aiErr.Error()
+				} else {
+					if aiSum != "" {
+						res.Summary = aiSum
+					}
+					if aiErr != nil && res.FailureDetail == "" {
+						res.FailureDetail = aiErr.Error()
+					}
 				}
 			}
 			if !fallbackSolved {
@@ -367,7 +373,7 @@ func ExecutePipeline(ctx context.Context, plan []GateSpec, st *RunState, cb Call
 				"failure_detail": res.FailureDetail,
 				"ai_used":        res.AIUsed,
 				"model_used":     res.ModelUsed,
-				"summary":        res.Summary,
+				"result_summary": res.Summary,
 			})
 		}
 		if cb.SaveScorecard != nil {

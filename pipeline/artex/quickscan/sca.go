@@ -1,13 +1,17 @@
 package quickscan
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // DependencyRecord represents one third-party component discovered in a build manifest (SBOM).
@@ -208,4 +212,141 @@ func semverLessThan(cur, fixed string) bool {
 		return c2 < f2
 	}
 	return c3 < f3
+}
+
+// ParseTrivyJSON parses `trivy fs --format json` output (CVEs across transitive lockfiles + IaC misconfigs).
+func ParseTrivyJSON(raw []byte) (findings []CandidateFinding, vulnCount int) {
+	var doc struct {
+		Results []struct {
+			Target          string `json:"Target"`
+			Class           string `json:"Class"`
+			Type            string `json:"Type"`
+			Vulnerabilities []struct {
+				VulnerabilityID  string   `json:"VulnerabilityID"`
+				PkgName          string   `json:"PkgName"`
+				InstalledVersion string   `json:"InstalledVersion"`
+				FixedVersion     string   `json:"FixedVersion"`
+				Severity         string   `json:"Severity"`
+				Title            string   `json:"Title"`
+				Description      string   `json:"Description"`
+				CweIDs           []string `json:"CweIDs"`
+			} `json:"Vulnerabilities"`
+			Misconfigurations []struct {
+				ID          string `json:"ID"`
+				Title       string `json:"Title"`
+				Description string `json:"Description"`
+				Severity    string `json:"Severity"`
+				Status      string `json:"Status"`
+				Resolution  string `json:"Resolution"`
+			} `json:"Misconfigurations"`
+		} `json:"Results"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return nil, 0
+	}
+
+	seen := map[string]bool{}
+	for _, res := range doc.Results {
+		for _, v := range res.Vulnerabilities {
+			vulnCount++
+			sev := NormalizeSeverity(v.Severity)
+			cwe := "CWE-1104"
+			if len(v.CweIDs) > 0 && strings.TrimSpace(v.CweIDs[0]) != "" {
+				cwe = strings.ToUpper(strings.TrimSpace(v.CweIDs[0]))
+			}
+			title := strings.TrimSpace(v.Title)
+			if title == "" {
+				title = fmt.Sprintf("Vulnerable dependency %s@%s", v.PkgName, v.InstalledVersion)
+			}
+			desc := strings.TrimSpace(v.Description)
+			if desc == "" {
+				desc = title
+			}
+			if len(desc) > 260 {
+				desc = desc[:260] + "..."
+			}
+			fixNote := "no upstream fix listed yet"
+			if strings.TrimSpace(v.FixedVersion) != "" {
+				fixNote = "upgrade to " + strings.TrimSpace(v.FixedVersion)
+			}
+			cf := CandidateFinding{
+				VulnClass:  "vulnerable-dependency",
+				Name:       fmt.Sprintf("%s in %s (%s) — %s", v.VulnerabilityID, v.PkgName, v.InstalledVersion, firstLineClip(title, 90)),
+				Severity:   sev,
+				Summary:    fmt.Sprintf("%s (%s@%s in %s; %s).", desc, v.PkgName, v.InstalledVersion, res.Target, fixNote),
+				Evidence:   fmt.Sprintf("trivy target=%s pkg=%s installed=%s fixed=%s cve=%s", res.Target, v.PkgName, v.InstalledVersion, v.FixedVersion, v.VulnerabilityID),
+				CWE:        cwe,
+				FilePath:   res.Target,
+				RuleID:     v.VulnerabilityID,
+				SourceTool: "trivy",
+				POELevel:   "L2",
+				Confidence: 96,
+				Confirmed:  sev == "critical" || sev == "high" || sev == "medium",
+			}
+			if norm, err := ValidateAndNormalizeFinding(cf); err == nil {
+				fp := FindingFingerprint(norm)
+				if !seen[fp] {
+					seen[fp] = true
+					findings = append(findings, norm)
+				}
+			}
+		}
+		for _, m := range res.Misconfigurations {
+			if strings.ToUpper(strings.TrimSpace(m.Status)) != "FAIL" {
+				continue
+			}
+			sev := NormalizeSeverity(m.Severity)
+			cf := CandidateFinding{
+				VulnClass:  "container-misconfiguration",
+				Name:       fmt.Sprintf("%s: %s (%s)", m.ID, firstLineClip(m.Title, 90), res.Target),
+				Severity:   sev,
+				Summary:    fmt.Sprintf("%s %s", strings.TrimSpace(m.Description), strings.TrimSpace(m.Resolution)),
+				Evidence:   fmt.Sprintf("trivy misconfig id=%s target=%s status=FAIL", m.ID, res.Target),
+				FilePath:   res.Target,
+				RuleID:     m.ID,
+				SourceTool: "trivy",
+				POELevel:   "L2",
+				Confidence: 94,
+				Confirmed:  sev == "critical" || sev == "high" || sev == "medium",
+			}
+			if norm, err := ValidateAndNormalizeFinding(cf); err == nil {
+				fp := FindingFingerprint(norm)
+				if !seen[fp] {
+					seen[fp] = true
+					findings = append(findings, norm)
+				}
+			}
+		}
+	}
+	return findings, vulnCount
+}
+
+// RunTrivyFS runs `trivy fs` (offline-DB first, online fallback) on rootDir for 100K+ CVE transitive SCA + IaC audit.
+func RunTrivyFS(ctx context.Context, rootDir string) ([]CandidateFinding, int, bool) {
+	bin, err := exec.LookPath("trivy")
+	if err != nil {
+		return nil, 0, false
+	}
+	runWithArgs := func(extra ...string) ([]byte, error) {
+		cctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+		defer cancel()
+		args := append([]string{"fs", "--scanners", "vuln,misconfig", "--format", "json", "--quiet", "--severity", "MEDIUM,HIGH,CRITICAL"}, extra...)
+		args = append(args, rootDir)
+		cmd := exec.CommandContext(cctx, bin, args...)
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		err := cmd.Run()
+		return out.Bytes(), err
+	}
+
+	// Prefer offline cached DB first so airgapped government runs never stall.
+	raw, err := runWithArgs("--skip-db-update", "--offline-scan")
+	if err != nil && len(raw) == 0 {
+		raw, _ = runWithArgs()
+	}
+	if len(raw) == 0 {
+		return nil, 0, true
+	}
+	findings, cnt := ParseTrivyJSON(raw)
+	return findings, cnt, true
 }

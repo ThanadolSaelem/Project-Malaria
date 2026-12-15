@@ -755,10 +755,41 @@ func (s *Server) runTargetAssessment(ctx context.Context, params targetAssessmen
 				}
 			}
 		}
+		scNow := s.loadSharedContext()
 		if params.PauseArtexTask {
 			s.seed(t, desc+" "+goal)
 			s.engine.Pause(t.ID, agent.AbortPausedByUser)
 			_ = s.m.ApplyTaskPause(t.ID)
+		} else if scNow.ScanEngine == "quick" && artexTaskID > 0 {
+			// Respect Quick Scan mode selected in /chat: keep Deep Scan workers paused
+			// and launch the deterministic Gate Pipeline + Single-Model Quick Scan orchestrator.
+			s.seed(t, desc+" "+goal)
+			s.engine.Pause(t.ID, agent.AbortPausedByUser)
+			_ = s.m.ApplyTaskPause(t.ID)
+			op := strings.TrimSpace(scNow.ScanMode)
+			if op == "" {
+				op = "full"
+			}
+			quickPID, _ := s.quickScanLLMSettings()
+			prof := db.TaskScanProfile{
+				TaskID:              artexTaskID,
+				ScanMode:            op,
+				ScanEngine:          "quick",
+				QuickModelProfileID: quickPID,
+				QuickGates:          scNow.QuickGates,
+				BundleID:            scNow.BundleID,
+			}
+			_ = s.m.pg.UpsertTaskScanProfile(prof)
+			if _, qerr := s.startQuickScan(artexTaskID, t, &prof, ScanOperationOptions{
+				Operation:           op,
+				ScanEngine:          "quick",
+				BundleID:            scNow.BundleID,
+				TemplateID:          scNow.ComplianceTemplate,
+				QuickModelProfileID: quickPID,
+				QuickGates:          scNow.QuickGates,
+			}); qerr != nil {
+				log.Printf("[pipeline] startQuickScan on task #%d failed: %v", artexTaskID, qerr)
+			}
 		} else {
 			s.launchTask(t, desc+" "+goal, params.SeedFirstIntent)
 		}
@@ -1018,6 +1049,9 @@ func (s *Server) ensureAutoPipeline(ctx context.Context, prompt, workspacePath s
 // maybeAutoOnboardChatTurn deterministically registers targets/assets/tasks for
 // human /chat messages on auto/pentest (both URL/IP targets AND uploaded folders/files)
 // so pipeline data never depends on the LLM remembering to create a task first.
+// When Quick Scan mode is active, the single Quick Scan LLM translates the natural-language
+// request into a grounded DirectiveAssignment (DAST/SAST, targets, excludes, inline auth,
+// gates, proxy) and immediately assigns the Quick Scan pipeline without duplicating work.
 func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversation, userMsg string, atts []chatAttachment) string {
 	if s == nil || s.m == nil || s.m.pg == nil || c == nil {
 		return ""
@@ -1025,6 +1059,105 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 	if c.AgentKey != "auto" && c.AgentKey != "pentest" {
 		return ""
 	}
+
+	scNow := s.loadSharedContext()
+	if scNow.ScanEngine == "quick" {
+		wsPath := firstWorkspacePathFromAttachments(atts)
+		if wsPath == "" {
+			wsPath = strings.TrimSpace(scNow.WorkspacePath)
+		}
+		fallbackTargets := s.extractUnlinkedChatTargets(c.ID, userMsg)
+		// Only run LLM Quick Scan dispatcher when there is a target, workspace, or explicit scan intent.
+		if len(fallbackTargets) > 0 || wsPath != "" || strings.Contains(strings.ToLower(userMsg), "sast") || strings.Contains(strings.ToLower(userMsg), "quick scan") {
+			assigned := s.parseQuickScanDirectiveWithLLM(ctx, userMsg, wsPath, fallbackTargets, scNow.ComplianceTemplate, scNow.ScanMode)
+			if assigned.TargetURL != "" || assigned.SourcePath != "" {
+				// Ensure the task exists cleanly (paused for Deep Scan) before assigning Quick Scan.
+				var tid int64
+				var taskObj *Task
+				if assigned.ScanKind == "dast" && assigned.TargetURL != "" {
+					targets := append([]string{assigned.TargetURL}, assigned.ExtraURLs...)
+					res, rerr := s.runTargetAssessment(ctx, targetAssessmentParams{
+						Targets:            targets,
+						Goal:               fmt.Sprintf("Quick Scan (%s) on %s: %s", assigned.Operation, assigned.TargetURL, firstLine(userMsg, 220)),
+						LaunchScopeSentry:  false,
+						LaunchArtexTask:    true,
+						PauseArtexTask:     true, // keep Deep Scan workers paused; Quick Scan runs below with full LLM-assigned params
+						SeedFirstIntent:    false,
+						AttachExisting:     false,
+						EnsureConversation: true,
+						ConversationID:     c.ID,
+						ConversationAgent:  c.AgentKey,
+						WorkspacePath:      wsPath,
+					})
+					if rerr == nil && res != nil && res.TaskID > 0 {
+						tid = res.TaskID
+						taskObj, _ = s.m.Task(strconv.FormatInt(tid, 10))
+					}
+				} else {
+					res, rerr := s.ensureAutoPipeline(ctx, userMsg, assigned.SourcePath, c.ID, c.AgentKey, atts, true)
+					if rerr == nil && res != nil && res.TaskID > 0 {
+						tid = res.TaskID
+						taskObj, _ = s.m.Task(strconv.FormatInt(tid, 10))
+					}
+				}
+
+				if tid > 0 && taskObj != nil {
+					quickPID, _ := s.quickScanLLMSettings()
+					prof := db.TaskScanProfile{
+						TaskID:              tid,
+						ScanMode:            assigned.Operation,
+						ScanEngine:          "quick",
+						QuickModelProfileID: quickPID,
+						QuickGates:          assigned.QuickGates,
+						SourcePath:          assigned.SourcePath,
+						BundleID:            scNow.BundleID,
+					}
+					_ = s.m.pg.UpsertTaskScanProfile(prof)
+					qRes, qErr := s.startQuickScan(tid, taskObj, &prof, ScanOperationOptions{
+						Operation:           assigned.Operation,
+						ScanEngine:          "quick",
+						TargetURL:           assigned.TargetURL,
+						ExtraURLs:           assigned.ExtraURLs,
+						SourcePath:          assigned.SourcePath,
+						BundleID:            scNow.BundleID,
+						TemplateID:          assigned.TemplateID,
+						QuickModelProfileID: quickPID,
+						QuickGates:          assigned.QuickGates,
+						ExcludePaths:        assigned.ExcludePaths,
+						AuthHeaders:         assigned.AuthHeaders,
+						ProxyURL:            assigned.ProxyURL,
+						RateLimitRPS:        assigned.RateLimitRPS,
+					})
+					if qErr == nil {
+						assignSummary := fmt.Sprintf("[QuickScan LLM Assignment] Task #%d · %s (%s) · template=%s · model=%s",
+							tid, strings.ToUpper(assigned.ScanKind), assigned.Operation, assigned.TemplateID, assigned.ModelUsed)
+						detailObj := map[string]any{
+							"task_id":    tid,
+							"assignment": assigned,
+							"launch":     qRes,
+							"routes":     map[string]string{"tasks": fmt.Sprintf("/function/tasks/detail?id=%d", tid), "findings": "/function/findings"},
+						}
+						detailRaw, _ := json.Marshal(detailObj)
+						_, _ = s.m.pg.AppendConvActivity(c.ID, db.Activity{
+							Worker:  "quickscan",
+							Kind:    "text",
+							Summary: assignSummary,
+							Detail:  string(detailRaw),
+						})
+						return fmt.Sprintf(
+							"[System Quick Scan LLM Dispatcher] The Quick Scan model (%s) translated the operator's request into a structured Quick Scan pipeline assignment and ALREADY started it on Task #%d:\n%s\n"+
+								"CRITICAL INSTRUCTIONS:\n"+
+								"1. Do NOT run duplicate curl/nmap/Bash recon or TodoWrite pentest loops in this chat — Quick Scan is already executing on Task #%d.\n"+
+								"2. Reply concisely in Thai summarizing the exact assigned parameters (target/source, operation, template, gates, excludes/auth if any, and Quick Scan model), share the Governance link /function/tasks/detail?id=%d, and remind the operator they can ask in chat to adjust gates/excludes/SAST anytime (using assign_quick_scan_pipeline).\n\n",
+							assigned.ModelUsed, tid, string(detailRaw), tid, tid,
+						)
+					}
+					log.Printf("[pipeline] LLM-assigned Quick Scan failed on task #%d: %v", tid, qErr)
+				}
+			}
+		}
+	}
+
 	res, err := s.ensureAutoPipeline(ctx, userMsg, "", c.ID, c.AgentKey, atts, false)
 	if err != nil {
 		log.Printf("[pipeline] auto-onboard chat conv=%d failed: %v", c.ID, err)
@@ -1044,6 +1177,16 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 		Summary: summary,
 		Detail:  string(detailRaw),
 	})
+	scNow = s.loadSharedContext()
+	if scNow.ScanEngine == "quick" {
+		return fmt.Sprintf(
+			"[System Auto-Onboard Pipeline — QUICK SCAN RUNNING] Mission Task #%d is ALREADY created and the Quick Scan Gate Pipeline (deterministic scanners + single-model Quick Scan orchestrator) is actively running in the background for %s:\n%s\n"+
+				"CRITICAL INSTRUCTIONS:\n"+
+				"1. Do NOT run duplicate curl/nmap/Bash recon or TodoWrite pentest loops in this chat — Quick Scan is already executing Gates G1–G6 on Task #%d.\n"+
+				"2. Reply concisely in Thai confirming that Quick Scan has started on Task #%d, share the link /function/tasks/detail?id=%d (Governance & Safety tab) so the operator can watch the live Gate Scorecard & Trust Score, and ask if they want to wait for results or run anything else.\n\n",
+			res.TaskID, res.Target, string(detailRaw), res.TaskID, res.TaskID, res.TaskID,
+		)
+	}
 	return fmt.Sprintf(
 		"[System Auto-Onboard Pipeline] Mission Task #%d is ALREADY created and linked for %s:\n%s\n"+
 			"End-to-End Pipeline Instructions:\n"+

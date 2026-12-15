@@ -179,6 +179,25 @@ type ReferenceBaselineItem struct {
 	FindingCount int    `json:"finding_count"`
 }
 
+// IASTRuntimeEvent stores one runtime security observation streamed from an instrumented staging/UAT application.
+type IASTRuntimeEvent struct {
+	ID         int64     `json:"id"`
+	TaskID     int64     `json:"task_id"`
+	Runtime    string    `json:"runtime"` // python | nodejs | go | java
+	Service    string    `json:"service,omitempty"`
+	Route      string    `json:"route"`
+	Method     string    `json:"method"`
+	VulnClass  string    `json:"vulnclass"`
+	Severity   string    `json:"severity"`
+	Sink       string    `json:"sink"`
+	Parameter  string    `json:"parameter,omitempty"`
+	Evidence   string    `json:"evidence"`
+	StackTrace string    `json:"stack_trace,omitempty"`
+	Sanitized  bool      `json:"sanitized"`
+	FindingID  int64     `json:"finding_id,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
 // ScanContextBundle stores reusable authentication, OpenAPI/Postman/HAR specs, and test policy rules.
 type ScanContextBundle struct {
 	ID                int64          `json:"id"`
@@ -263,6 +282,25 @@ ALTER TABLE task_scan_profiles ADD COLUMN IF NOT EXISTS gate_results_json      J
 ALTER TABLE task_scan_profiles ADD COLUMN IF NOT EXISTS telemetry_json         JSONB NOT NULL DEFAULT '{}';
 ALTER TABLE task_scan_profiles ADD COLUMN IF NOT EXISTS source_path            TEXT NOT NULL DEFAULT '';
 ALTER TABLE scan_context_bundles ADD COLUMN IF NOT EXISTS manual_explore_path  TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS iast_runtime_events (
+    id          BIGSERIAL PRIMARY KEY,
+    task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    runtime     TEXT NOT NULL DEFAULT 'unknown',
+    service     TEXT NOT NULL DEFAULT '',
+    route       TEXT NOT NULL DEFAULT '',
+    method      TEXT NOT NULL DEFAULT 'GET',
+    vulnclass   TEXT NOT NULL DEFAULT '',
+    severity    TEXT NOT NULL DEFAULT 'low',
+    sink        TEXT NOT NULL DEFAULT '',
+    parameter   TEXT NOT NULL DEFAULT '',
+    evidence    TEXT NOT NULL DEFAULT '',
+    stack_trace TEXT NOT NULL DEFAULT '',
+    sanitized   BOOLEAN NOT NULL DEFAULT false,
+    finding_id  BIGINT,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_iast_events_task ON iast_runtime_events(task_id, created_at DESC);
 `)
 	return err
 }
@@ -1190,4 +1228,55 @@ func (d *DB) SaveScanBundle(b *ScanContextBundle) (int64, error) {
 func (d *DB) DeleteScanBundle(id int64) error {
 	_, err := d.Exec(`DELETE FROM scan_context_bundles WHERE id = $1`, id)
 	return err
+}
+
+// InsertIASTEvent persists a runtime IAST telemetry event linked to taskID.
+func (d *DB) InsertIASTEvent(ev IASTRuntimeEvent) (int64, error) {
+	var fid any
+	if ev.FindingID > 0 {
+		fid = ev.FindingID
+	}
+	var id int64
+	err := d.QueryRow(`
+		INSERT INTO iast_runtime_events
+			(task_id, runtime, service, route, method, vulnclass, severity, sink, parameter, evidence, stack_trace, sanitized, finding_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		RETURNING id`,
+		ev.TaskID, strings.ToLower(strings.TrimSpace(ev.Runtime)), strings.TrimSpace(ev.Service),
+		strings.TrimSpace(ev.Route), strings.ToUpper(strings.TrimSpace(ev.Method)),
+		strings.TrimSpace(ev.VulnClass), strings.ToLower(strings.TrimSpace(ev.Severity)),
+		strings.TrimSpace(ev.Sink), strings.TrimSpace(ev.Parameter),
+		strings.TrimSpace(ev.Evidence), strings.TrimSpace(ev.StackTrace), ev.Sanitized, fid,
+	).Scan(&id)
+	return id, err
+}
+
+// ListIASTEvents returns the most recent runtime IAST observations for taskID.
+func (d *DB) ListIASTEvents(taskID int64, limit int) ([]IASTRuntimeEvent, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := d.Query(`
+		SELECT id, task_id, runtime, service, route, method, vulnclass, severity, sink, parameter,
+		       evidence, stack_trace, sanitized, COALESCE(finding_id, 0), created_at
+		FROM iast_runtime_events
+		WHERE task_id = $1
+		ORDER BY created_at DESC, id DESC
+		LIMIT $2`, taskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []IASTRuntimeEvent{}
+	for rows.Next() {
+		var ev IASTRuntimeEvent
+		if rows.Scan(
+			&ev.ID, &ev.TaskID, &ev.Runtime, &ev.Service, &ev.Route, &ev.Method,
+			&ev.VulnClass, &ev.Severity, &ev.Sink, &ev.Parameter,
+			&ev.Evidence, &ev.StackTrace, &ev.Sanitized, &ev.FindingID, &ev.CreatedAt,
+		) == nil {
+			out = append(out, ev)
+		}
+	}
+	return out, rows.Err()
 }

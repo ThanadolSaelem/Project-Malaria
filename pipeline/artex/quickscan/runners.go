@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -116,17 +117,36 @@ var (
 	reTitleTag     = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 )
 
-// NewDefaultHTTPClient constructs a bounded, TLS-tolerant HTTP client for defensive web hygiene audits.
-func NewDefaultHTTPClient(timeout time.Duration) *http.Client {
+// NewHTTPClientWithProxy constructs a bounded, TLS-tolerant HTTP client that honors
+// either an explicit task egress proxy URL or standard HTTP_PROXY/HTTPS_PROXY env vars.
+func NewHTTPClientWithProxy(timeout time.Duration, proxyURL string) *http.Client {
 	if timeout <= 0 {
 		timeout = 12 * time.Second
+	}
+	dialer := &net.Dialer{
+		Timeout:   6 * time.Second,
+		KeepAlive: 15 * time.Second,
+	}
+	proxyFn := http.ProxyFromEnvironment
+	if p := strings.TrimSpace(proxyURL); p != "" {
+		if pu, err := url.Parse(p); err == nil && pu.Scheme != "" && pu.Host != "" {
+			proxyFn = http.ProxyURL(pu)
+		}
 	}
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+			Proxy:               proxyFn,
+			DialContext:         dialer.DialContext,
+			TLSHandshakeTimeout: 6 * time.Second,
+			TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
 		},
 	}
+}
+
+// NewDefaultHTTPClient constructs a bounded, TLS-tolerant HTTP client honoring env proxies.
+func NewDefaultHTTPClient(timeout time.Duration) *http.Client {
+	return NewHTTPClientWithProxy(timeout, "")
 }
 
 func normalizeTargetBase(raw string) string {

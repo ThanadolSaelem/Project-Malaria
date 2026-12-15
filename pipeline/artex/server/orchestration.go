@@ -112,6 +112,7 @@ func (s *Server) orchestrationTools() []actool.CoreTool {
 		s.toolListLLMProfiles(),
 		s.toolSpawnTask(),
 		s.toolStartTargetAssessment(),
+		s.toolAssignQuickScanPipeline(),
 		s.toolSyncScopeSentryAssets(),
 		s.toolPauseTask(),
 		s.toolGetTaskGraph(),
@@ -685,6 +686,9 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedProjectMalariaTrafficBinding()
 	s.migratePipelineToolsAndPrompts()
 	s.migratePipelineToolsAndPromptsV2()
+	// Ensure assign_quick_scan_pipeline is always bound eagerly to auto & pentest on boot.
+	_ = s.m.pg.AddAgentToToolBinding("auto", []string{"assign_quick_scan_pipeline"})
+	_ = s.m.pg.AddAgentToToolBinding("pentest", []string{"assign_quick_scan_pipeline"})
 	s.migratePipelineToolsV3()
 	s.migratePipelineToolsV4()
 	s.migrateEvidenceScreenshotToolV1()

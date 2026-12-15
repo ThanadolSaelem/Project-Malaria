@@ -1045,6 +1045,29 @@ export const api = {
         phase: string;
         description: string;
       }[];
+      engine_capabilities?: {
+        id: string;
+        name: string;
+        category: string;
+        ready: boolean;
+        detail: string;
+      }[];
+      iast_events?: {
+        id: number;
+        task_id: number;
+        runtime: string;
+        service?: string;
+        route: string;
+        method: string;
+        vulnclass: string;
+        severity: string;
+        sink: string;
+        parameter?: string;
+        evidence: string;
+        sanitized: boolean;
+        finding_id?: number;
+        created_at: string;
+      }[];
       quick_scan_model_profile_id?: number;
       correlation: {
         task_id: number;

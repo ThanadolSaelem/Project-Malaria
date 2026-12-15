@@ -8,28 +8,37 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/quickscan"
+	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/llm"
 )
 
 var reQuickTargetURL = regexp.MustCompile(`https?://[^\s"'<>)\]}]+`)
 
 // ScanOperationOptions carries 2-tier execution options (Quick Scan DAST/SAST vs Deep Scan),
-// single-model override, template switching, source_path for SAST, and gate subset selection.
+// single-model override, template switching, source_path for SAST, inline operator constraints,
+// and gate subset selection.
 type ScanOperationOptions struct {
-	Operation           string   `json:"operation"`   // full | explore_only | test_only | retest | retry_failed | report_only | sast
-	ScanEngine          string   `json:"scan_engine"` // deep | quick
-	BaselineTaskID      int64    `json:"baseline_task_id"`
-	BundleID            int64    `json:"bundle_id"`
-	TemplateID          string   `json:"template_id"`
-	QuickModelProfileID int64    `json:"quick_model_profile_id"`
-	QuickGates          []string `json:"quick_gates"`
-	SourcePath          string   `json:"source_path"`
+	Operation           string            `json:"operation"`   // full | explore_only | test_only | retest | retry_failed | report_only | sast
+	ScanEngine          string            `json:"scan_engine"` // deep | quick
+	TargetURL           string            `json:"target_url,omitempty"`
+	ExtraURLs           []string          `json:"extra_urls,omitempty"`
+	BaselineTaskID      int64             `json:"baseline_task_id"`
+	BundleID            int64             `json:"bundle_id"`
+	TemplateID          string            `json:"template_id"`
+	QuickModelProfileID int64             `json:"quick_model_profile_id"`
+	QuickGates          []string          `json:"quick_gates"`
+	SourcePath          string            `json:"source_path"`
+	ExcludePaths        []string          `json:"exclude_paths,omitempty"`
+	AuthHeaders         map[string]string `json:"auth_headers,omitempty"`
+	ProxyURL            string            `json:"proxy_url,omitempty"`
+	RateLimitRPS        int               `json:"rate_limit_rps,omitempty"`
 }
 
 func (s *Server) isQuickScanRunning(taskID int64) bool {
@@ -167,7 +176,10 @@ func (s *Server) startQuickScan(
 		return nil, fmt.Errorf("task #%d store not ready", taskID)
 	}
 	isSAST := opts.Operation == "sast" || opts.Operation == "sast_full"
-	targetURL := s.resolveTaskTargetURL(taskID, t)
+	targetURL := strings.TrimSpace(opts.TargetURL)
+	if targetURL == "" {
+		targetURL = s.resolveTaskTargetURL(taskID, t)
+	}
 	sourcePath := strings.TrimSpace(opts.SourcePath)
 	if sourcePath == "" && prof != nil {
 		sourcePath = strings.TrimSpace(prof.SourcePath)
@@ -218,6 +230,12 @@ func (s *Server) startQuickScan(
 				}
 			}
 			rows.Close()
+		}
+	}
+
+	for _, u := range opts.ExtraURLs {
+		if u = strings.TrimSpace(u); u != "" {
+			knownURLs = append(knownURLs, u)
 		}
 	}
 
@@ -274,6 +292,36 @@ func (s *Server) startQuickScan(
 			authHeaders[k] = v
 		}
 	}
+	for k, v := range opts.AuthHeaders {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			authHeaders[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+
+	excludePaths := append([]string(nil), bundleInputs.ExcludePaths...)
+	for _, ex := range opts.ExcludePaths {
+		if ex = strings.TrimSpace(ex); ex != "" {
+			excludePaths = append(excludePaths, ex)
+		}
+	}
+	rateLimit := bundleInputs.RateLimitRPS
+	if opts.RateLimitRPS > 0 {
+		rateLimit = opts.RateLimitRPS
+	}
+
+	// Honor explicit operator proxy, per-task Egress Proxy, or global_proxy when configured.
+	activeProxy := strings.TrimSpace(opts.ProxyURL)
+	if activeProxy == "" && s.m != nil && s.m.pg != nil {
+		pol := s.m.pg.GetTaskEgressPolicy(taskID)
+		if pol.EgressMode != "direct" {
+			activeProxy = strings.TrimSpace(pol.CustomProxyURL)
+			if activeProxy == "" {
+				if gp, _, _ := s.m.pg.GetSetting("global_proxy"); strings.TrimSpace(gp) != "" {
+					activeProxy = strings.TrimSpace(gp)
+				}
+			}
+		}
+	}
 
 	scanKind := "dast"
 	if isSAST {
@@ -287,11 +335,11 @@ func (s *Server) startQuickScan(
 		TemplateID:   tplID,
 		AuthHeaders:  authHeaders,
 		Bundle:       bundleInputs,
-		ExcludePaths: bundleInputs.ExcludePaths,
-		RateLimitRPS: bundleInputs.RateLimitRPS,
+		ExcludePaths: excludePaths,
+		RateLimitRPS: rateLimit,
 		KnownURLs:    knownURLs,
 		OpenFindings: openFindings,
-		HTTPClient:   quickscan.NewDefaultHTTPClient(12 * time.Second),
+		HTTPClient:   quickscan.NewHTTPClientWithProxy(12*time.Second, activeProxy),
 	}
 
 	profileCopy := *prof
@@ -312,6 +360,10 @@ func (s *Server) startQuickScan(
 		log.Printf("[quickscan] task #%d starting %s (%d gate(s), template=%s, model=%s, target=%s)",
 			taskID, opts.Operation, len(plan), tplID, modelName, targetURL)
 
+		// Anchor Gate 1 to the Task Start (OriginFact) node and chain sequential gates
+		// cleanly via RelSpawns so the Exploration Graph never shows disconnected floating nodes.
+		parentNodeID, _ := t.Store.OriginFactID()
+
 		cb := quickscan.Callbacks{
 			PerGateTimeout: 45 * time.Second,
 			CreateGateIntent: func(_ context.Context, spec quickscan.GateSpec) (int64, error) {
@@ -325,7 +377,14 @@ func (s *Server) startQuickScan(
 					"gate_stage":     "logic",
 					"template_id":    tplID,
 				}
-				return t.Store.AddNode(db.KindIntent, payload, 7, "running", "quickscan", nil)
+				id, err := t.Store.AddNode(db.KindIntent, payload, 7, "running", "quickscan", nil)
+				if err == nil && id > 0 {
+					if parentNodeID > 0 {
+						_ = t.Store.Link(parentNodeID, db.RelSpawns, id)
+					}
+					parentNodeID = id
+				}
+				return id, err
 			},
 			FinishGateIntent: func(_ context.Context, intentID int64, state string, meta map[string]any) error {
 				if raw, err := json.Marshal(meta); err == nil && s.m != nil && s.m.pg != nil {
@@ -591,4 +650,133 @@ func (s *Server) invokeQuickScanSingleModel(
 		return strings.TrimSpace(parsed.Summary), added, modelName, false, nil
 	}
 	return strings.TrimSpace(parsed.Summary), added, modelName, true, nil
+}
+
+// parseQuickScanDirectiveWithLLM uses the fast single Quick Scan model (e.g. Qwen3.5-9B)
+// to translate a natural-language Thai/English chat request into a strictly grounded
+// Quick Scan pipeline assignment (DAST or SAST, targets, excludes, inline auth, gates, proxy).
+func (s *Server) parseQuickScanDirectiveWithLLM(
+	ctx context.Context,
+	userMsg, workspacePath string,
+	fallbackTargets []string,
+	defaultTemplate, defaultOp string,
+) quickscan.DirectiveAssignment {
+	fallback := quickscan.DefaultDirectiveAssignment(userMsg, workspacePath, fallbackTargets, defaultTemplate, defaultOp)
+	prov, cfg, slot, modelName, err := s.resolveQuickScanProvider(0)
+	if err != nil || prov == nil {
+		return fallback
+	}
+	parseCtx, cancel := context.WithTimeout(ctx, 14*time.Second)
+	defer cancel()
+	if slot != nil && cfg.IsLocalEndpoint() {
+		parseCtx = agent.WithLLMSlot(parseCtx, *slot)
+	}
+	prompt := quickscan.BuildDirectiveParserPrompt(userMsg, workspacePath, fallbackTargets, defaultTemplate, defaultOp)
+	msg, _, _, err := prov.Complete(parseCtx, llm.CompletionRequest{
+		System:    []string{"You are a strict Quick Scan pipeline dispatcher. Output one compact valid JSON object only. Never invent targets or credentials."},
+		Messages:  []llm.Message{llm.UserText(prompt)},
+		MaxTokens: 450,
+		Thinking:  "disabled",
+	})
+	if err != nil {
+		log.Printf("[quickscan] directive LLM parse fallback (%s): %v", modelName, err)
+		return fallback
+	}
+	assigned, perr := quickscan.ParseAndGroundDirective(msg.Text(), userMsg, workspacePath, fallbackTargets, defaultTemplate, defaultOp)
+	if perr != nil {
+		log.Printf("[quickscan] directive JSON parse fallback (%s): %v", modelName, perr)
+		return fallback
+	}
+	assigned.ModelUsed = modelName
+	return assigned
+}
+
+// toolAssignQuickScanPipeline lets the Chat LLM explicitly assign and launch a
+// Quick Scan DAST or 5-Stage SAST+SCA pipeline with structured parameters on any task.
+func (s *Server) toolAssignQuickScanPipeline() actool.CoreTool {
+	return wrTool(
+		"assign_quick_scan_pipeline",
+		"Assign and launch Malaria's deterministic + single-model Quick Scan pipeline (DAST Gates G1-G6 with httpx/katana/nuclei/Soft-404 Canary, OR 5-Stage SAST+SCA Gates S1-S5 with Opengrep/Trivy/AI IFA) for an authorized target URL/IP or source directory/git repo. Use this whenever the operator asks to run or re-run Quick Scan with specific targets, gates, excluded paths, inline auth headers, proxy, or SAST folder.",
+		objSchema(map[string]any{
+			"task_id":        strParam("Optional existing ARTEX task ID; if omitted, uses active task or creates one automatically."),
+			"target_url":     strParam("Primary DAST web URL, domain, or IP:port (for DAST Quick Scan)."),
+			"extra_urls":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional additional seed URLs on the target."},
+			"source_path":    strParam("Local source folder path or git repository URL (for 5-Stage SAST+SCA Quick Scan)."),
+			"operation":      strParam("Scan operation: full | explore_only | test_only | retest | retry_failed | sast (default: full for DAST, sast if source_path provided)."),
+			"template_id":    strParam("Assessment template: adaptive_hunter | owasp_top10_2021 | owasp_api_2023 | owasp_wstg_v42."),
+			"quick_gates":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional gate subset e.g. [\"G1\",\"G4\"] or [\"S1\",\"S2\",\"S3\",\"S4\",\"S5\"]."},
+			"exclude_paths":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional path prefixes/patterns to exclude from scanning (e.g. [\"/logout\",\"/admin/delete\"])."},
+			"auth_headers":   map[string]any{"type": "object", "description": "Optional inline auth headers map (e.g. {\"Authorization\":\"Bearer ...\",\"Cookie\":\"...\"})."},
+			"proxy_url":      strParam("Optional explicit HTTP/HTTPS proxy URL for outbound scan requests."),
+			"rate_limit_rps": map[string]any{"type": "integer", "description": "Optional max requests per second (1..50)."},
+		}),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var args struct {
+				TaskID       json.RawMessage   `json:"task_id"`
+				TargetURL    string            `json:"target_url"`
+				ExtraURLs    []string          `json:"extra_urls"`
+				SourcePath   string            `json:"source_path"`
+				Operation    string            `json:"operation"`
+				TemplateID   string            `json:"template_id"`
+				QuickGates   []string          `json:"quick_gates"`
+				ExcludePaths []string          `json:"exclude_paths"`
+				AuthHeaders  map[string]string `json:"auth_headers"`
+				ProxyURL     string            `json:"proxy_url"`
+				RateLimitRPS int               `json:"rate_limit_rps"`
+			}
+			if err := json.Unmarshal(in, &args); err != nil {
+				return actool.Errorf(fmt.Sprintf("invalid arguments: %v", err)), nil
+			}
+			sc := s.loadSharedContext()
+			op := strings.ToLower(strings.TrimSpace(args.Operation))
+			if op == "" {
+				if strings.TrimSpace(args.SourcePath) != "" && strings.TrimSpace(args.TargetURL) == "" {
+					op = "sast"
+				} else if sc.ScanMode != "" {
+					op = sc.ScanMode
+				} else {
+					op = "full"
+				}
+			}
+			tid := s.resolveToolTaskID(ctx, args.TaskID)
+			if tid <= 0 {
+				label := strings.TrimSpace(args.TargetURL)
+				if label == "" {
+					label = strings.TrimSpace(args.SourcePath)
+				}
+				if label == "" {
+					return actool.Errorf("target_url or source_path is required to assign Quick Scan pipeline"), nil
+				}
+				desc := fmt.Sprintf("Quick Scan: %s", label)
+				goal := fmt.Sprintf("Execute Quick Scan (%s) on %s", op, label)
+				tNew, terr := s.m.CreateTaskWithOptions(desc, goal, db.TaskCreateOptions{Name: desc})
+				if terr != nil {
+					return actool.Errorf(fmt.Sprintf("create task failed: %v", terr)), nil
+				}
+				tid, _ = strconv.ParseInt(tNew.ID, 10, 64)
+				s.seed(tNew, desc+" "+goal)
+				s.engine.Pause(tNew.ID, agent.AbortPausedByUser)
+				_ = s.m.ApplyTaskPause(tNew.ID)
+			}
+			res, err := s.executeScanOperationWithOptions(ctx, tid, ScanOperationOptions{
+				Operation:    op,
+				ScanEngine:   "quick",
+				TargetURL:    strings.TrimSpace(args.TargetURL),
+				ExtraURLs:    args.ExtraURLs,
+				SourcePath:   strings.TrimSpace(args.SourcePath),
+				TemplateID:   strings.TrimSpace(args.TemplateID),
+				QuickGates:   args.QuickGates,
+				ExcludePaths: args.ExcludePaths,
+				AuthHeaders:  args.AuthHeaders,
+				ProxyURL:     strings.TrimSpace(args.ProxyURL),
+				RateLimitRPS: args.RateLimitRPS,
+				BundleID:     sc.BundleID,
+			})
+			if err != nil {
+				return actool.Errorf(fmt.Sprintf("assign_quick_scan_pipeline failed: %v", err)), nil
+			}
+			res["governance_url"] = fmt.Sprintf("/function/tasks/detail?id=%d", tid)
+			return jsonResult(res)
+		},
+	)
 }

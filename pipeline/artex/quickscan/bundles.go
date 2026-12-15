@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -405,12 +407,17 @@ func ParseManualExploreFile(filePath, baseURL string) ([]string, error) {
 	return urls, nil
 }
 
-// ExecuteLoginSequence replays a deterministic login_sequence from ScanContextBundle.AuthConfig
-// and returns captured Cookie / Authorization headers.
+// ExecuteLoginSequence replays either a headless Chromium Playwright multi-step SSO/SPA login
+// (when mode=="browser" or steps[] is present) or a deterministic HTTP/JSON API login sequence.
 func ExecuteLoginSequence(ctx context.Context, client *http.Client, baseURL string, authConfig map[string]any) (headers map[string]string, requestsSent int, detail string, err error) {
 	headers = map[string]string{}
 	if len(authConfig) == 0 {
 		return headers, 0, "", fmt.Errorf("login_sequence auth_config is empty")
+	}
+	mode, _ := authConfig["mode"].(string)
+	_, hasSteps := authConfig["steps"]
+	if strings.EqualFold(strings.TrimSpace(mode), "browser") || hasSteps {
+		return ExecuteBrowserLoginSequence(ctx, baseURL, authConfig)
 	}
 	loginURL, _ := authConfig["login_url"].(string)
 	if strings.TrimSpace(loginURL) == "" {
@@ -519,6 +526,81 @@ func ExecuteLoginSequence(ctx context.Context, client *http.Client, baseURL stri
 			fmt.Errorf("login_sequence succeeded (HTTP %d) but yielded no session cookie or token", resp.StatusCode)
 	}
 	return headers, requestsSent, fmt.Sprintf("Login sequence succeeded at %s (HTTP %d, captured %d auth header(s))", loginURL, resp.StatusCode, len(headers)), nil
+}
+
+// ParseBrowserLoginOutput parses the JSON result emitted by scripts/browser_login.mjs.
+func ParseBrowserLoginOutput(raw []byte) (headers map[string]string, detail string, err error) {
+	var res struct {
+		OK          bool              `json:"ok"`
+		FinalURL    string            `json:"final_url"`
+		CookieCount int               `json:"cookie_count"`
+		TokenSource string            `json:"token_source"`
+		Headers     map[string]string `json:"headers"`
+		Error       string            `json:"error"`
+	}
+	if uerr := json.Unmarshal(bytes.TrimSpace(raw), &res); uerr != nil {
+		return nil, "", fmt.Errorf("browser login output invalid JSON: %w", uerr)
+	}
+	if !res.OK || len(res.Headers) == 0 {
+		msg := strings.TrimSpace(res.Error)
+		if msg == "" {
+			msg = "browser login completed without capturing session cookies or storage JWT"
+		}
+		return nil, fmt.Sprintf("final_url=%s", res.FinalURL), fmt.Errorf("%s", msg)
+	}
+	detail = fmt.Sprintf("Playwright browser login succeeded (final=%s, cookies=%d, token=%s)", res.FinalURL, res.CookieCount, res.TokenSource)
+	return res.Headers, detail, nil
+}
+
+func findBrowserLoginScript() string {
+	candidates := []string{
+		os.Getenv("MALARIA_BROWSER_LOGIN_SCRIPT"),
+		"/app/scripts/browser_login.mjs",
+		filepath.Join("scripts", "browser_login.mjs"),
+		filepath.Join("..", "scripts", "browser_login.mjs"),
+	}
+	for _, p := range candidates {
+		if p == "" {
+			continue
+		}
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+// ExecuteBrowserLoginSequence drives headless Chromium via Playwright to complete multi-step SPA/SSO logins.
+// Credentials are passed strictly via stdin (never in process argv).
+func ExecuteBrowserLoginSequence(ctx context.Context, baseURL string, authConfig map[string]any) (headers map[string]string, requestsSent int, detail string, err error) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		return nil, 0, "", fmt.Errorf("node binary unavailable for Playwright browser login: %w", err)
+	}
+	scriptPath := findBrowserLoginScript()
+	if scriptPath == "" {
+		return nil, 0, "", fmt.Errorf("browser_login.mjs helper script not found")
+	}
+
+	payload := map[string]any{"base_url": normalizeTargetBase(baseURL)}
+	for k, v := range authConfig {
+		payload[k] = v
+	}
+	stdinBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, 0, "", err
+	}
+
+	cctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, nodeBin, scriptPath)
+	cmd.Stdin = bytes.NewReader(stdinBytes)
+	out, runErr := cmd.Output()
+	if len(out) == 0 && runErr != nil {
+		return nil, 1, "", fmt.Errorf("playwright browser login failed: %w", runErr)
+	}
+	hdrs, det, perr := ParseBrowserLoginOutput(out)
+	return hdrs, 1, det, perr
 }
 
 func lookupJSONString(obj map[string]any, dotPath string) string {

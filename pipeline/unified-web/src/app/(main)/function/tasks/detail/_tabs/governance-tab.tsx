@@ -506,6 +506,26 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
             })}
           </div>
 
+          {/* Live Installed Engine Readiness Strip (DAST / SAST / SCA / Browser SSO / IAST) */}
+          {(data?.engine_capabilities?.length ?? 0) > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 rounded-lg border bg-muted/15 px-3 py-2 text-[11px]">
+              <span className="mr-1 font-medium text-muted-foreground">Active Engines:</span>
+              {(data?.engine_capabilities ?? []).map((cap) => (
+                <Badge
+                  key={cap.id}
+                  variant={cap.ready ? "secondary" : "outline"}
+                  title={cap.detail}
+                  className={cn(
+                    "font-mono text-[10px]",
+                    cap.ready ? "border-emerald-500/40 text-emerald-700 dark:text-emerald-300" : "text-muted-foreground",
+                  )}
+                >
+                  {cap.ready ? "●" : "○"} {cap.name}
+                </Badge>
+              ))}
+            </div>
+          )}
+
           {/* 5-Stage SAST Quick Scan Runner */}
           <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/20 p-3 text-xs">
             <div className="flex flex-col gap-0.5 mr-2">
@@ -627,6 +647,53 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
               </div>
             </div>
           )}
+
+          {/* Clean-Room IAST Runtime Sensor Panel (Python / Node.js / Go / Java) */}
+          <div className="grid gap-2 rounded-lg border bg-muted/15 p-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <span className="font-medium text-foreground">IAST Runtime Sensor Ingest (POE L3 · Multi-Runtime)</span>
+                <p className="text-[11px] text-muted-foreground">
+                  แนบ middleware ในระบบ UAT/Staging เพื่อส่งข้อมูล runtime sink & session จริงกลับมาที่{" "}
+                  <code className="rounded bg-muted px-1 py-0.5 font-mono text-[10px]">
+                    POST /api/enterprise/tasks/{taskId}/iast/events
+                  </code>
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {[
+                  { file: "malaria_iast.py", label: "Python SDK" },
+                  { file: "malaria_iast.js", label: "Node.js SDK" },
+                  { file: "malaria_iast.go", label: "Go SDK" },
+                  { file: "MalariaIastFilter.java", label: "Java Filter" },
+                ].map((sdk) => (
+                  <a
+                    key={sdk.file}
+                    href={`/api/enterprise/iast/sdks/${sdk.file}`}
+                    download={sdk.file}
+                    className="inline-flex h-7 items-center rounded-md border bg-card px-2 font-mono text-[10px] hover:bg-muted"
+                  >
+                    {sdk.label}
+                  </a>
+                ))}
+              </div>
+            </div>
+            {(data?.iast_events?.length ?? 0) > 0 && (
+              <div className="grid gap-1.5">
+                {(data?.iast_events ?? []).slice(0, 5).map((ev) => (
+                  <div key={ev.id} className="flex flex-wrap items-center justify-between gap-2 rounded border bg-card/60 px-2.5 py-1.5 font-mono text-[10px]">
+                    <span className="truncate">
+                      <Badge variant="outline" className="mr-1.5 text-[9px] uppercase">{ev.runtime}</Badge>
+                      <b>{ev.vulnclass}</b> · {ev.method} {ev.route} (sink: {ev.sink})
+                    </span>
+                    <span className="text-muted-foreground">
+                      {ev.finding_id ? `Finding #${ev.finding_id} · POE L3` : ev.sanitized ? "sanitized" : "observed"}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
 
           <div className="flex flex-wrap items-center gap-3 rounded-lg border bg-muted/20 p-3 text-xs">
             <div className="flex items-center gap-2">
@@ -943,7 +1010,7 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
                 <Input
                   placeholder={
                     bAuthType === "login_sequence"
-                      ? `JSON เช่น {"login_url":"/api/login","username":"admin","password":"...","token_json_path":"access_token"}`
+                      ? `API JSON หรือ Playwright Browser SSO: {"mode":"browser","login_url":"/login","steps":[{"action":"fill","selector":"#user","value":"..."},{"action":"click","selector":"button[type=submit]"}]}`
                       : "Authorization token / Cookie / API Key"
                   }
                   value={bAuthHeader}
