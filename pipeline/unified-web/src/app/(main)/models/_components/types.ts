@@ -133,6 +133,57 @@ export interface ModelStudioState {
   ggufs: GGUFInfo[];
   slots: SlotConfig[];
   cloud_models: CloudModelInfo[];
+  role_routing?: Record<string, RoleRoutingConfig>;
+  routing_analysis?: RoleRoutingAnalysis;
+}
+
+export interface RoleRoutingConfig {
+  mode: "auto" | "local" | "profile";
+  slot_id: string;
+  profile_id: number | null;
+  pinned_slot?: number | null;
+}
+
+export interface RoleRoutingAssignment {
+  role: string;
+  label: string;
+  backing_kind: "local" | "external" | "unconfigured";
+  slot_id: string;
+  slot_label: string;
+  port: number;
+  model_alias: string;
+  profile_id: number | null;
+  profile_name: string;
+  assigned_slot_id: number;
+  is_shared: boolean;
+  shared_with: string[];
+}
+
+export interface RoleRoutingServer {
+  slot_id: string;
+  label: string;
+  port: number;
+  roles_using: string[];
+  required_slots: number;
+  configured_slots: number;
+  live_slots: number | null;
+  live_status: string;
+  per_slot_ctx: number;
+  needs_slot_bump: boolean;
+  needs_restart: boolean;
+  recommended_slots: number;
+  recommended_kv_type: string;
+  recommended_ctx_size: number;
+}
+
+export interface RoleRoutingAnalysis {
+  topology: "same_model_shared" | "mixed_shared" | "separate_models";
+  status: string;
+  status_label_th: string;
+  ready: boolean;
+  planner_worker_same_model: boolean;
+  roles: RoleRoutingAssignment[];
+  servers: RoleRoutingServer[];
 }
 
 export function estimateClientMemory(draft: SlotConfig, ggufs: GGUFInfo[]): SlotMemoryEstimate {
@@ -183,9 +234,23 @@ export async function studioApi<T = Record<string, unknown>>(
   path: string,
   options?: { method?: "GET" | "POST"; body?: unknown },
 ): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (options?.body) {
+    headers["Content-Type"] = "application/json";
+  }
+  if (typeof window !== "undefined") {
+    try {
+      const token = window.localStorage.getItem("artex_token");
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+    } catch {
+      /* ignore storage errors */
+    }
+  }
   const res = await fetch(`/model-studio-api${path}`, {
     method: options?.method ?? "GET",
-    headers: options?.body ? { "Content-Type": "application/json" } : undefined,
+    headers: Object.keys(headers).length > 0 ? headers : undefined,
     body: options?.body ? JSON.stringify(options.body) : undefined,
     cache: "no-store",
   });

@@ -231,6 +231,8 @@ function Composer({
   >([]);
   const [policyOpen, setPolicyOpen] = React.useState(false);
   const [scanMode, setScanMode] = React.useState("full");
+  const [scanEngine, setScanEngine] = React.useState<"deep" | "quick">("deep");
+  const [quickGates, setQuickGates] = React.useState<string[]>([]);
   const [bundleId, setBundleId] = React.useState<number>(0);
   const [bundles, setBundles] = React.useState<{ id: number; name: string; test_policy: string; auth_type: string }[]>([]);
   const [activeTaskId, setActiveTaskId] = React.useState<number>(0);
@@ -266,6 +268,8 @@ function Composer({
           .catch(() => null),
       ]);
       if (ctx?.scan_mode) setScanMode(ctx.scan_mode);
+      if (ctx?.scan_engine === "quick" || ctx?.scan_engine === "deep") setScanEngine(ctx.scan_engine);
+      if (Array.isArray(ctx?.quick_gates)) setQuickGates(ctx.quick_gates);
       if (ctx?.bundle_id != null) setBundleId(Number(ctx.bundle_id) || 0);
       if (ctx?.task_id != null) setActiveTaskId(Number(ctx.task_id) || 0);
       if (ctx?.compliance_template) setComplianceTemplate(ctx.compliance_template);
@@ -688,29 +692,125 @@ function Composer({
           <PopoverTrigger asChild>
             <Button
               size="sm"
-              variant={complianceTemplate !== "adaptive_hunter" || scanMode !== "full" || bundleId > 0 ? "secondary" : "outline"}
+              variant={scanEngine === "quick" || complianceTemplate !== "adaptive_hunter" || scanMode !== "full" || bundleId > 0 ? "secondary" : "outline"}
               disabled={disabled}
               className="h-9 shrink-0 gap-1.5 px-2.5 text-xs"
-              title="Assessment Policy, Standard Checklist & Context Bundle"
+              title="Scan Engine (Quick Scan / Deep Scan), Assessment Template & Context Bundle"
             >
-              {complianceTemplate === "adaptive_hunter" ? (
+              {scanEngine === "quick" ? (
+                <ZapIcon className="size-3.5 text-sky-500" />
+              ) : complianceTemplate === "adaptive_hunter" ? (
                 <ZapIcon className="size-3.5 text-amber-500" />
               ) : (
                 <ShieldCheckIcon className="size-3.5 text-emerald-500" />
               )}
-              <span className="hidden max-w-[140px] truncate sm:inline">
+              <span className="hidden max-w-[165px] truncate sm:inline">
+                {scanEngine === "quick" ? "Quick Scan · " : ""}
                 {complianceTemplates.find((t) => t.id === complianceTemplate)?.name ||
                   (complianceTemplate === "adaptive_hunter" ? "Adaptive Hunter" : complianceTemplate)}
               </span>
               <SlidersHorizontalIcon className="size-3 opacity-60" />
             </Button>
           </PopoverTrigger>
-          <PopoverContent align="start" className="w-80 space-y-3 p-3 text-xs">
+          <PopoverContent align="start" className="w-84 space-y-3 p-3 text-xs">
             <div className="flex items-center justify-between">
-              <div className="font-medium text-foreground">Assessment Policy & Standard</div>
-              <Badge variant={complianceTemplate === "adaptive_hunter" ? "outline" : "secondary"} className="h-4 px-1.5 text-[10px]">
-                {complianceTemplates.find((t) => t.id === complianceTemplate)?.badge || "Autonomous"}
+              <div className="font-medium text-foreground">Scan Engine & Assessment Policy</div>
+              <Badge variant={scanEngine === "quick" ? "default" : complianceTemplate === "adaptive_hunter" ? "outline" : "secondary"} className="h-4 px-1.5 text-[10px]">
+                {scanEngine === "quick" ? "Quick Scan" : (complianceTemplates.find((t) => t.id === complianceTemplate)?.badge || "Deep Scan")}
               </Badge>
+            </div>
+
+            {/* 0. 2-Tier Scan Engine Selector: Quick Scan vs Deep Scan */}
+            <div className="grid gap-1.5">
+              <span className="text-[11px] text-muted-foreground">Scan Engine (ระดับการตรวจสอบ)</span>
+              <div className="grid grid-cols-2 gap-1 rounded-lg border bg-muted/30 p-1">
+                {(
+                  [
+                    { id: "quick", label: "Quick Scan", sub: "เร็ว · Gate Pipeline" },
+                    { id: "deep", label: "Deep Scan", sub: "AI เชิงลึกเต็มรูปแบบ" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      setScanEngine(opt.id);
+                      void api
+                        .setSharedContext({ scan_engine: opt.id, source: "chat_policy" })
+                        .then(() => toast.success(`สลับเป็นโหมด ${opt.label} แล้ว`))
+                        .catch(() => {});
+                    }}
+                    className={cn(
+                      "rounded-md px-2 py-1.5 text-left transition-colors",
+                      scanEngine === opt.id
+                        ? "bg-foreground text-background shadow-xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    <div className="font-medium text-[11px] leading-tight">{opt.label}</div>
+                    <div className={cn("text-[9px] leading-tight", scanEngine === opt.id ? "text-background/75" : "text-muted-foreground")}>
+                      {opt.sub}
+                    </div>
+                  </button>
+                ))}
+              </div>
+              {scanEngine === "quick" && (
+                <div className="space-y-1 rounded-lg border bg-muted/20 p-2">
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="font-medium text-foreground">
+                      Quick Scan Gates ({quickGates.length === 0 ? "อัตโนมัติตาม Template" : `${quickGates.length} ด่าน`})
+                    </span>
+                    {quickGates.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQuickGates([]);
+                          void api.setSharedContext({ scan_engine: "quick", quick_gates: [], source: "quick_gates_policy" }).catch(() => {});
+                        }}
+                        className="text-primary hover:underline"
+                      >
+                        อัตโนมัติ
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {[
+                      { id: "G1", label: "G1 Reachability" },
+                      { id: "G2", label: "G2 Discovery" },
+                      { id: "G3", label: "G3 Auth" },
+                      { id: "G4", label: "G4 Config/Headers" },
+                      { id: "G5", label: "G5 Input/CSRF" },
+                      { id: "G6", label: "G6 Access/API" },
+                    ].map((g) => {
+                      const active = quickGates.includes(g.id);
+                      return (
+                        <button
+                          key={g.id}
+                          type="button"
+                          onClick={() => {
+                            const next = active ? quickGates.filter((x) => x !== g.id) : [...quickGates, g.id];
+                            setQuickGates(next);
+                            void api
+                              .setSharedContext({ scan_engine: "quick", quick_gates: next, source: "quick_gates_policy" })
+                              .catch(() => {});
+                          }}
+                          className={cn(
+                            "rounded border px-1.5 py-0.5 text-[10px] transition-colors",
+                            active
+                              ? "border-primary bg-primary text-primary-foreground"
+                              : "border-border bg-background text-muted-foreground hover:text-foreground",
+                          )}
+                        >
+                          {g.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="text-[9.5px] text-muted-foreground">
+                    ใช้โมเดลเดี่ยวที่ตั้งไว้ใน Model Studio → Quick Scan · Single Model (ถ้าด่านใดติด WAF/Error จะบันทึกตามสภาพแล้วให้คุณเลือกซ้ำหรือยกระดับเป็น Deep Scan)
+                  </p>
+                </div>
+              )}
             </div>
 
             {/* 1. Assessment Standard / Policy Selector (Adaptive Hunter vs OWASP WSTG / Top 10 / Custom) */}

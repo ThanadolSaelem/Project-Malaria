@@ -805,6 +805,32 @@ export interface SharedTaskSummary {
   node_count: number;
 }
 
+export interface QuickGateResult {
+  gate_id: string;
+  gate_name: string;
+  phase: string;
+  intent_id?: number;
+  outcome: string;
+  stage: string;
+  duration_ms: number;
+  summary: string;
+  failure_code?: string;
+  failure_detail?: string;
+  findings_count: number;
+  assets_count: number;
+  ai_used: boolean;
+  model_used?: string;
+  finished_at?: string;
+}
+
+export interface QuickGateSpec {
+  id: string;
+  name: string;
+  phase: string;
+  description: string;
+  categories?: string[];
+}
+
 export interface SharedContextResponse {
   task_id: number;
   conversation_id?: number;
@@ -812,6 +838,8 @@ export interface SharedContextResponse {
   workspace_path?: string;
   bundle_id?: number;
   scan_mode?: string;
+  scan_engine?: "deep" | "quick" | string;
+  quick_gates?: string[];
   compliance_template?: string;
   compliance_categories?: string[];
   source?: string;

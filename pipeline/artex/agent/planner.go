@@ -534,6 +534,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		BashEnv:               proxyEnv(p.proxyAddr, p.proxyCACert), // Bash subcommands go through the proxy + trust its CA by default
 		WorkingDir:            taskDir,                              // this task's work dir <workDir>/tasks/<taskID>
 		ToolOutputDir:         cmdOutDir(taskDir),
+		MaxToolOutputChars:    6000,
 		MaxTurns:              p.maxTurns, // 0 = unlimited (configurable in agent management)
 		MaxDuration:           maxDur,     // 0=unlimited; with a deadline = time remaining until it
 		Compaction:            compactionConfig(p.compactionWindow()),

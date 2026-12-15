@@ -41,8 +41,40 @@ const SCAN_MODES = [
   { id: "explore_only", label: "Explore Only", desc: "เก็บแผนที่ระบบและบันทึกเป็น Baseline" },
   { id: "test_only", label: "Test Only", desc: "ข้าม Recon ใช้ Baseline เดิมแล้วยิง Test ทันที" },
   { id: "retest", label: "Re-Test Open", desc: "ตรวจซ้ำเฉพาะช่องโหว่เดิมเพื่อยืนยัน Fixed/Reopened" },
+  { id: "retry_failed", label: "Retry Failed Gates", desc: "รันซ้ำเฉพาะด่านที่ติด WAF / Error / Auth" },
   { id: "report_only", label: "Report Only", desc: "ไม่สแกนใหม่ อัปเดต Gate + เตรียมออกรายงานทันที" },
 ];
+
+const QUICK_TEMPLATES = [
+  { value: "__keep__", label: "คง Template ปัจจุบัน" },
+  { value: "adaptive_hunter", label: "Adaptive Hunter (6 Gates)" },
+  { value: "owasp_top10_2021", label: "OWASP Top 10:2021" },
+  { value: "owasp_api_2023", label: "OWASP API Top 10:2023" },
+  { value: "owasp_wstg_v42", label: "OWASP WSTG v4.2" },
+];
+
+function gateOutcomeBadge(outcome: string): { label: string; tone: string } {
+  switch (outcome) {
+    case "passed":
+      return { label: "Logic Pass", tone: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" };
+    case "passed_ai_refined":
+      return { label: "AI Refined", tone: "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300" };
+    case "passed_ai_fallback":
+      return { label: "AI Fallback Pass", tone: "border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300" };
+    case "failed_waf_blocked":
+      return { label: "WAF Blocked", tone: "border-amber-500/50 bg-amber-500/15 text-amber-700 dark:text-amber-300" };
+    case "failed_auth_required":
+      return { label: "Auth Required", tone: "border-amber-500/50 bg-amber-500/15 text-amber-700 dark:text-amber-300" };
+    case "failed_unreachable":
+      return { label: "Unreachable", tone: "border-destructive/50 bg-destructive/10 text-destructive" };
+    case "failed_tool_error":
+      return { label: "Error", tone: "border-destructive/50 bg-destructive/10 text-destructive" };
+    case "running":
+      return { label: "Running…", tone: "border-foreground/40 bg-muted text-foreground" };
+    default:
+      return { label: "Skipped", tone: "border-border bg-muted/40 text-muted-foreground" };
+  }
+}
 
 const TRIAGE_OPTIONS = ["new", "open", "in_progress", "noise", "fixed", "reopened"];
 const VEX_OPTIONS = [
@@ -58,6 +90,9 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
   const [loading, setLoading] = React.useState(true);
   const [busy, setBusy] = React.useState<string | null>(null);
   const [cveIntel, setCveIntel] = React.useState<Record<string, CveIntelItem>>({});
+  const [scanEngine, setScanEngine] = React.useState<"quick" | "deep">("deep");
+  const [engineInitialized, setEngineInitialized] = React.useState(false);
+  const [rerunTemplate, setRerunTemplate] = React.useState<string>("__keep__");
 
   // Bundle editor state
   const [showNewBundle, setShowNewBundle] = React.useState(false);
@@ -146,6 +181,10 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
     try {
       const ov = await api.enterpriseTaskOverview(taskId);
       setData(ov);
+      if (!engineInitialized && (ov.profile?.scan_engine === "quick" || ov.profile?.scan_engine === "deep")) {
+        setScanEngine(ov.profile.scan_engine);
+        setEngineInitialized(true);
+      }
       // Collect unique CVEs and enrich with EPSS + CISA KEV + VEX
       const cves = new Set<string>();
       const vexMap: Record<string, { status: string; justification: string }> = {};
@@ -355,18 +394,64 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
         </CardContent>
       </Card>
 
-      {/* 2. Scan Operation Modes & Incremental Reference Baseline */}
+      {/* 2. Scan Operation Modes, 2-Tier Engine (Quick Scan vs Deep Scan) & Reference Baseline */}
       <Card>
         <CardHeader className="pb-3">
-          <CardTitle className="flex items-center gap-2 text-sm">
-            <GitBranchIcon className="size-4" /> Scan Operation Modes & Incremental Reference Baseline
-          </CardTitle>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle className="flex items-center gap-2 text-sm">
+              <GitBranchIcon className="size-4" /> Scan Operation Modes & 2-Tier Scan Engine
+            </CardTitle>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <Badge variant={profile?.scan_engine === "quick" ? "default" : "outline"} className="text-[10px]">
+                Active: {profile?.scan_engine === "quick" ? "Quick Scan" : "Deep Scan"}
+              </Badge>
+              {profile?.quick_running && (
+                <Badge variant="secondary" className="gap-1 text-[10px]">
+                  <Loader2Icon className="size-3 animate-spin" /> Quick Scan Running
+                </Badge>
+              )}
+            </div>
+          </div>
           <CardDescription className="text-xs">
-            เลือกโหมดการทำงานเพื่อลดเวลาและ RAM บนเครื่อง (ExploreOnly เก็บ Baseline → TestOnly ข้าม Recon → ReTest ยืนยันการแก้ → ReportOnly ออกรายงานทันที)
+            เลือกโหมดเครื่องยนต์สแกน (<b>Quick Scan</b> = Gate-based + โมเดลเดี่ยวความเร็วสูง · <b>Deep Scan</b> = AI เต็มรูปแบบ) และ Template ก่อนสั่งรันซ้ำหรือยกระดับการตรวจสอบ
           </CardDescription>
         </CardHeader>
         <CardContent className="grid gap-3">
-          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
+          <div className="flex flex-wrap items-center gap-3 rounded-lg border bg-muted/30 p-3 text-xs">
+            <div className="flex items-center gap-2">
+              <span className="font-medium text-foreground">Scan Engine:</span>
+              <Select
+                value={scanEngine}
+                onValueChange={(v) => setScanEngine(v as "quick" | "deep")}
+                disabled={busy !== null}
+              >
+                <SelectTrigger className="h-8 w-52 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="quick">Quick Scan (เร็ว · Gate Pipeline)</SelectItem>
+                  <SelectItem value="deep">Deep Scan (AI เต็มรูปแบบ)</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="font-medium text-foreground">Template:</span>
+              <Select value={rerunTemplate} onValueChange={setRerunTemplate} disabled={busy !== null}>
+                <SelectTrigger className="h-8 w-56 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {QUICK_TEMPLATES.map((t) => (
+                    <SelectItem key={t.value} value={t.value}>
+                      {t.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
             {SCAN_MODES.map((m) => {
               const active = (profile?.scan_mode || "full") === m.id;
               return (
@@ -378,10 +463,15 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
                     void runAction(`op-${m.id}`, async () => {
                       const res = await api.enterpriseRunScanOperation(taskId, {
                         operation: m.id,
+                        scan_engine: scanEngine,
+                        template_id: rerunTemplate === "__keep__" ? undefined : rerunTemplate,
                         baseline_task_id: profile?.baseline_task_id || 0,
                         bundle_id: profile?.bundle_id || 0,
                       });
-                      toast.success(res.message || `รันโหมด ${m.label} เรียบร้อย`);
+                      toast.success(
+                        res.message ||
+                          `รันโหมด ${m.label} (${scanEngine === "quick" ? "Quick Scan" : "Deep Scan"}) เรียบร้อย`,
+                      );
                       if (m.id === "report_only" && onOpenReport) onOpenReport();
                     })
                   }
@@ -399,6 +489,42 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
               );
             })}
           </div>
+
+          {(profile?.gate_results?.length ?? 0) > 0 && (
+            <div className="grid gap-2 rounded-lg border bg-muted/15 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-foreground">Quick Scan Gate Scorecard</span>
+                <span className="text-[11px] text-muted-foreground">
+                  ด่านที่ติด WAF / Auth / Error จะถูกปล่อยตามสภาพ — เลือก Engine + Template ด้านบนแล้วกด Retry Failed Gates หรือ Test Only ได้ทันที
+                </span>
+              </div>
+              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {(profile?.gate_results ?? []).map((gr) => {
+                  const badge = gateOutcomeBadge(gr.outcome);
+                  return (
+                    <div key={gr.gate_id} className="rounded-md border bg-card/60 p-2.5 text-xs">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="font-medium truncate">
+                          {gr.gate_id} · {gr.gate_name}
+                        </span>
+                        <span className={cn("shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium", badge.tone)}>
+                          {badge.label}
+                        </span>
+                      </div>
+                      <p className="mt-1 line-clamp-2 text-[11px] text-muted-foreground">{gr.summary}</p>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-2 font-mono text-[10px] text-muted-foreground">
+                        <span>{gr.duration_ms}ms</span>
+                        {gr.assets_count > 0 && <span>+{gr.assets_count} assets</span>}
+                        {gr.findings_count > 0 && <span>+{gr.findings_count} findings</span>}
+                        {gr.ai_used && <span>AI: {gr.model_used || "quickscan"}</span>}
+                        {gr.failure_code && <span className="text-amber-600 dark:text-amber-400">{gr.failure_code}</span>}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center gap-3 rounded-lg border bg-muted/20 p-3 text-xs">
             <div className="flex items-center gap-2">

@@ -13,9 +13,11 @@ import { cn } from "@/lib/utils";
 
 import type { SlotConfig } from "./types";
 
-/** Convert llama-server ctx_size in tokens (e.g. 49152) into K units (48). */
-export function slotCtxToProfileK(ctxSize: number): number {
-  return Math.max(1, Math.floor((ctxSize || 0) / 1024));
+/** Convert llama-server total ctx_size and parallel_slots (-np) into per-slot K units (e.g. 131072 / 3 => 42). */
+export function slotCtxToProfileK(ctxSize: number, parallelSlots = 1): number {
+  const np = Math.max(1, Math.floor(Number(parallelSlots) || 1));
+  const perSlot = Math.floor((ctxSize || 0) / np);
+  return Math.max(1, Math.floor(perSlot / 1024));
 }
 
 /**
@@ -157,6 +159,7 @@ export function CompressionEngineToggle({
 /** Inline summary of linked Agent Profiles inside a Local GGUF Slot's Context Length card. */
 export function SlotLinkedCompressionBox({
   slotCtxSize,
+  parallelSlots = 1,
   linkedProfiles,
   autoSyncOnSave,
   onAutoSyncChange,
@@ -165,6 +168,7 @@ export function SlotLinkedCompressionBox({
   onSelectProfile,
 }: {
   slotCtxSize: number;
+  parallelSlots?: number;
   linkedProfiles: LLMProfile[];
   autoSyncOnSave: boolean;
   onAutoSyncChange: (next: boolean) => void;
@@ -172,7 +176,9 @@ export function SlotLinkedCompressionBox({
   onSyncNow: () => void;
   onSelectProfile?: (profileId: string) => void;
 }) {
-  const slotK = slotCtxToProfileK(slotCtxSize);
+  const np = Math.max(1, Math.floor(Number(parallelSlots) || 1));
+  const perSlotTok = Math.floor((slotCtxSize || 0) / np);
+  const slotK = slotCtxToProfileK(slotCtxSize, np);
   const mismatched = linkedProfiles.filter((p) => {
     const eff = effectiveCompactionK(p.context_window_k ?? 0);
     return eff !== slotK && (eff > slotK || (p.context_window_k ?? 0) !== slotK);
@@ -195,7 +201,9 @@ export function SlotLinkedCompressionBox({
           )}
           <span>Agent Auto-Compression Sync</span>
           <Badge variant="outline" className="font-mono text-[10px]">
-            Server = {slotK}K ({slotCtxSize.toLocaleString()} tok)
+            {np > 1
+              ? `Per-Slot = ${slotK}K (${perSlotTok.toLocaleString()} tok × ${np} slots)`
+              : `Server = ${slotK}K (${slotCtxSize.toLocaleString()} tok)`}
           </Badge>
         </div>
 

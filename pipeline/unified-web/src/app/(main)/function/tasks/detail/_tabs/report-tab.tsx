@@ -148,6 +148,15 @@ interface FilteredCveEntry {
   summary?: string;
 }
 
+type ReportDossierFilter = "assets" | "findings" | "cves" | "kev" | "cwes" | "owasp" | "mitre" | "facts";
+
+interface DossierCatalogItem {
+  key: string;
+  label: string;
+  meta: string;
+  related: string[];
+}
+
 interface FindingStandardEntry {
   finding_id?: number | string;
   title: string;
@@ -184,6 +193,7 @@ interface TaskStandardsMapping {
   task_id: number;
   task_title?: string;
   task_target?: string;
+  assessment_mode?: "attacker_infra" | "webapp" | "own_asset" | string;
   active_finding_count: number;
   suppressed_noise_count?: number;
   cve_count: number;
@@ -299,6 +309,7 @@ export function ReportTab({ taskId }: { taskId: string }) {
     }
   }, []);
   const [extraNotes, setExtraNotes] = React.useState<string>("");
+  const [assessmentMode, setAssessmentMode] = React.useState<"auto" | "attacker_infra" | "webapp" | "own_asset">("auto");
   const [activeJob, setActiveJob] = React.useState<ReportJobState | null>(null);
 
   const [generatedReports, setGeneratedReports] = React.useState<GeneratedReportMeta[]>([]);
@@ -309,6 +320,8 @@ export function ReportTab({ taskId }: { taskId: string }) {
   const [refreshingMapping, setRefreshingMapping] = React.useState(false);
   const [expandedCves, setExpandedCves] = React.useState<Record<string, boolean>>({});
   const [cveFilter, setCveFilter] = React.useState<"all" | "confirmed" | "candidate" | "filtered">("all");
+  const [dossierFilter, setDossierFilter] = React.useState<ReportDossierFilter>("findings");
+  const [expandedCatalogItems, setExpandedCatalogItems] = React.useState<Record<string, boolean>>({});
   const [dismissingCve, setDismissingCve] = React.useState<string | null>(null);
   const [expandedFindings, setExpandedFindings] = React.useState<Record<string, boolean>>({});
   const [expandedFacts, setExpandedFacts] = React.useState<Record<string, boolean>>({});
@@ -448,9 +461,9 @@ export function ReportTab({ taskId }: { taskId: string }) {
               typeof window !== "undefined"
                 ? window.localStorage.getItem("malaria_report_model_alias") || ""
                 : "";
-            if (activeModel && opts.some((o) => o.alias === activeModel)) {
+            if (activeModel && opts.some((o) => o.alias === activeModel && o.ready)) {
               setModelAlias(activeModel);
-            } else if (savedModel && opts.some((o) => o.alias === savedModel)) {
+            } else if (savedModel && opts.some((o) => o.alias === savedModel && o.ready)) {
               setModelAlias(savedModel);
             } else {
               const preferred =
@@ -608,6 +621,7 @@ export function ReportTab({ taskId }: { taskId: string }) {
           template_id: selectedTemplateId,
           model: modelAlias,
           extra_notes: extraNotes.trim(),
+          assessment_mode: assessmentMode === "auto" ? "" : assessmentMode,
           wait: false,
         },
       });
@@ -673,6 +687,110 @@ export function ReportTab({ taskId }: { taskId: string }) {
 
   const activeMeta = generatedReports.find((r) => r.id === selectedReportId) ?? null;
   const isGenerating = activeJob !== null && (activeJob.status === "queued" || activeJob.status === "running");
+  const selectedModelReady = modelOptions.find((m) => m.alias === modelAlias)?.ready ?? false;
+  const linkedAssets = React.useMemo(() => {
+    if (!mappingData) return [];
+    const byId = new Map<number, LinkedAssetRef>();
+    [
+      ...mappingData.cve_intel.flatMap((c) => c.affected_assets ?? []),
+      ...mappingData.findings.flatMap((f) => f.affected_assets ?? []),
+      ...(mappingData.recon_facts ?? []).flatMap((f) => f.assets ?? []),
+    ].forEach((asset) => {
+      if (!byId.has(asset.id)) byId.set(asset.id, asset);
+    });
+    return [...byId.values()].sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: "base" }));
+  }, [mappingData]);
+  const cweValues = React.useMemo(
+    () => [...new Set([
+      ...(mappingData?.cwes ?? []),
+      ...(mappingData?.findings ?? []).flatMap((f) => f.cwes ?? []),
+      ...(mappingData?.cve_intel ?? []).map((c) => c.cwe ?? ""),
+    ].map((v) => v.trim()).filter(Boolean))].sort(),
+    [mappingData],
+  );
+  const owaspValues = React.useMemo(
+    () => [...new Set([
+      ...(mappingData?.owasp_categories ?? []),
+      ...(mappingData?.findings ?? []).flatMap((f) => f.owasp.split(/[;,]/)),
+    ].map((v) => v.trim()).filter(Boolean))].sort(),
+    [mappingData],
+  );
+  const mitreValues = React.useMemo(
+    () => [...new Set([
+      ...(mappingData?.mitre_techniques ?? []),
+      ...(mappingData?.findings ?? []).flatMap((f) => f.mitre_attack ?? []),
+      ...(mappingData?.cve_intel ?? []).flatMap((c) => c.mitre_techniques ?? []),
+    ].map((v) => v.trim()).filter(Boolean))].sort(),
+    [mappingData],
+  );
+  const kevEntries = React.useMemo(
+    () => (mappingData?.cve_intel ?? []).filter((c) => c.in_cisa_kev),
+    [mappingData],
+  );
+  const cveRows = React.useMemo(() => {
+    if (!mappingData) return [];
+    if (dossierFilter === "kev") return kevEntries;
+    if (dossierFilter !== "cves" || cveFilter === "filtered") return [];
+    return mappingData.cve_intel.filter((c) => cveFilter === "all" || c.confirmation_status === cveFilter);
+  }, [mappingData, dossierFilter, cveFilter, kevEntries]);
+  const dossierFilterOptions: { key: ReportDossierFilter; label: string; count: number }[] = [
+    { key: "assets", label: "Assets · dossier-linked", count: linkedAssets.length },
+    { key: "findings", label: "Active Findings", count: mappingData?.findings.length ?? 0 },
+    { key: "cves", label: "CVEs", count: mappingData?.cve_intel.length ?? 0 },
+    { key: "kev", label: "CISA KEV", count: kevEntries.length },
+    { key: "cwes", label: "CWEs", count: cweValues.length },
+    { key: "owasp", label: "OWASP", count: owaspValues.length },
+    { key: "mitre", label: "MITRE ATT&CK", count: mitreValues.length },
+    { key: "facts", label: "Recon Facts", count: mappingData?.recon_facts?.length ?? 0 },
+  ];
+  const dossierCatalogItems = React.useMemo((): DossierCatalogItem[] => {
+    if (!mappingData) return [];
+    if (dossierFilter === "assets") {
+      return linkedAssets.map((asset) => ({
+        key: `asset:${asset.id}`,
+        label: asset.label,
+        meta: `${asset.type} · #${asset.id}`,
+        related: [
+          ...mappingData.findings.filter((f) => f.affected_assets?.some((a) => a.id === asset.id)).map((f) => `Finding: ${f.title}`),
+          ...mappingData.cve_intel.filter((c) => c.affected_assets?.some((a) => a.id === asset.id)).map((c) => `CVE: ${c.cve}`),
+          ...(mappingData.recon_facts ?? []).filter((f) => f.assets?.some((a) => a.id === asset.id)).map((f) => `Recon fact: ${f.headline}`),
+        ],
+      }));
+    }
+    if (dossierFilter === "cwes") {
+      return cweValues.map((value) => ({
+        key: `cwe:${value}`,
+        label: value,
+        meta: "CWE",
+        related: [
+          ...mappingData.findings.filter((f) => f.cwes.includes(value)).map((f) => `Finding: ${f.title}`),
+          ...mappingData.cve_intel.filter((c) => c.cwe === value).map((c) => `CVE: ${c.cve}`),
+        ],
+      }));
+    }
+    if (dossierFilter === "owasp") {
+      return owaspValues.map((value) => ({
+        key: `owasp:${value}`,
+        label: value,
+        meta: "OWASP",
+        related: mappingData.findings
+          .filter((f) => f.owasp.split(/[;,]/).some((item) => item.trim() === value))
+          .map((f) => `Finding: ${f.title}`),
+      }));
+    }
+    if (dossierFilter === "mitre") {
+      return mitreValues.map((value) => ({
+        key: `mitre:${value}`,
+        label: value,
+        meta: "MITRE ATT&CK",
+        related: [
+          ...mappingData.findings.filter((f) => f.mitre_attack?.includes(value)).map((f) => `Finding: ${f.title}`),
+          ...mappingData.cve_intel.filter((c) => c.mitre_techniques?.includes(value)).map((c) => `CVE: ${c.cve}`),
+        ],
+      }));
+    }
+    return [];
+  }, [mappingData, dossierFilter, linkedAssets, cweValues, owaspValues, mitreValues]);
   const progressPct =
     activeJob && activeJob.total_sections > 0
       ? Math.min(100, Math.round((activeJob.completed_sections / activeJob.total_sections) * 100))
@@ -853,12 +971,29 @@ export function ReportTab({ taskId }: { taskId: string }) {
                     {modelOptions
                       .filter((m) => m.group === "local")
                       .map((m) => (
-                        <SelectItem key={m.alias} value={m.alias}>
+                        <SelectItem key={m.alias} value={m.alias} disabled={!m.ready}>
                           {m.label} ({m.meta})
                         </SelectItem>
                       ))}
                   </SelectGroup>
                 )}
+              </SelectContent>
+            </Select>
+            <Select
+              value={assessmentMode}
+              onValueChange={(v) => setAssessmentMode(v as "auto" | "attacker_infra" | "webapp" | "own_asset")}
+              disabled={isGenerating}
+            >
+              <SelectTrigger className="w-56 text-xs" title="โหมดการประเมิน (กำหนดรูปแบบการแมปมาตรฐานและแนวทางแก้ไข)">
+                <SelectValue placeholder="Assessment Mode" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="auto">
+                  Auto{mappingData?.assessment_mode ? ` (${mappingData.assessment_mode})` : " (ตรวจจับอัตโนมัติ)"}
+                </SelectItem>
+                <SelectItem value="attacker_infra">Attacker Infra / C2 (เครื่องภายนอก)</SelectItem>
+                <SelectItem value="webapp">WebApp Pentest / VA</SelectItem>
+                <SelectItem value="own_asset">Own Asset / Host (ระบบองค์กร)</SelectItem>
               </SelectContent>
             </Select>
             <Input
@@ -870,7 +1005,7 @@ export function ReportTab({ taskId }: { taskId: string }) {
             />
             <Button
               size="sm"
-              disabled={isGenerating || !selectedTemplateId}
+              disabled={isGenerating || !selectedTemplateId || !selectedModelReady}
               onClick={() => void handleGenerateReport()}
             >
               {isGenerating ? (
@@ -881,6 +1016,12 @@ export function ReportTab({ taskId }: { taskId: string }) {
               {isGenerating ? "กำลังเขียนและตรวจความครบถ้วน..." : "Generate Detailed Report"}
             </Button>
           </div>
+
+          {!isGenerating && !selectedModelReady && (
+            <p className="text-xs text-amber-600 dark:text-amber-500" role="status">
+              โมเดลที่เลือกยังไม่พร้อมใช้งาน กรุณาเลือกโมเดลที่แสดงสถานะ Ready/Running ก่อนเริ่มสร้างรายงาน
+            </p>
+          )}
 
           {activeJob && (
             <div className="rounded-lg border bg-muted/40 p-3 text-xs">
@@ -998,13 +1139,52 @@ export function ReportTab({ taskId }: { taskId: string }) {
                 )}
               </div>
 
-              {/* Section A: Expandable CVE & Software Vulnerability Intelligence */}
-              {(mappingData.cve_intel.length > 0 || (mappingData.filtered_cves?.length ?? 0) > 0) && (
+              <div className="rounded-lg border bg-card/40 p-3">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-foreground">เลือกหมวดข้อมูลที่ต้องการตรวจ</span>
+                  <span className="text-muted-foreground text-[11px]">จำนวนใน dossier ของ Task นี้</span>
+                </div>
+                <div className="flex flex-wrap gap-1.5" aria-label="Report dossier filters">
+                  {dossierFilterOptions.map((option) => (
+                    <button
+                      key={option.key}
+                      type="button"
+                      aria-pressed={dossierFilter === option.key}
+                      onClick={() => {
+                        setDossierFilter(option.key);
+                        if (option.key === "cves") setCveFilter("all");
+                      }}
+                      className={cn(
+                        "rounded-md border px-2.5 py-1.5 text-xs transition-colors",
+                        dossierFilter === option.key
+                          ? "border-foreground bg-foreground text-background"
+                          : "border-border bg-background text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      {option.label} <span className="ml-1 font-mono">{option.count}</span>
+                    </button>
+                  ))}
+                </div>
+                {dossierFilter === "cves" && (
+                  <p className="mt-2 text-[11px] text-muted-foreground">
+                    {mappingData.cve_intel.filter((c) => c.confirmation_status === "confirmed").length} confirmed · {mappingData.cve_intel.filter((c) => c.confirmation_status === "candidate").length} candidate · {kevEntries.length} in CISA KEV. ใช้ตัวกรองย่อยด้านล่างเพื่อเลือกสถานะ
+                  </p>
+                )}
+                {dossierFilter === "assets" && (
+                  <p className="mt-2 text-[11px] text-muted-foreground">
+                    แสดงเฉพาะ asset ที่เชื่อมโยงกับ CVE, finding หรือ recon fact ใน dossier นี้: {linkedAssets.length} รายการ จาก asset ทั้งหมดใน task {mappingData.asset_counts?.total ?? "ไม่ทราบจำนวน"} รายการ
+                  </p>
+                )}
+              </div>
+
+              {/* CVE and KEV share one detailed list; the main filter chooses the subset. */}
+              {(dossierFilter === "cves" || dossierFilter === "kev") && (
                 <div className="flex flex-col gap-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-semibold text-foreground">
-                      1. รายการ CVE & ข้อมูลความเสี่ยงเชิงลึก (คลิกแถวเพื่อดู Asset, Path, หลักฐาน และวิธี Reproduce)
+                      {dossierFilter === "kev" ? "CISA Known Exploited Vulnerabilities · คลิกเพื่อดูความเสี่ยงและหลักฐาน" : "CVE & ข้อมูลความเสี่ยง · คลิกแถวเพื่อดู Asset, Path, หลักฐาน และวิธี Reproduce"}
                     </span>
+                    {dossierFilter === "cves" && (
                     <div className="flex flex-wrap items-center gap-1">
                       {(
                         [
@@ -1029,9 +1209,10 @@ export function ReportTab({ taskId }: { taskId: string }) {
                         </button>
                       ))}
                     </div>
+                    )}
                   </div>
 
-                  {cveFilter === "filtered" ? (
+                  {dossierFilter === "cves" && cveFilter === "filtered" ? (
                     <div className="divide-y rounded-md border bg-muted/10">
                       {(mappingData.filtered_cves ?? []).length === 0 ? (
                         <div className="p-4 text-center text-muted-foreground text-xs">
@@ -1071,9 +1252,7 @@ export function ReportTab({ taskId }: { taskId: string }) {
                     </div>
                   ) : (
                   <div className="divide-y rounded-md border">
-                    {mappingData.cve_intel
-                      .filter((c) => cveFilter === "all" || c.confirmation_status === cveFilter)
-                      .map((c) => {
+                    {cveRows.map((c) => {
                       const isOpen = Boolean(expandedCves[c.cve]);
                       const aiText = aiSummaries[`cve:${c.cve}`];
                       const primaryAsset = c.affected_assets?.[0]?.label ?? c.matched_software?.[0] ?? "—";
@@ -1310,9 +1489,9 @@ export function ReportTab({ taskId }: { taskId: string }) {
                         </div>
                       );
                     })}
-                    {mappingData.cve_intel.filter((c) => cveFilter === "all" || c.confirmation_status === cveFilter).length === 0 && (
+                    {cveRows.length === 0 && (
                       <div className="p-4 text-center text-muted-foreground text-xs">
-                        ไม่มีรายการ CVE ในหมวดที่เลือก (ดูรายการที่ระบบคัดกรองออกได้ในปุ่ม Filtered / FP ด้านบน)
+                        {dossierFilter === "kev" ? "ไม่มีรายการ CVE ใน CISA KEV สำหรับ task นี้" : "ไม่มีรายการ CVE ในหมวดที่เลือก (ดูรายการที่ระบบคัดกรองออกได้ในปุ่ม Filtered / FP ด้านบน)"}
                       </div>
                     )}
                   </div>
@@ -1320,14 +1499,14 @@ export function ReportTab({ taskId }: { taskId: string }) {
                 </div>
               )}
 
-              {/* Section B: Expandable Active Findings (Custom Logic / Config / Confirmed Vulns) */}
-              <div className="flex flex-col gap-2">
+              {/* Active Findings */}
+              {dossierFilter === "findings" && <div className="flex flex-col gap-2">
                 <span className="font-semibold text-foreground">
-                  2. ช่องโหว่ที่ยืนยันแล้ว (Active Findings · คลิกแถวเพื่อดู Asset, Path, PoC Evidence และวิธี Reproduce)
+                  Active Findings · คลิกแถวเพื่อดู Asset, Path, PoC Evidence และวิธี Reproduce
                 </span>
                 {mappingData.findings.length === 0 ? (
                   <div className="rounded-md border border-dashed py-5 text-center text-muted-foreground">
-                    ยังไม่มี Active Finding ที่ยืนยันแล้วในภารกิจนี้ (หากเป็น Candidate CVE จากเลขเวอร์ชันสามารถคลิกดูหลักฐานและวิธีตรวจสอบได้จากตารางที่ 1 ด้านบน หรือดูผลการสำรวจรายซับโดเมนในตารางที่ 3 ด้านล่าง)
+                    ยังไม่มี Active Finding ใน task นี้ — เลือกหมวด CVEs หรือ Recon Facts ด้านบนเพื่อตรวจข้อมูลประเภทอื่น
                   </div>
                 ) : (
                   <div className="divide-y rounded-md border">
@@ -1475,15 +1654,18 @@ export function ReportTab({ taskId }: { taskId: string }) {
                     })}
                   </div>
                 )}
-              </div>
+              </div>}
 
-              {/* Section C: Expandable Technical Recon Facts & Attack Surface Dossier */}
-              {(mappingData.recon_facts?.length ?? 0) > 0 && (
+              {/* Technical Recon Facts */}
+              {dossierFilter === "facts" && (
                 <div className="flex flex-col gap-2">
                   <span className="font-semibold text-foreground">
-                    3. บันทึกข้อเท็จจริงจากการสำรวจระบบ (Technical Recon Facts · คลิกเพื่อกางดูหลักฐานรายซับโดเมน/Path)
+                    Technical Recon Facts · คลิกเพื่อกางดูหลักฐานรายซับโดเมน/Path
                   </span>
                   <div className="divide-y rounded-md border">
+                    {(mappingData.recon_facts?.length ?? 0) === 0 && (
+                      <div className="p-4 text-center text-muted-foreground text-xs">ไม่มี Recon Facts ใน task นี้</div>
+                    )}
                     {mappingData.recon_facts?.map((rf, idx) => {
                       const rKey = String(rf.id ?? idx);
                       const isOpen = Boolean(expandedFacts[rKey]);
@@ -1528,6 +1710,50 @@ export function ReportTab({ taskId }: { taskId: string }) {
                               <pre className="max-h-56 overflow-auto whitespace-pre-wrap rounded border bg-background p-3 font-mono text-[11px] leading-relaxed">
                                 {rf.detail}
                               </pre>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {(dossierFilter === "assets" || dossierFilter === "cwes" || dossierFilter === "owasp" || dossierFilter === "mitre") && (
+                <div className="flex flex-col gap-2">
+                  <span className="font-semibold text-foreground">
+                    {dossierFilter === "assets" ? "Assets linked in this dossier" : dossierFilter === "cwes" ? "CWE categories" : dossierFilter === "owasp" ? "OWASP categories" : "MITRE ATT&CK techniques"}
+                  </span>
+                  <p className="text-muted-foreground text-[11px]">
+                    คลิกแต่ละรายการเพื่อดู CVE, finding หรือ recon fact ที่เชื่อมโยงอยู่
+                  </p>
+                  <div className="divide-y rounded-md border">
+                    {dossierCatalogItems.length === 0 ? (
+                      <div className="p-4 text-center text-muted-foreground text-xs">ไม่มีรายการในหมวดนี้สำหรับ task นี้</div>
+                    ) : dossierCatalogItems.map((item) => {
+                      const isOpen = Boolean(expandedCatalogItems[item.key]);
+                      return (
+                        <div key={item.key} className="bg-card/30">
+                          <button
+                            type="button"
+                            aria-expanded={isOpen}
+                            onClick={() => setExpandedCatalogItems((prev) => ({ ...prev, [item.key]: !prev[item.key] }))}
+                            className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left transition-colors hover:bg-muted/40"
+                          >
+                            <span className="flex min-w-0 items-center gap-2">
+                              {isOpen ? <ChevronDownIcon className="size-4 shrink-0" /> : <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />}
+                              <Badge variant="outline" className="shrink-0 font-mono text-[10px]">{item.meta}</Badge>
+                              <span className="truncate font-medium">{item.label}</span>
+                            </span>
+                            <span className="shrink-0 text-[11px] text-muted-foreground">{item.related.length} linked</span>
+                          </button>
+                          {isOpen && (
+                            <div className="flex flex-col gap-1 border-t bg-muted/20 px-4 py-3">
+                              {item.related.length === 0 ? (
+                                <span className="text-muted-foreground">Энэ ангилалд dossier-оос шууд холбоос олдсонгүй.</span>
+                              ) : item.related.map((related) => (
+                                <div key={related} className="rounded bg-background px-2.5 py-1.5 text-foreground">{related}</div>
+                              ))}
                             </div>
                           )}
                         </div>

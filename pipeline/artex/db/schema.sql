@@ -797,6 +797,7 @@ CREATE TABLE IF NOT EXISTS agents (
     builtin           BOOLEAN NOT NULL DEFAULT true,
     enabled           BOOLEAN NOT NULL DEFAULT true,
     llm_profile_id    BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL,
+    llm_slot          INTEGER CHECK (llm_slot IS NULL OR llm_slot >= 0),
     current_prompt_id BIGINT,
     max_turns         INTEGER NOT NULL DEFAULT 0,
     run_seconds       INTEGER NOT NULL DEFAULT 1200,
@@ -821,6 +822,13 @@ ALTER TABLE agents ADD COLUMN IF NOT EXISTS trigger_max_parallel INTEGER NOT NUL
 -- per-agent LLM binding (agent-level default model): the column has been in the CREATE above since the first version;
 -- this ALTER is only a fallback for very old databases (idempotent).
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS llm_profile_id BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL;
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS llm_slot INTEGER;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='agents'::regclass AND conname='agents_llm_slot_check') THEN
+        ALTER TABLE agents ADD CONSTRAINT agents_llm_slot_check CHECK (llm_slot IS NULL OR llm_slot >= 0);
+    END IF;
+END $$;
 -- run_seconds per-run wall-clock default 600→1200: only the column default changes (affects future inserts); existing rows untouched.
 ALTER TABLE agents ALTER COLUMN run_seconds SET DEFAULT 1200;
 CREATE INDEX IF NOT EXISTS idx_agents_llm_profile ON agents(llm_profile_id) WHERE llm_profile_id IS NOT NULL;

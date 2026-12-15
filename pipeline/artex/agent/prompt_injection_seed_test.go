@@ -23,7 +23,7 @@ func TestInjectionTailSurvivesPromptOverride(t *testing.T) {
 	PromptOverride = func(string) (string, bool) { return "BARE BODY", true }
 
 	content := map[string]string{
-		"worker":    workerSystem("", "", "/data", "/run"),
+		"worker":    workerSystem("", "", "/data"),
 		"mainagent": mainAgentSystem("goal", "/data", "/work"),
 		"auto":      chatSystem("auto", "/data", "/work"),
 		"pentest":   chatSystem("pentest", "/data", "/work"),
@@ -69,7 +69,7 @@ func TestInjectionTailNotDuplicated(t *testing.T) {
 
 	render := func() map[string]string {
 		return map[string]string{
-			"worker":    workerSystem("", "", "/data", "/run"),
+			"worker":    workerSystem("", "", "/data"),
 			"mainagent": mainAgentSystem("goal", "/data", "/work"),
 			"auto":      chatSystem("auto", "/data", "/work"),
 			"pentest":   chatSystem("pentest", "/data", "/work"),

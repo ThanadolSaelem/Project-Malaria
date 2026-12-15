@@ -985,10 +985,38 @@ export const api = {
       profile: {
         task_id: number;
         scan_mode: string;
+        scan_engine?: "deep" | "quick" | string;
+        quick_model_profile_id?: number;
+        quick_gates?: string[];
+        gate_results?: {
+          gate_id: string;
+          gate_name: string;
+          phase: string;
+          intent_id?: number;
+          outcome: string;
+          stage: string;
+          duration_ms: number;
+          summary: string;
+          failure_code?: string;
+          failure_detail?: string;
+          findings_count: number;
+          assets_count: number;
+          ai_used: boolean;
+          model_used?: string;
+          finished_at?: string;
+        }[];
+        quick_running?: boolean;
         baseline_task_id?: number;
         bundle_id?: number;
         is_reference_baseline: boolean;
       } | null;
+      quick_scan_gates?: {
+        id: string;
+        name: string;
+        phase: string;
+        description: string;
+      }[];
+      quick_scan_model_profile_id?: number;
       correlation: {
         task_id: number;
         baseline_task_id?: number;
@@ -1091,12 +1119,28 @@ export const api = {
   ) => patch<{ ok: boolean }>(`/enterprise/findings/${findingId}/triage`, body),
   enterpriseUpdateScanProfile: (
     taskId: string | number,
-    body: { scan_mode?: string; baseline_task_id?: number; bundle_id?: number; is_reference_baseline?: boolean },
+    body: {
+      scan_mode?: string;
+      scan_engine?: "deep" | "quick";
+      quick_model_profile_id?: number;
+      quick_gates?: string[];
+      baseline_task_id?: number;
+      bundle_id?: number;
+      is_reference_baseline?: boolean;
+    },
   ) => post<{ ok: boolean; baseline_assets_inherited?: number }>(`/enterprise/tasks/${encodeURIComponent(String(taskId))}/scan-profile`, body),
   enterpriseRunScanOperation: (
     taskId: string | number,
-    body: { operation: string; baseline_task_id?: number; bundle_id?: number },
-  ) => post<{ ok: boolean; message?: string }>(`/enterprise/tasks/${encodeURIComponent(String(taskId))}/operation`, body),
+    body: {
+      operation: string;
+      scan_engine?: "deep" | "quick";
+      template_id?: string;
+      quick_model_profile_id?: number;
+      quick_gates?: string[];
+      baseline_task_id?: number;
+      bundle_id?: number;
+    },
+  ) => post<{ ok: boolean; message?: string; scan_engine?: string; planned_gates?: string[]; quick_model?: string }>(`/enterprise/tasks/${encodeURIComponent(String(taskId))}/operation`, body),
   enterpriseListBundles: () =>
     get<{
       ok: boolean;
@@ -2039,6 +2083,8 @@ export const api = {
     target?: string;
     workspace_path?: string;
     scan_mode?: string;
+    scan_engine?: "deep" | "quick";
+    quick_gates?: string[];
     bundle_id?: number;
     compliance_template?: string;
     compliance_categories?: string[];

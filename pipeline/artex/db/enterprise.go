@@ -25,6 +25,8 @@ var (
 	reFilePath    = regexp.MustCompile(`(?:^|[\s"'(\[])((?:/workspace|/app|/var|/etc|[A-Za-z0-9_.-]+/)[A-Za-z0-9_./-]+\.(?:py|js|ts|tsx|go|php|sh|rb|java|cs|c|cpp|yml|yaml|json|xml|sql|conf|env|html))`)
 	reMultiSpace  = regexp.MustCompile(`\s+`)
 	reVolatileHex = regexp.MustCompile(`\b[0-9a-f]{16,}\b|\b\d{5,}\b`)
+	reExternalInfraFinding = regexp.MustCompile(`(?i)(?:attacker\s+(?:c2|infra|infrastructure|vps|server)|suspected\s+attacker|operations\s+infrastructure|third-party\s+cloud/vps|not\s+a\s+target-owned|infrastructure\s+attribution|attribution\s*\(unverified\)|infrastructure\s+reconnaissance|service\s+availability\s+check|hosting\s*=\s*true)`)
+	reNegativeCVECtx       = regexp.MustCompile(`(?i)(?:not\s+vulnerable|not\s+affected|already\s+fixed|already\s+carries|fixed\s+in|precondition\s+is\s+not\s+met|not\s+exploitable|unconfirmed\s+guess|no\s+cves?\s+(?:are|is)\s+verified|USN-\d+-\d+|suspected\s+attacker|campaign|attribution\s*\(unverified\))`)
 )
 
 // EnterpriseFinding extends a persisted finding row with fingerprint, cross-run triage,
@@ -58,6 +60,7 @@ type EnterpriseFinding struct {
 type FixGroupSummary struct {
 	FixGroupKey     string   `json:"fix_group_key"`
 	Type            string   `json:"type"`
+	Owner           string   `json:"owner"` // "own" | "external"
 	Subject         string   `json:"subject"`
 	HighestSeverity string   `json:"highest_severity"`
 	TotalCount      int      `json:"total_count"`
@@ -104,15 +107,40 @@ type TaskQualityGate struct {
 	EvaluatedAt time.Time       `json:"evaluated_at"`
 }
 
-// TaskScanProfile tracks AppScan-style ScanOperation mode, incremental baseline, and attached bundle.
+// QuickGateResult records the deterministic + single-AI outcome of one Gate in Quick Scan mode.
+type QuickGateResult struct {
+	GateID        string `json:"gate_id"`                  // G1..G6 | GR
+	GateName      string `json:"gate_name"`                // human-readable gate title
+	Phase         string `json:"phase"`                    // explore | test | verify
+	IntentID      int64  `json:"intent_id,omitempty"`      // linked Exploration Graph intent node
+	Outcome       string `json:"outcome"`                  // passed | passed_ai_refined | passed_ai_fallback | failed_waf_blocked | failed_auth_required | failed_unreachable | failed_tool_error | skipped | running
+	Stage         string `json:"stage"`                    // logic | ai_refine | ai_fallback | skipped
+	DurationMs    int64  `json:"duration_ms"`
+	Summary       string `json:"summary"`
+	FailureCode   string `json:"failure_code,omitempty"`   // WAFBlocked | AuthRequired | Unreachable | ToolError
+	FailureDetail string `json:"failure_detail,omitempty"`
+	FindingsCount int    `json:"findings_count"`
+	AssetsCount   int    `json:"assets_count"`
+	AIUsed        bool   `json:"ai_used"`
+	ModelUsed     string `json:"model_used,omitempty"`
+	FinishedAt    string `json:"finished_at,omitempty"`
+}
+
+// TaskScanProfile tracks AppScan-style ScanOperation mode, 2-tier ScanEngine (quick vs deep),
+// incremental baseline, attached bundle, and Quick Scan gate scorecard.
 type TaskScanProfile struct {
-	TaskID              int64            `json:"task_id"`
-	ScanMode            string           `json:"scan_mode"` // full | explore_only | test_only | retest | report_only
-	BaselineTaskID      int64            `json:"baseline_task_id,omitempty"`
-	BundleID            int64            `json:"bundle_id,omitempty"`
-	IsReferenceBaseline bool             `json:"is_reference_baseline"`
-	PhaseTimings        map[string]int64 `json:"phase_timings,omitempty"`
-	UpdatedAt           time.Time        `json:"updated_at"`
+	TaskID              int64             `json:"task_id"`
+	ScanMode            string            `json:"scan_mode"`                        // full | explore_only | test_only | retest | report_only | retry_failed
+	ScanEngine          string            `json:"scan_engine"`                      // deep | quick
+	QuickModelProfileID int64             `json:"quick_model_profile_id,omitempty"` // optional per-task single-model override
+	QuickGates          []string          `json:"quick_gates,omitempty"`            // optional explicit gate subset (G1..G6)
+	GateResults         []QuickGateResult `json:"gate_results,omitempty"`           // latest per-gate scorecard
+	QuickRunning        bool              `json:"quick_running,omitempty"`          // runtime flag populated by server
+	BaselineTaskID      int64             `json:"baseline_task_id,omitempty"`
+	BundleID            int64             `json:"bundle_id,omitempty"`
+	IsReferenceBaseline bool              `json:"is_reference_baseline"`
+	PhaseTimings        map[string]int64  `json:"phase_timings,omitempty"`
+	UpdatedAt           time.Time         `json:"updated_at"`
 }
 
 // ReferenceBaselineItem is a lightweight descriptor of a saved baseline scan task.
@@ -191,12 +219,20 @@ CREATE TABLE IF NOT EXISTS scan_context_bundles (
 CREATE TABLE IF NOT EXISTS task_scan_profiles (
     task_id               BIGINT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
     scan_mode             TEXT NOT NULL DEFAULT 'full',
+    scan_engine           TEXT NOT NULL DEFAULT 'deep',
+    quick_model_profile_id BIGINT,
+    quick_gates_json      JSONB NOT NULL DEFAULT '[]',
+    gate_results_json     JSONB NOT NULL DEFAULT '[]',
     baseline_task_id      BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
     bundle_id             BIGINT REFERENCES scan_context_bundles(id) ON DELETE SET NULL,
     is_reference_baseline BOOLEAN NOT NULL DEFAULT false,
     phase_timings_json    JSONB NOT NULL DEFAULT '{}',
     updated_at            TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE task_scan_profiles ADD COLUMN IF NOT EXISTS scan_engine            TEXT NOT NULL DEFAULT 'deep';
+ALTER TABLE task_scan_profiles ADD COLUMN IF NOT EXISTS quick_model_profile_id BIGINT;
+ALTER TABLE task_scan_profiles ADD COLUMN IF NOT EXISTS quick_gates_json       JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE task_scan_profiles ADD COLUMN IF NOT EXISTS gate_results_json      JSONB NOT NULL DEFAULT '[]';
 `)
 	return err
 }
@@ -228,9 +264,41 @@ func normalizeFingerprintToken(s string) string {
 	return s
 }
 
+func isExternalInfraOrReconFinding(vulnclass, name, summary, evidence string) bool {
+	combined := vulnclass + "\n" + name + "\n" + summary + "\n" + evidence
+	return reExternalInfraFinding.MatchString(combined)
+}
+
+func extractPositiveCVEsForFixGroup(combined string) []string {
+	cves := ExtractCVEs(combined)
+	if len(cves) == 0 {
+		return nil
+	}
+	var out []string
+	for _, cid := range cves {
+		idx := strings.Index(strings.ToUpper(combined), cid)
+		if idx < 0 {
+			continue
+		}
+		lo := idx - 160
+		if lo < 0 {
+			lo = 0
+		}
+		hi := idx + len(cid) + 180
+		if hi > len(combined) {
+			hi = len(combined)
+		}
+		if reNegativeCVECtx.MatchString(combined[lo:hi]) {
+			continue
+		}
+		out = append(out, cid)
+	}
+	return out
+}
+
 func extractPrimaryLocation(summary, evidence string) (kind string, loc string) {
 	combined := summary + "\n" + evidence
-	if cves := ExtractCVEs(combined); len(cves) > 0 {
+	if cves := extractPositiveCVEsForFixGroup(combined); len(cves) > 0 {
 		return "OpenSourceLib", cves[0]
 	}
 	if m := reFilePath.FindStringSubmatch(combined); len(m) >= 2 {
@@ -261,8 +329,9 @@ func ComputeFindingFingerprint(vulnclass, name, summary, evidence string) string
 }
 
 // ComputeFixGroup maps a finding to an AppScan-style Root-Cause FixGroup.
+// External attacker infrastructure or recon/attribution findings NEVER generate
+// "Upgrade / Patch CVE-..." fix groups — they map to ExternalThreatInfra defender actions.
 func ComputeFixGroup(vulnclass, name, summary, evidence string) (key, groupType, subject string) {
-	locKind, loc := extractPrimaryLocation(summary, evidence)
 	vc := strings.TrimSpace(vulnclass)
 	if vc == "" {
 		vc = strings.TrimSpace(name)
@@ -270,6 +339,11 @@ func ComputeFixGroup(vulnclass, name, summary, evidence string) (key, groupType,
 	if vc == "" {
 		vc = "General Security Weakness"
 	}
+	if isExternalInfraOrReconFinding(vulnclass, name, summary, evidence) {
+		normVC := strings.ToLower(reMultiSpace.ReplaceAllString(vc, "_"))
+		return "ext:" + normVC, "ExternalThreatInfra", fmt.Sprintf("Defender Containment & Threat Hunt (%s)", vc)
+	}
+	locKind, loc := extractPrimaryLocation(summary, evidence)
 	switch locKind {
 	case "OpenSourceLib":
 		return "lib:" + strings.ToLower(loc), "OpenSourceLib", fmt.Sprintf("Upgrade / Patch %s (%s)", loc, vc)
@@ -691,8 +765,12 @@ func (d *DB) BuildFixGroups(taskID int64) ([]FixGroupSummary, error) {
 		key := f.FixGroupKey
 		gtype := f.FixGroupType
 		subj := f.FixGroupSubject
-		if key == "" {
+		if key == "" || (gtype == "OpenSourceLib" && isExternalInfraOrReconFinding(f.VulnClass, f.Name, f.Summary, f.Evidence)) {
 			key, gtype, subj = ComputeFixGroup(f.VulnClass, f.Name, f.Summary, f.Evidence)
+		}
+		owner := "own"
+		if gtype == "ExternalThreatInfra" {
+			owner = "external"
 		}
 		a, ok := byKey[key]
 		if !ok {
@@ -700,6 +778,7 @@ func (d *DB) BuildFixGroups(taskID int64) ([]FixGroupSummary, error) {
 				sum: FixGroupSummary{
 					FixGroupKey:     key,
 					Type:            gtype,
+					Owner:           owner,
 					Subject:         subj,
 					HighestSeverity: f.Severity,
 					RemediationHint: buildFixGroupHint(gtype, subj),
@@ -759,6 +838,8 @@ func (d *DB) BuildFixGroups(taskID int64) ([]FixGroupSummary, error) {
 
 func buildFixGroupHint(gtype, subject string) string {
 	switch gtype {
+	case "ExternalThreatInfra":
+		return fmt.Sprintf("ดำเนินการมาตรการเชิงรับฝั่งองค์กร (%s): ปิดกั้น IP/IOC ขาออกที่ Firewall/Proxy/DNS ตรวจค้นย้อนหลังใน NetFlow/EDR/PCAP และประสานผู้ให้บริการโฮสติ้ง (Abuse) — ห้ามแนะนำให้แพตช์เครื่องของผู้โจมตี", subject)
 	case "OpenSourceLib":
 		return fmt.Sprintf("อัปเกรดไลบรารี/แพ็กเกจที่เป็นต้นเหตุ (%s) เป็นเวอร์ชันที่อุดช่องโหว่แล้ว และรัน Re-Test ยืนยัน", subject)
 	case "FixLocation":
@@ -815,15 +896,19 @@ func (d *DB) GetTaskScanProfile(taskID int64) (*TaskScanProfile, error) {
 	p := &TaskScanProfile{
 		TaskID:       taskID,
 		ScanMode:     "full",
+		ScanEngine:   "deep",
 		PhaseTimings: map[string]int64{},
 	}
-	var baseID, bundleID sql.NullInt64
-	var timingsRaw []byte
+	var baseID, bundleID, quickModelID sql.NullInt64
+	var timingsRaw, gatesRaw, resultsRaw []byte
 	err := d.QueryRow(`
-		SELECT scan_mode, baseline_task_id, bundle_id, is_reference_baseline, phase_timings_json, updated_at
+		SELECT scan_mode, COALESCE(scan_engine, 'deep'), quick_model_profile_id,
+		       COALESCE(quick_gates_json, '[]'::jsonb), COALESCE(gate_results_json, '[]'::jsonb),
+		       baseline_task_id, bundle_id, is_reference_baseline, phase_timings_json, updated_at
 		FROM task_scan_profiles
 		WHERE task_id = $1`, taskID).Scan(
-		&p.ScanMode, &baseID, &bundleID, &p.IsReferenceBaseline, &timingsRaw, &p.UpdatedAt,
+		&p.ScanMode, &p.ScanEngine, &quickModelID, &gatesRaw, &resultsRaw,
+		&baseID, &bundleID, &p.IsReferenceBaseline, &timingsRaw, &p.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
 		return p, nil
@@ -831,47 +916,79 @@ func (d *DB) GetTaskScanProfile(taskID int64) (*TaskScanProfile, error) {
 	if err != nil {
 		return nil, err
 	}
+	if p.ScanEngine != "quick" && p.ScanEngine != "deep" {
+		p.ScanEngine = "deep"
+	}
+	if quickModelID.Valid {
+		p.QuickModelProfileID = quickModelID.Int64
+	}
 	if baseID.Valid {
 		p.BaselineTaskID = baseID.Int64
 	}
 	if bundleID.Valid {
 		p.BundleID = bundleID.Int64
 	}
+	_ = json.Unmarshal(gatesRaw, &p.QuickGates)
+	_ = json.Unmarshal(resultsRaw, &p.GateResults)
 	_ = json.Unmarshal(timingsRaw, &p.PhaseTimings)
 	return p, nil
 }
 
-// UpsertTaskScanProfile persists ScanOperation mode, baseline linkage, and bundle attachment.
+// UpsertTaskScanProfile persists ScanOperation mode, scan_engine (quick|deep), gate scorecard,
+// baseline linkage, and bundle attachment.
 func (d *DB) UpsertTaskScanProfile(p TaskScanProfile) error {
 	validModes := map[string]bool{
-		"full": true, "explore_only": true, "test_only": true, "retest": true, "report_only": true,
+		"full": true, "explore_only": true, "test_only": true, "retest": true, "report_only": true, "retry_failed": true,
 	}
 	mode := strings.ToLower(strings.TrimSpace(p.ScanMode))
 	if !validModes[mode] {
 		mode = "full"
 	}
-	var basePtr, bundlePtr any
+	engine := strings.ToLower(strings.TrimSpace(p.ScanEngine))
+	if engine != "quick" {
+		engine = "deep"
+	}
+	var basePtr, bundlePtr, quickModelPtr any
 	if p.BaselineTaskID > 0 && p.BaselineTaskID != p.TaskID {
 		basePtr = p.BaselineTaskID
 	}
 	if p.BundleID > 0 {
 		bundlePtr = p.BundleID
 	}
+	if p.QuickModelProfileID > 0 {
+		quickModelPtr = p.QuickModelProfileID
+	}
+	gatesRaw, _ := json.Marshal(p.QuickGates)
+	if len(gatesRaw) == 0 || string(gatesRaw) == "null" {
+		gatesRaw = []byte("[]")
+	}
+	resultsRaw, _ := json.Marshal(p.GateResults)
+	if len(resultsRaw) == 0 || string(resultsRaw) == "null" {
+		resultsRaw = []byte("[]")
+	}
 	timingsRaw, _ := json.Marshal(p.PhaseTimings)
 	if len(timingsRaw) == 0 || string(timingsRaw) == "null" {
 		timingsRaw = []byte("{}")
 	}
 	_, err := d.Exec(`
-		INSERT INTO task_scan_profiles (task_id, scan_mode, baseline_task_id, bundle_id, is_reference_baseline, phase_timings_json, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6::jsonb, now())
+		INSERT INTO task_scan_profiles (
+		    task_id, scan_mode, scan_engine, quick_model_profile_id, quick_gates_json, gate_results_json,
+		    baseline_task_id, bundle_id, is_reference_baseline, phase_timings_json, updated_at
+		)
+		VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, $10::jsonb, now())
 		ON CONFLICT (task_id) DO UPDATE
-		SET scan_mode             = EXCLUDED.scan_mode,
-		    baseline_task_id      = EXCLUDED.baseline_task_id,
-		    bundle_id             = EXCLUDED.bundle_id,
-		    is_reference_baseline = EXCLUDED.is_reference_baseline,
-		    phase_timings_json    = EXCLUDED.phase_timings_json,
-		    updated_at            = now()`,
-		p.TaskID, mode, basePtr, bundlePtr, p.IsReferenceBaseline, string(timingsRaw))
+		SET scan_mode              = EXCLUDED.scan_mode,
+		    scan_engine            = EXCLUDED.scan_engine,
+		    quick_model_profile_id = EXCLUDED.quick_model_profile_id,
+		    quick_gates_json       = EXCLUDED.quick_gates_json,
+		    gate_results_json      = EXCLUDED.gate_results_json,
+		    baseline_task_id       = EXCLUDED.baseline_task_id,
+		    bundle_id              = EXCLUDED.bundle_id,
+		    is_reference_baseline  = EXCLUDED.is_reference_baseline,
+		    phase_timings_json     = EXCLUDED.phase_timings_json,
+		    updated_at             = now()`,
+		p.TaskID, mode, engine, quickModelPtr, string(gatesRaw), string(resultsRaw),
+		basePtr, bundlePtr, p.IsReferenceBaseline, string(timingsRaw))
 	return err
 }
 

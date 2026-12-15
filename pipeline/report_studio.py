@@ -249,8 +249,138 @@ def _load_ncsa_tlp_amber_profile() -> dict[str, Any]:
 
 def _builtin_templates() -> list[dict[str, Any]]:
     shell_path = str(DEFAULT_DOCX_SHELL)
+    ncsa_shell = str((NCSA_SKILL_DIR / "assets" / "template.docx") if (NCSA_SKILL_DIR / "assets" / "template.docx").is_file() else DEFAULT_DOCX_SHELL)
     return [
         _load_ncsa_tlp_amber_profile(),
+        {
+            "id": "attacker-infra-assessment",
+            "name": "TLP:AMBER — วิเคราะห์โครงสร้างพื้นฐานผู้โจมตี (Attacker Infrastructure Assessment 8 บท)",
+            "description": "แม่แบบมาตรฐาน ThaiCERT/สกมช. สำหรับวิเคราะห์ IP/VPS/C2 ต้องสงสัยเชิงรับ 8 บท (ตาราง Metadata, สถานะหลักฐาน 4 ระดับ, ข้อจำกัด, จัดอันดับสมมติฐาน, IOC, MITRE เฉพาะพฤติกรรมเป้าหมาย, มาตรการฝั่งผู้ป้องกัน 7.1–7.6)",
+            "format": "docx",
+            "builtin": True,
+            "is_default": False,
+            "style_profile": "ncsa_amber",
+            "tlp_prefix": "[TLP:AMBER]",
+            "docx_shell_path": ncsa_shell,
+            "source_path": ncsa_shell,
+            "created_at": "2026-01-01T00:00:00+07:00",
+            "blueprint": {
+                "blueprint_version": 7,
+                "default_redact_mode": "partial",
+                "style_profile": "ncsa_amber",
+                "strict_three_sections": False,
+                "tlp_prefix": "[TLP:AMBER]",
+                "fig_numbering": "continuous",
+                "style_rules": [
+                    "โครงสร้างรายงาน 8 หัวข้อมาตรฐาน Attacker Infrastructure Assessment (เชิงรับ ไม่มีการโจมตีกลับ) ห้ามยุบหรือข้ามหัวข้อ",
+                    "แยกสถานะหลักฐาน 4 ระดับอย่างเคร่งครัด: confirmed (ยืนยันแล้ว), inconclusive (ยังสรุปไม่ได้), notobserved (ไม่พบร่องรอยในรอบนี้), notconfirmed (หักล้างไม่ได้หรือไม่สอดคล้องกับระบบ)",
+                    "ห้ามระบุต่อสาธารณะหรือเอกสารทางกฎหมายว่า IP เป้าหมาย 'เป็น C2' หรือ 'โจมตีหน่วยงาน' หากไม่มีหลักฐานฝั่งเหยื่อ (NetFlow/EDR/PCAP) ยืนยัน",
+                    "ห้ามแนะนำให้แพตช์ อัปเกรด หรือปิดพอร์ตบนเครื่องเซิร์ฟเวอร์ภายนอกของผู้โจมตี ให้แนะนำเฉพาะมาตรการฝั่งองค์กรผู้ป้องกัน (Egress Block, Retrospective Hunt, Firewall Whitelist Test, SSH Host-Key Pivot, ISP/ASN Abuse Takedown)",
+                    "MITRE ATT&CK ต้องระบุเฉพาะพฤติกรรมของเป้าหมายพร้อมระดับความเชื่อมั่นและหลักฐาน ห้ามใส่พฤติกรรมที่เกิดจาก proxy/middlebox ฝั่งผู้วิเคราะห์ (เช่น T1040/T1557)",
+                    "ห้ามใช้ em-dash (—) ห้ามใส่อักขระ CJK เปล่าๆ ห้ามทิ้งกรอบ [ พื้นที่สำหรับแนบภาพหน้าจอ ] และห้ามเขียนหมายเหตุเรื่องการปกปิด/เปลี่ยนรหัสผ่านเมื่อไม่พบ credential ในหลักฐาน",
+                ],
+                "sections": [
+                    {
+                        "id": "sec-1",
+                        "title": "1. ขอบเขตและวัตถุประสงค์",
+                        "subsections": [],
+                        "required_tables": [
+                            ["รายการ", "รายละเอียด"]
+                        ],
+                        "placeholders": [],
+                        "guidance": "เริ่มด้วยตาราง Metadata (เลขที่รายงาน, ระดับชั้นความลับ TLP:AMBER, เป้าหมายที่ตรวจสอบพร้อม ASN/ผู้ให้บริการ, ช่วงเวลาตรวจสอบ, ประเภทงาน: Attacker Infrastructure Assessment (เชิงรับ ไม่มีการโจมตีกลับ), ผู้จัดทำ, สถานะเอกสาร) ตามด้วยย่อหน้าขอบเขตและวัตถุประสงค์",
+                    },
+                    {
+                        "id": "sec-2",
+                        "title": "2. บทสรุปผู้บริหาร",
+                        "subsections": [],
+                        "required_tables": [
+                            ["ประเด็นที่ตรวจสอบ", "ผลการวิเคราะห์", "สถานะหลักฐาน", "ระดับ"]
+                        ],
+                        "placeholders": [],
+                        "guidance": "สรุปข้อค้นพบหลักและระดับความเชื่อมั่นอย่างตรงไปตรงมา (แยกข้อเท็จจริงจากสมมติฐาน) พร้อมตารางที่ 1 สรุปประเด็นและระดับความเสี่ยง",
+                    },
+                    {
+                        "id": "sec-3",
+                        "title": "3. วิธีการและผลการวิเคราะห์",
+                        "subsections": [
+                            "3.1 ข้อมูลพื้นฐานของที่อยู่ IP และผู้ให้บริการโฮสต์",
+                            "3.2 ผลการตรวจสอบพอร์ตที่เปิดให้บริการ",
+                            "3.3 ลักษณะของบริการที่เปิดให้บริการและการประเมินช่องโหว่ตามสภาพแวดล้อมจริง",
+                            "3.4 ผลการตรวจสอบจากแหล่งข่าวกรองภัยคุกคามภายนอก",
+                            "3.5 การประเมินสถานะหลักฐาน",
+                            "3.6 ข้อจำกัดของการวิเคราะห์",
+                            "3.7 การประเมินสมมติฐาน",
+                        ],
+                        "required_tables": [
+                            ["ข้อค้นพบ", "สถานะ", "เหตุผล"],
+                            ["ข้อจำกัด", "ผลกระทบต่อข้อสรุป"],
+                            ["สมมติฐาน", "ความเป็นไปได้", "หลักฐานสนับสนุน / หักล้าง"],
+                        ],
+                        "expect_callout": True,
+                        "placeholders": [],
+                        "guidance": "เขียนครบทุกหัวข้อย่อย 3.1–3.7 โดย 3.3 ต้องตรวจสอบ OS/stack จริงก่อนประเมิน CVE (ระบุชัดหาก CVE ไม่เข้าเงื่อนไข OS/libc/บริการ), 3.5 ใช้เกณฑ์ 4 สถานะ (confirmed/inconclusive/notobserved/notconfirmed), 3.6 ระบุข้อจำกัดฝั่งผู้วิเคราะห์ (รวม middlebox/proxy/network path ถ้ามี), 3.7 จัดอันดับสมมติฐานพร้อม callout คำเตือนห้ามระบุต่อสาธารณะว่าเป็น C2 โดยไม่มีหลักฐานฝั่งเหยื่อ",
+                    },
+                    {
+                        "id": "sec-4",
+                        "title": "4. ลำดับเหตุการณ์",
+                        "subsections": [],
+                        "required_tables": [
+                            ["เวลา / ช่วงเวลา", "เหตุการณ์ / การตรวจสอบ", "ผลการสังเกต"]
+                        ],
+                        "placeholders": [],
+                        "guidance": "เรียงลำดับเหตุการณ์และขั้นตอนการตรวจสอบจริงจากข้อมูลใน Dossier (ห้ามแต่งเวลาหรือเหตุการณ์ที่ไม่มีหลักฐาน)",
+                    },
+                    {
+                        "id": "sec-5",
+                        "title": "5. ตัวบ่งชี้การบุกรุก (Indicators of Compromise)",
+                        "subsections": [],
+                        "required_tables": [
+                            ["ประเภท", "ตัวบ่งชี้ (Indicator)", "สถานะ / คำอธิบาย"]
+                        ],
+                        "placeholders": [],
+                        "guidance": "แสดงเฉพาะ IOC ที่ตรวจพบและยืนยันได้จริง (IP, ASN, พอร์ต, แบนเนอร์, SSH Host Key ถ้ามี) ห้ามนำ CVE ที่ไม่เกี่ยวข้องหรือ IOC จากภารกิจอื่นมาใส่",
+                    },
+                    {
+                        "id": "sec-6",
+                        "title": "6. การแมป MITRE ATT&CK",
+                        "subsections": [],
+                        "required_tables": [
+                            ["รหัสและเทคนิค MITRE ATT&CK", "ระดับความเชื่อมั่น", "สถานะหลักฐาน", "หลักฐานอ้างอิง"]
+                        ],
+                        "placeholders": [],
+                        "guidance": "ระบุเฉพาะเทคนิคที่เป็นพฤติกรรมของเป้าหมาย/ผู้โจมตีเท่านั้น (เช่น T1583.003, T1595, T1021.004, T1071 [สมมติฐาน], T1562) ห้ามใส่ T1040/T1557 ที่เกิดจาก proxy/middlebox ฝั่งผู้วิเคราะห์เด็ดขาด",
+                    },
+                    {
+                        "id": "sec-7",
+                        "title": "7. ข้อเสนอแนะและมาตรการตอบสนอง",
+                        "subsections": [
+                            "7.1 มาตรการป้องกันเชิงรุก (ดำเนินการได้ทันที)",
+                            "7.2 การตรวจสอบย้อนหลังฝั่งเหยื่อ (NetFlow / EDR / PCAP)",
+                            "7.3 การทดสอบสมมติฐานไฟร์วอลล์จำกัดสิทธิ์",
+                            "7.4 การเก็บกุญแจโฮสต์เพื่อเชื่อมโยงโครงสร้างพื้นฐาน",
+                            "7.5 การประสานงานภายนอก",
+                            "7.6 สิ่งที่ยังไม่ได้ดำเนินการและข้อเสนอ",
+                        ],
+                        "required_tables": [],
+                        "placeholders": [],
+                        "guidance": "มาตรการทั้งหมดต้องเป็นสิ่งที่ฝั่งองค์กรผู้ป้องกันทำได้จริงเท่านั้น (Egress Block, ตรวจ log ฝั่งเหยื่อ, ssh-keyscan pivot, แจ้ง Abuse ไปยัง ISP/Hosting, แชร์ TLP:AMBER) ห้ามแนะนำให้แพตช์หรือแก้คอนฟิกบน IP ภายนอกของผู้โจมตี!",
+                    },
+                    {
+                        "id": "sec-8",
+                        "title": "8. บทสรุปและลงชื่อ",
+                        "new_page": True,
+                        "subsections": [],
+                        "required_tables": [
+                            ["ประเด็น", "ข้อสรุปและสถานะ"]
+                        ],
+                        "placeholders": [],
+                        "include_closing_signature": True,
+                        "guidance": "สรุปภาพรวมพร้อมข้อเสนอเชิงนโยบาย ตารางสรุปสถานะโดยรวม หมายเหตุชั้นความลับ TLP:AMBER (ห้ามกล่าวถึงการปกปิด/เปลี่ยนรหัสผ่านถ้าไม่พบ credential) และบล็อกลงชื่อ",
+                    },
+                ],
+            },
+        },
         {
             "id": "full-pentest-va",
             "name": "Full Pentest & Code Audit — รายงานทดสอบเจาะระบบและตรวจซอร์สโค้ด 5 บท",
@@ -1901,10 +2031,25 @@ _ATTACKER_NOISE_LINE_RE = re.compile(
     r"(?i)(traceback\s+\(most\s+recent|site-packages|/usr/lib/python|/opt/homebrew|llama-server|model_studio|control_plane|python3\s+-c|curl/\d|sqlmap/|nuclei\s+v|nmap\s+\d|playwright|node_modules|/app/)"
 )
 
-# Negative/disproven context around an explicit CVE mention
+# Negative/disproven/advisory-fixed context around an explicit CVE mention
 _NEGATIVE_CVE_CONTEXT_RE = re.compile(
-    r"(?i)\b(not\s+vulnerable|not\s+affected|non[- ]vulnerable|patched|already\s+fixed|remediated|mitigated|false\s+positive|failed\s+to\s+reproduce|unable\s+to\s+reproduce|could\s+not\s+be\s+reproduced|immune|no\s+evidence\s+of|does\s+not\s+affect|unaffected)\b|"
-    r"(ไม่พบช่องโหว่|แก้ไขแล้ว|ไม่ได้รับผลกระทบ|ไม่ใช่ช่องโหว่|แพตช์แล้ว|ไม่สามารถทำซ้ำได้)"
+    r"(?i)\b(not\s+vulnerable|not\s+affected|non[- ]vulnerable|patched|already\s+fixed|already\s+carries|"
+    r"fixed\s+in|fixed\s+openssh|fixed\s+by|address(?:ing|ed|es)|remediated|mitigated|false\s+positive|"
+    r"failed\s+to\s+reproduce|unable\s+to\s+reproduce|could\s+not\s+be\s+reproduced|immune|no\s+evidence\s+of|"
+    r"does\s+not\s+affect|unaffected|precondition\s+is\s+not\s+met|not\s+exploitable|no\s+confirmed\s+(?:remotely\s+)?exploitable\s+cve|"
+    r"no\s+cves?\s+(?:are|is)\s+verified|unconfirmed\s+guess(?:es)?|do\s+not\s+treat\s+any\s+cve|"
+    r"USN-\d+-\d+|RHSA-\d+:\d+|DSA-\d+-\d+)\b|"
+    r"(ไม่พบช่องโหว่|แก้ไขแล้ว|ไม่ได้รับผลกระทบ|ไม่ใช่ช่องโหว่|แพตช์แล้ว|ไม่สามารถทำซ้ำได้|"
+    r"ไม่เข้าเงื่อนไข|ไม่สามารถโจมตีได้|ยังไม่มีหลักฐานยืนยัน|ข้อสงสัย)"
+)
+_THREAT_CONTEXT_CVE_RE = re.compile(
+    r"(?i)(?:ใช้ช่องโหว่|โจมตีหน่วยงานอื่น|เห็นว่าใช้|สงสัยว่าใช้|suspected\s+attacker|threat\s+actor|"
+    r"attacker\s+c2|operations\s+infrastructure|campaign|used\s+to\s+attack|attribution\s*\(unverified\)|"
+    r"alleged(?:ly)?\s+(?:exploiting|using)|ไม่แน่ใจว่าเป็น\s*c2)"
+)
+_ADVISORY_FIXED_PARA_RE = re.compile(
+    r"(?i)(?:USN-\d+-\d+|RHSA-\d+:\d+|DSA-\d+-\d+).{0,180}(?:fixed|address(?:ing|ed)|identical\s+to\s+the\s+running|already\s+carries)"
+    r"|(?:build\s+already\s+carries\s+(?:USN|RHSA|DSA)[-\d]+|no\s+confirmed\s+(?:remotely\s+)?exploitable\s+cve|no\s+cves?\s+are\s+verified)"
 )
 
 # Distro backport markers (Ubuntu / Debian / RHEL / CentOS)
@@ -1949,7 +2094,7 @@ def _cmp_ver(a: tuple[int, ...], b: tuple[int, ...]) -> int:
 
 
 def _extract_positive_cves(text: str) -> tuple[list[str], list[dict[str, str]]]:
-    """Extract CVE IDs from text while rejecting CVEs mentioned in negative/disproven contexts."""
+    """Extract CVE IDs from text while rejecting CVEs mentioned in negative/disproven/advisory-fixed contexts."""
     positive: list[str] = []
     rejected: list[dict[str, str]] = []
     seen_pos: set[str] = set()
@@ -1957,21 +2102,35 @@ def _extract_positive_cves(text: str) -> tuple[list[str], list[dict[str, str]]]:
     raw = text or ""
     for m in CVE_RE.finditer(raw):
         cid = m.group(0).upper()
-        # Inspect sentence/window around the CVE mention
-        start = max(0, m.start() - 120)
-        end = min(len(raw), m.end() + 140)
-        window = raw[start:end]
-        # Narrow to the same line/sentence if newlines exist
-        line_start = raw.rfind("\n", start, m.start())
-        line_end = raw.find("\n", m.end(), end)
-        snippet = raw[(line_start + 1 if line_start != -1 else start):(line_end if line_end != -1 else end)]
-        neg = _NEGATIVE_CVE_CONTEXT_RE.search(snippet) or _NEGATIVE_CVE_CONTEXT_RE.search(window)
-        if neg:
+        # Narrow to the same line AND same sentence so a fixed/not-vulnerable disclaimer
+        # in an earlier sentence never suppresses an unrelated confirmed CVE in a later sentence.
+        line_start = raw.rfind("\n", 0, m.start())
+        line_end = raw.find("\n", m.end())
+        l_lo = line_start + 1 if line_start != -1 else 0
+        l_hi = line_end if line_end != -1 else len(raw)
+        line_txt = raw[l_lo:l_hi]
+
+        sent_lo = l_lo
+        for sep in (". ", "。", "\n"):
+            pos_sep = raw.rfind(sep, l_lo, m.start())
+            if pos_sep != -1:
+                sent_lo = max(sent_lo, pos_sep + len(sep))
+        sent_hi = l_hi
+        for sep in (". ", "。", "\n"):
+            pos_sep = raw.find(sep, m.end(), l_hi)
+            if pos_sep != -1:
+                sent_hi = min(sent_hi, pos_sep)
+
+        snippet = raw[max(sent_lo, m.start() - 180):min(sent_hi, m.end() + 200)]
+        neg = _NEGATIVE_CVE_CONTEXT_RE.search(snippet)
+        para_fixed = _ADVISORY_FIXED_PARA_RE.search(snippet)
+        if neg or para_fixed:
             if cid not in seen_rej:
                 seen_rej.add(cid)
+                reason_tok = neg.group(0) if neg else (para_fixed.group(0)[:60] if para_fixed else "advisory fixed")
                 rejected.append({
                     "cve": cid,
-                    "reason": f"NEGATIVE_CONTEXT: ถูกกล่าวถึงในบริบทที่ไม่ได้รับผลกระทบ/แก้ไขแล้ว ({neg.group(0)})",
+                    "reason": f"NEGATIVE_CONTEXT: ถูกกล่าวถึงในบริบทที่ไม่ได้รับผลกระทบ/แก้ไขแล้ว ({reason_tok})",
                 })
             continue
         if cid not in seen_pos:
@@ -2481,13 +2640,13 @@ _TAXONOMY_RULES: list[tuple[re.Pattern[str], list[str], str, list[str]]] = [
         ["T1110 (Brute Force)"],
     ),
     (
-        re.compile(r"(?i)\b(nsallowsarbitraryloads|cleartext|http allowance|tls|ssl|weak cipher|certificate|transport security|cwe-319|cwe-295)\b"),
+        re.compile(r"(?i)\b(nsallowsarbitraryloads|cleartext\s+(?:http|traffic|credentials?|password|transmission)|http\s+allowance|weak\s+cipher|expired\s+certificate|self-signed\s+certificate|invalid\s+certificate|tls\s*1\.[01]|sslv[23]|ssl\s+stripp|mixed\s+content|unencrypted\s+(?:traffic|login|credentials?|transport)|cwe-319|cwe-295)\b"),
         ["CWE-319", "CWE-295"],
         "OWASP A02:2021 - Cryptographic Failures",
         ["T1040 (Network Sniffing)", "T1557 (Adversary-in-the-Middle)"],
     ),
     (
-        re.compile(r"(?i)\b(command-and-control|c2|dns tunnel|malware|beacon|cobalt|sliver|backdoor|cwe-506)\b"),
+        re.compile(r"(?i)\b(embedded\s+malicious|backdoor|trojan|webshell|implant|malicious\s+script|cobalt\s*strike\s+beacon|sliver\s+implant|cwe-506)\b"),
         ["CWE-506"],
         "OWASP A08:2021 - Software and Data Integrity Failures",
         ["T1071 (Application Layer Protocol)", "T1572 (Protocol Tunneling)"],
@@ -2499,62 +2658,424 @@ _TAXONOMY_RULES: list[tuple[re.Pattern[str], list[str], str, list[str]]] = [
         ["T1430 (Location Tracking)"],
     ),
     (
-        re.compile(r"(?i)\b(information disclosure|sensitive data|directory listing|simplehttpserver|exposed|stack trace|debug|credentials exposed|firebase|bucket|cwe-200|cwe-548)\b"),
+        re.compile(r"(?i)\b(information disclosure|sensitive data|directory listing|simplehttpserver|stack trace|debug\s+mode|credentials?\s+exposed|firebase\s+exposed|public\s+bucket|s3\s+bucket\s+public|cwe-200|cwe-548)\b"),
         ["CWE-200", "CWE-548"],
         "OWASP A05:2021 - Security Misconfiguration",
         ["T1592 (Gather Victim Host Information)", "T1213 (Data from Information Repositories)"],
     ),
     (
-        re.compile(r"(?i)\b(cors|security header|csp|hsts|x-frame-options|clickjacking|misconfiguration|surface|exposure|cwe-16|cwe-942)\b"),
+        re.compile(r"(?i)\b(cors\s+(?:misconfig|wildcard|bypass)|missing\s+security\s+header|missing\s+csp|missing\s+hsts|missing\s+x-frame-options|clickjacking|security\s+misconfiguration|cwe-16|cwe-942)\b"),
         ["CWE-16", "CWE-693"],
         "OWASP A05:2021 - Security Misconfiguration",
         ["T1190 (Exploit Public-Facing Application)"],
     ),
 ]
 
+_CLAUSE_NEGATION_RE = re.compile(
+    r"(?i)(?:\b(?:no\s+(?:application[- ]layer|http|https|tls|ssl|web|data|response|certificate|evidence|services?|open\s+web|confirmed|exploitable)|"
+    r"not\s+(?:found|observed|vulnerable|affected|exploitable|confirmed|verified|detected|reachable|accessible|a\s+target-owned)|"
+    r"none\s+(?:found|observed|detected)|zero\s+(?:http|web|findings?|evidence)|"
+    r"timeout|timed\s+out|connection\s+refused|refused|filtered|unverified|inconclusive|"
+    r"do\s+not\s+treat|unconfirmed\s+guess(?:es)?)\b|"
+    r"(?:ไม่พบ|ไม่มีบริการเว็บ|ไม่มีใบรับรอง|ไม่มีหลักฐานยืนยัน|ปฏิเสธการเชื่อมต่อ|ยังไม่ยืนยัน|ไม่เข้าเงื่อนไข|ไม่สามารถโจมตีได้))"
+)
+_ANALYST_ARTIFACT_CLAUSE_RE = re.compile(
+    r"(?i)(?:\b(?:sandbox|egress\s+proxy|middlebox|analyst[- ]side|from\s+our\s+(?:host|scanner|sandbox|network)|"
+    r"local\s+proxy|test\s+environment|scanner\s+proxy|our\s+egress)\b|"
+    r"(?:ฝั่งผู้วิเคราะห์|เครื่องวิเคราะห์|ระบบทดสอบของฝั่งผู้วิเคราะห์|proxy/middlebox))"
+)
+_RECON_OR_ATTRIBUTION_RE = re.compile(
+    r"(?i)\b(reconnaissance|active\s+recon|passive\s+recon|infrastructure\s+attribution|attribution\s*\(unverified\)|"
+    r"service\s+availability\s+check|attack[- ]surface\s+mapping|port\s+scan|whois|osint|ip\s+attribution|"
+    r"host\s+discovery|informational|inventory)\b"
+)
+_ANALYST_SIDE_MITRE_CODES = ("T1040", "T1557")
 
-def map_finding_standards(finding: dict[str, Any], tech_discoveries: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
-    """Deterministically map a finding to CVE(s) (if versioned software applies) + CWE + OWASP + MITRE ATT&CK."""
-    blob = " | ".join(
+_LINUX_OS_RE = re.compile(r"(?i)\b(ubuntu|debian|centos|rhel|red\s+hat|alpine|fedora|rocky|alma|linux|openssh[_\s][\d.]+p\d+\s+ubuntu)\b")
+_WINDOWS_OS_RE = re.compile(r"(?i)\b(windows\s+server|microsoft-iis|iis/\d|asp\.net|win32|microsoft-httpapi|exchange\s+server|sharepoint)\b")
+_CVE_WINDOWS_STACK_RE = re.compile(
+    r"(?i)\b(asp\.net|\.net\s+framework|\.net\s+core|microsoft\s+iis|\biis\b|windows\s+server|microsoft\s+windows|"
+    r"microsoft\s+exchange|sharepoint|nemesiis|active\s+directory\s+certificate)\b"
+)
+_CVE_LINUX_ONLY_RE = re.compile(r"(?i)\b(musl\s+libc|alpine\s+linux|linux\s+kernel|systemd|glibc)\b")
+_ATTACKER_INFRA_SIGNALS_RE = re.compile(
+    r"(?i)(?:attacker\s+(?:c2|infra|infrastructure|vps|server)|suspected\s+attacker|operations\s+infrastructure|"
+    r"third-party\s+cloud/vps|not\s+a\s+target-owned|hosting\s*=\s*true|command-and-control\s*/\s*infrastructure\s+attribution|"
+    r"โจมตีหน่วยงานอื่น|เป็น\s*c2\s*อยู่ที่ไหน|ไม่แน่ใจว่าเป็น\s*c2|โครงสร้างพื้นฐานผู้โจมตี|เซิร์ฟเวอร์ผู้โจมตี|ผู้ให้บริการเช่าเครื่องเสมือน)"
+)
+_WEBAPP_SIGNALS_RE = re.compile(
+    r"(?i)\b(owasp\s+wstg|sqli|sql\s+injection|xss|cross-site\s+scripting|idor|bola|csrf|jwt\s+bypass|"
+    r"wp-login|wp-content|juice\s*shop|dvwa|/api/login|/api/register|web\s+application\s+pentest)\b"
+)
+
+
+def _strip_playbook_memory_section(text: str) -> str:
+    """Strip injected cross-engagement pgvector playbook memory so past tasks' IPs/CWEs/CVEs never leak into current dossier."""
+    s = str(text or "")
+    marker = "[LEARNED TECHNIQUES & PGVECTOR SEMANTIC PLAYBOOK MEMORY"
+    idx = s.find(marker)
+    if idx >= 0:
+        s = s[:idx].rstrip()
+    return s
+
+
+def _split_clauses(text: str) -> list[str]:
+    """Split text into sentence/line clauses for negation-aware matching."""
+    out: list[str] = []
+    for line in str(text or "").splitlines():
+        for part in re.split(r"(?<=[.!?;])\s+|\s+\|\s+", line):
+            p = part.strip()
+            if p:
+                out.append(p)
+    return out
+
+
+def _is_recon_or_attribution_finding(finding: dict[str, Any]) -> bool:
+    """Return True if a finding is pure reconnaissance, inventory, or unverified infra attribution (not an exploited vulnerability)."""
+    vc = str(finding.get("vulnclass") or "")
+    nm = str(finding.get("name") or "")
+    summ = str(finding.get("summary") or "")[:220]
+    sev = str(finding.get("severity") or "").strip().lower()
+    if sev in ("info", "informational"):
+        return True
+    if _RECON_OR_ATTRIBUTION_RE.search(f"{vc} | {nm}"):
+        return True
+    if _RECON_OR_ATTRIBUTION_RE.search(summ) and not re.search(r"(?i)\b(exploited|poc\s+verified|bypassed|dump(?:ed)?|extracted\s+credentials)\b", summ):
+        return True
+    return False
+
+
+def _has_weak_or_contradictory_verdict(finding: dict[str, Any]) -> bool:
+    """Return True when Skeptical Anti-FP Judge flagged self-contradictory/needs_verification evidence."""
+    sv = finding.get("skeptical_verdict")
+    if not isinstance(sv, dict):
+        return False
+    verdict = str(sv.get("verdict") or "").strip().lower()
+    det = sv.get("deterministic") if isinstance(sv.get("deterministic"), dict) else {}
+    codes = set(str(c) for c in (det.get("triggered_codes") or []))
+    if verdict == "likely_false_positive":
+        return True
+    if verdict == "needs_verification" and "SELF_CONTRADICTORY_EVIDENCE" in codes:
+        return True
+    # Catch judge vuln_class mismatch (e.g. RCE judge applied to pure recon finding)
+    sv_vc = str(sv.get("vuln_class") or "").upper()
+    f_vc = str(finding.get("vulnclass") or "").lower()
+    if verdict == "needs_verification" and sv_vc == "RCE" and _RECON_OR_ATTRIBUTION_RE.search(f_vc):
+        return True
+    return False
+
+
+def _detect_assessment_mode(
+    briefing_md: str,
+    task_title: str,
+    task_target: str,
+    goals: list[Any],
+    assets: list[Any],
+    findings: list[dict[str, Any]],
+    facts: list[dict[str, Any]],
+    workspace_files: list[Any],
+    compliance_summary: Optional[dict[str, Any]] = None,
+    override: str = "auto",
+) -> dict[str, str]:
+    """Classify engagement mode into attacker_infra | webapp | own_asset with operator override support."""
+    ov = str(override or "auto").strip().lower()
+    if ov in ("attacker_infra", "webapp", "own_asset"):
+        ownership = "external" if ov == "attacker_infra" else "own"
+        return {
+            "assessment_mode": ov,
+            "assessment_mode_source": "operator",
+            "assessment_mode_reason": f"ผู้ปฏิบัติงานกำหนดโหมดการประเมินด้วยตนเอง ({ov})",
+            "target_ownership": ownership,
+        }
+
+    clean_brief = _strip_playbook_memory_section(briefing_md)
+    goal_txt = " ".join(str(g.get("summary") or g.get("description") or g) if isinstance(g, dict) else str(g) for g in (goals or [])[:10])
+    finding_txt = "\n".join(
+        f"{f.get('vulnclass') or ''} {f.get('name') or ''} {str(f.get('summary') or '')[:300]}"
+        for f in (findings or [])[:12]
+    )
+    fact_txt = "\n".join(str(fc.get("full_detail") or fc.get("summary") or "")[:300] for fc in (facts or [])[:12])
+    combined = "\n".join([task_title, task_target, clean_brief, goal_txt, finding_txt, fact_txt])
+
+    attacker_hits = len(_ATTACKER_INFRA_SIGNALS_RE.findall(combined))
+    webapp_hits = len(_WEBAPP_SIGNALS_RE.findall(combined))
+    is_bare_ip_target = bool(re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", str(task_target or "").strip()))
+    has_codebase = bool(workspace_files)
+    has_web_endpoints = any(
+        isinstance(a, dict) and str(a.get("type") or "") == "endpoint"
+        for a in (assets or [])
+    )
+    has_real_web_findings = any(
+        not _is_recon_or_attribution_finding(f) and _WEBAPP_SIGNALS_RE.search(f"{f.get('vulnclass') or ''} {f.get('name') or ''}")
+        for f in (findings or [])
+    )
+    has_wstg = bool(compliance_summary and "wstg" in str(compliance_summary.get("template_id") or "").lower())
+
+    if attacker_hits >= 2 and not has_codebase and not has_real_web_findings and (is_bare_ip_target or not has_web_endpoints):
+        return {
+            "assessment_mode": "attacker_infra",
+            "assessment_mode_source": "auto",
+            "assessment_mode_reason": "ตรวจพบสัญญาณการตรวจสอบโครงสร้างพื้นฐานภายนอก/VPS ต้องสงสัยของผู้โจมตี (Attacker Infrastructure Assessment เชิงรับ)",
+            "target_ownership": "external",
+        }
+    if has_real_web_findings or has_web_endpoints or has_wstg or (webapp_hits >= 2 and not (attacker_hits >= 2 and is_bare_ip_target)):
+        return {
+            "assessment_mode": "webapp",
+            "assessment_mode_source": "auto",
+            "assessment_mode_reason": "ตรวจพบเป้าหมายและข้อค้นพบฝั่ง Web Application / API",
+            "target_ownership": "own",
+        }
+    return {
+        "assessment_mode": "own_asset",
+        "assessment_mode_source": "auto",
+        "assessment_mode_reason": "ประเมินระบบหรือชุดหลักฐานภายในขอบเขตองค์กร (Own Asset Assessment)",
+        "target_ownership": "own",
+    }
+
+
+def _build_target_stack_profile(
+    assets: list[Any],
+    facts: list[dict[str, Any]],
+    findings: list[dict[str, Any]],
+    software_cves: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Derive ground-truth observed OS family, active services, and distro constraints from banners/facts."""
+    obs_lines: list[str] = []
+    for fc in (facts or []):
+        obs_lines.append(str(fc.get("full_detail") or fc.get("summary") or ""))
+    for mf in (findings or []):
+        obs_lines.append(str(mf.get("summary") or ""))
+        obs_lines.append(str(mf.get("evidence") or ""))
+    obs_blob = "\n".join(obs_lines)
+    low = obs_blob.lower()
+
+    os_family = "unknown"
+    os_details: list[str] = []
+    if _LINUX_OS_RE.search(obs_blob):
+        os_family = "linux"
+        for m in re.finditer(r"(?i)\b(ubuntu\s*\d{2}\.\d{2}(?:\s*lts)?|ubuntu-[0-9a-z.\-]+|debian\s*\d+|alpine\s+linux|centos\s*\d+|rhel\s*\d+)\b", obs_blob):
+            val = m.group(1).strip()
+            if val not in os_details:
+                os_details.append(val)
+    elif _WINDOWS_OS_RE.search(obs_blob):
+        # Ensure Windows/IIS wasn't only mentioned as negative/threat-context ("not IIS", "NemesIIS campaign")
+        pos_win = any(
+            _WINDOWS_OS_RE.search(cl) and not _CLAUSE_NEGATION_RE.search(cl) and not _THREAT_CONTEXT_CVE_RE.search(cl)
+            for cl in _split_clauses(obs_blob)
+        )
+        if pos_win:
+            os_family = "windows"
+
+    observed_services: list[str] = []
+    for sc in (software_cves or []):
+        sw = str(sc.get("software") or "").strip()
+        if sw and sw not in observed_services:
+            observed_services.append(sw)
+    if re.search(r"(?i)ssh-2\.0-openssh", obs_blob) and not any("openssh" in s.lower() for s in observed_services):
+        m_ssh = re.search(r"(?i)(openssh[_\s][0-9.]+p\d+(?:\s+ubuntu[^\s,;\n]*)?)", obs_blob)
+        observed_services.append(m_ssh.group(1) if m_ssh else "OpenSSH")
+
+    # Determine if HTTP/HTTPS web service is actually live (not just a seed URL when recon proved ports closed/timeout)
+    web_explicitly_absent = bool(
+        re.search(r"(?i)(no\s+application[- ]layer\s+services\s+respond|no\s+web\s+service|no\s+http/https|http/https[^\n]{0,60}(?:timeout|refused|no\s+data)|ไม่พบบริการเว็บ|ไม่มีหน้าเว็บสาธารณะ)", obs_blob)
+    )
+    has_live_http = False
+    if not web_explicitly_absent:
+        if re.search(r"(?i)(http/[12]\.[01]\s+[2345]\d\d|server:\s*(?:nginx|apache|iis|werkzeug|express|cloudflare|gunicorn))", obs_blob):
+            has_live_http = True
+        elif any(isinstance(a, dict) and str(a.get("type") or "") == "endpoint" for a in (assets or [])):
+            has_live_http = True
+
+    uses_glibc_pam = bool(re.search(r"(?i)\b(ubuntu|debian)\b", obs_blob) and not re.search(r"(?i)\bmusl\s+libc\s+detected\b", obs_blob))
+    return {
+        "os_family": os_family,
+        "os_details": os_details[:4],
+        "observed_services": observed_services[:8],
+        "has_live_http": has_live_http,
+        "web_explicitly_absent": web_explicitly_absent,
+        "uses_glibc_pam": uses_glibc_pam,
+        "ssh_only": bool(observed_services and all("ssh" in s.lower() for s in observed_services) and web_explicitly_absent),
+    }
+
+
+def _check_cve_os_stack_compatibility(citem: dict[str, Any], target_profile: dict[str, Any]) -> tuple[bool, str]:
+    """Verify whether a CVE's OS/runtime preconditions are compatible with the observed target stack."""
+    desc = " ".join([
+        str(citem.get("summary") or ""),
+        str(citem.get("description") or ""),
+        str(citem.get("thai_summary") or ""),
+        " ".join(str(x) for x in (citem.get("matched_software") or [])),
+        " ".join(str(x) for x in (citem.get("affected_products") or [])),
+    ])
+    os_fam = str(target_profile.get("os_family") or "unknown")
+
+    # 1) Windows / IIS / ASP.NET CVE on a Linux host (e.g. CVE-2026-142748 NemesIIS on Ubuntu OpenSSH)
+    if os_fam == "linux" and _CVE_WINDOWS_STACK_RE.search(desc):
+        return False, "ไม่สอดคล้องกับระบบปฏิบัติการและซอฟต์แวร์เป้าหมาย (CVE กระทบ ASP.NET / .NET / IIS / Windows แต่เป้าหมายรัน Linux)"
+
+    # 2) Linux-only CVE on Windows host
+    if os_fam == "windows" and _CVE_LINUX_ONLY_RE.search(desc):
+        return False, "ไม่สอดคล้องกับระบบปฏิบัติการเป้าหมาย (CVE กระทบ Linux แต่เป้าหมายรัน Windows)"
+
+    # 3) Musl libc without PAM precondition on Ubuntu/Debian glibc+PAM host (e.g. CVE-2026-123158 SSHole)
+    if target_profile.get("uses_glibc_pam") and re.search(r"(?i)\bmusl\s+libc\b", desc):
+        return False, "ไม่เข้าเงื่อนไขสภาพแวดล้อม (CVE ต้องใช้ musl libc โดยไม่เปิด PAM เช่น Alpine Linux แต่เป้าหมายใช้ Ubuntu glibc ร่วมกับ PAM)"
+
+    # 4) Web/HTTP-only CVE when target has zero live web services
+    if target_profile.get("web_explicitly_absent") and not target_profile.get("has_live_http"):
+        if re.search(r"(?i)\b(asp\.net|iis|wordpress|drupal|joomla|apache\s+http\s+server|nginx|web\s+application)\b", desc):
+            return False, "ไม่พบบริการเว็บที่สอดคล้องกับช่องโหว่นี้บนเครื่องเป้าหมาย (ไม่พบบริการ HTTP/HTTPS ที่ตอบสนอง)"
+
+    return True, "OK"
+
+
+def _extract_target_behavior_mitre(
+    finding: dict[str, Any],
+    facts: list[dict[str, Any]],
+    target_profile: dict[str, Any],
+) -> list[dict[str, str]]:
+    """Extract target-side (adversary/host behavior ONLY) MITRE ATT&CK techniques with confidence & evidence."""
+    blob = "\n".join([
+        str(finding.get("name") or ""),
+        str(finding.get("summary") or ""),
+        str(finding.get("evidence") or ""),
+        str(finding.get("node_detail") or ""),
+    ] + [str(fc.get("full_detail") or fc.get("summary") or "") for fc in (facts or [])[:12]])
+    low = blob.lower()
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(tech: str, status: str, confidence: str, evidence: str) -> None:
+        code = tech.split()[0]
+        if code in seen:
+            return
+        seen.add(code)
+        items.append({
+            "technique": tech,
+            "side": "target_behavior",
+            "evidence_status": status,
+            "confidence": confidence,
+            "evidence": evidence,
+        })
+
+    if re.search(r"(?i)\b(hosting\s*=\s*true|vps|kaopu|light\s+node|virtual\s+private\s+server|cloud/vps|commercial\s+hosting)\b", blob):
+        _add("T1583.003 (Acquire Infrastructure: Virtual Private Server)", "confirmed", "สูง", "ข้อมูล RIR WHOIS/ASN ยืนยันว่า IP อยู่บนผู้ให้บริการ VPS เชิงพาณิชย์")
+    if re.search(r"(?i)\b(greynoise|noise\s*=\s*true|internet\s+scanning|active\s+scanning|masscan\s+from)\b", blob):
+        _add("T1595 (Active Scanning)", "confirmed", "ปานกลาง-สูง", "แหล่งข่าวกรองภายนอกรายงานกิจกรรมการสแกนอินเทอร์เน็ตจาก IP เป้าหมาย")
+    if re.search(r"(?i)(openssh|22/tcp|port\s*22\b|ssh-2\.0)", blob):
+        _add("T1021.004 (Remote Services: SSH)", "confirmed", "สูง", "ตรวจพบพอร์ต 22/tcp เปิดบริการ OpenSSH สำหรับเข้าถึงระยะไกล")
+    if re.search(r"(?i)\b(tarpit|throttle|firewall\s+filter|drops?\s+packets|whitelist|restrict(?:ed)?\s+by\s+source\s+ip)\b", blob):
+        _add("T1562.004 (Impair Defenses: Disable or Modify System Firewall)", "inconclusive", "ต่ำ-ปานกลาง", "พฤติกรรมตอบสนองพอร์ตเข้าข่ายจำกัดสิทธิ์/หน่วงการเชื่อมต่อ แต่ยังไม่มีหลักฐานคอนฟิกภายใน")
+    if re.search(r"(?i)\b(command-and-control|c2|beacon)\b", low):
+        _add("T1071 (Application Layer Protocol)", "inconclusive", "ต่ำ (สมมติฐาน)", "เป็นเพียงข้อสงสัยจากข้อมูลแจ้งเหตุ ยังไม่พบหลักฐาน beacon หรือ traffic จากฝั่งเหยื่อ")
+    return items
+
+
+def map_finding_standards(
+    finding: dict[str, Any],
+    tech_discoveries: Optional[list[dict[str, Any]]] = None,
+    *,
+    assessment_mode: str = "own_asset",
+    target_profile: Optional[dict[str, Any]] = None,
+    facts: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """Deterministically map a finding to CVE(s) + CWE + OWASP + MITRE ATT&CK with negation & ownership awareness."""
+    blob = "\n".join(
         str(finding.get(k) or "")
         for k in ("name", "vulnclass", "summary", "evidence", "report", "node_detail")
+        if str(finding.get(k) or "").strip()
     )
-    explicit_cves, _ = _extract_positive_cves(blob)
+    is_recon_attr = _is_recon_or_attribution_finding(finding)
+    is_weak_verdict = _has_weak_or_contradictory_verdict(finding)
+
+    # Filter out negative/absence clauses AND analyst-side proxy/middlebox clauses before taxonomy matching
+    positive_clauses: list[str] = []
+    analyst_artifact_clauses: list[str] = []
+    for cl in _split_clauses(blob):
+        if _ANALYST_ARTIFACT_CLAUSE_RE.search(cl):
+            analyst_artifact_clauses.append(cl)
+            continue
+        if _CLAUSE_NEGATION_RE.search(cl):
+            continue
+        positive_clauses.append(cl)
+    positive_blob = "\n".join(positive_clauses)
+
+    explicit_cves, rejected_cves = _extract_positive_cves(blob)
     explicit_cves = sorted(set(explicit_cves))
+    # Detect whether an explicit CVE in this finding is merely a threat-actor TTP / referral mention (not a host vuln)
+    threat_context_cves: list[str] = []
+    host_explicit_cves: list[str] = []
+    for cid in explicit_cves:
+        if is_recon_attr or assessment_mode == "attacker_infra":
+            # Check if this CVE is mentioned in attribution/referral/campaign context rather than exploited on target
+            m_pos = re.search(re.escape(cid), blob, re.IGNORECASE)
+            win = blob[max(0, m_pos.start() - 180):min(len(blob), m_pos.end() + 180)] if m_pos else blob[:400]
+            if _THREAT_CONTEXT_CVE_RE.search(win) or _THREAT_CONTEXT_CVE_RE.search(str(finding.get("vulnclass") or "") + " " + str(finding.get("name") or "")):
+                threat_context_cves.append(cid)
+                continue
+        host_explicit_cves.append(cid)
+
     matched_tech_cves: list[str] = []
     matched_software: list[str] = []
     for td in (tech_discoveries or []):
         prod = str(td.get("product") or "").lower()
         ver = str(td.get("version") or "").lower()
-        if prod and prod in blob.lower() and (not ver or ver in blob.lower()):
+        if prod and prod in positive_blob.lower() and (not ver or ver in positive_blob.lower()):
             matched_software.append(str(td.get("software") or ""))
             for cid in (td.get("cves") or []):
-                if cid not in explicit_cves and cid not in matched_tech_cves:
+                if cid not in host_explicit_cves and cid not in matched_tech_cves:
                     matched_tech_cves.append(cid)
 
-    all_cves = explicit_cves + matched_tech_cves
-    explicit_cwes = [c.upper() for c in CWE_RE.findall(blob)]
+    all_cves = host_explicit_cves + matched_tech_cves
+    explicit_cwes = [c.upper() for c in CWE_RE.findall(positive_blob)]
     cwes: list[str] = list(dict.fromkeys(explicit_cwes))
     owasp = ""
     mitre: list[str] = []
+    analyst_artifact_mitre: list[str] = []
+    mitre_detailed: list[dict[str, str]] = []
 
-    for pat, rule_cwes, rule_owasp, rule_mitre in _TAXONOMY_RULES:
-        if pat.search(blob):
-            for rc in rule_cwes:
-                if rc not in cwes:
-                    cwes.append(rc)
-            if not owasp:
-                owasp = rule_owasp
-            for rm in rule_mitre:
-                if rm not in mitre:
-                    mitre.append(rm)
+    if is_recon_attr or assessment_mode == "attacker_infra" or is_weak_verdict:
+        # Never fabricate web/crypto CWEs (CWE-16/295/319/506) or analyst-side MITRE (T1040/T1557) for recon/attribution!
+        cwes = []
+        owasp = ""
+        mitre_detailed = _extract_target_behavior_mitre(finding, facts or [], target_profile or {})
+        mitre = [m["technique"] for m in mitre_detailed if m.get("evidence_status") == "confirmed"]
+        if analyst_artifact_clauses:
+            analyst_artifact_mitre = ["T1040 (Network Sniffing — Analyst Proxy/Middlebox Artifact)", "T1557 (Adversary-in-the-Middle — Analyst Proxy/Middlebox Artifact)"]
+    else:
+        for pat, rule_cwes, rule_owasp, rule_mitre in _TAXONOMY_RULES:
+            if pat.search(positive_blob):
+                for rc in rule_cwes:
+                    if rc not in cwes:
+                        cwes.append(rc)
+                if not owasp:
+                    owasp = rule_owasp
+                for rm in rule_mitre:
+                    if analyst_artifact_clauses and any(rm.startswith(code) for code in _ANALYST_SIDE_MITRE_CODES):
+                        if rm not in analyst_artifact_mitre:
+                            analyst_artifact_mitre.append(rm)
+                        continue
+                    if rm not in mitre:
+                        mitre.append(rm)
 
-    if not cwes:
-        cwes = ["CWE-693"]
-    if not owasp:
-        owasp = "OWASP A05:2021 - Security Misconfiguration"
-    if not mitre:
-        mitre = ["T1190 (Exploit Public-Facing Application)"]
+        if not cwes:
+            cwes = ["CWE-693"]
+        if not owasp:
+            owasp = "OWASP A05:2021 - Security Misconfiguration"
+        if not mitre:
+            mitre = ["T1190 (Exploit Public-Facing Application)"]
+        mitre_detailed = [
+            {"technique": rm, "side": "target_behavior", "evidence_status": "confirmed", "confidence": "สูง", "evidence": "สอดคล้องกับหลักฐานข้อค้นพบที่ยืนยันแล้ว"}
+            for rm in mitre[:4]
+        ]
+
+    # Compute 4-state epistemological status for this finding
+    if is_weak_verdict:
+        f_ev_status = "inconclusive"
+    elif is_recon_attr:
+        f_ev_status = "inconclusive" if re.search(r"(?i)\b(unverified|suspected|inconclusive|possible|may\s+be)\b", blob) else "confirmed"
+    else:
+        f_ev_status = "confirmed"
 
     title = (
         str(finding.get("name") or "").strip()
@@ -2567,12 +3088,19 @@ def map_finding_standards(finding: dict[str, Any], tech_discoveries: Optional[li
         "severity": str(finding.get("severity") or "info").lower(),
         "vulnclass": str(finding.get("vulnclass") or ""),
         "triage_status": str(finding.get("triage_status") or "new"),
+        "is_recon_or_attribution": is_recon_attr,
+        "weak_verdict": is_weak_verdict,
+        "evidence_status": f_ev_status,
         "cves": all_cves,
-        "cve_source": "explicit" if explicit_cves else ("software_match" if matched_tech_cves else "custom_logic_no_cve"),
+        "threat_context_cves": threat_context_cves,
+        "rejected_cves": rejected_cves,
+        "cve_source": "explicit" if host_explicit_cves else ("software_match" if matched_tech_cves else ("threat_context_only" if threat_context_cves else "custom_logic_no_cve")),
         "matched_software": matched_software,
         "cwes": cwes[:4],
         "owasp": owasp,
-        "mitre_attack": mitre[:4],
+        "mitre_attack": mitre[:5],
+        "mitre_detailed": mitre_detailed[:6],
+        "analyst_artifact_mitre": analyst_artifact_mitre,
     }
 
 
@@ -2708,11 +3236,15 @@ def harvest_task_dossier(
     extra_notes: str = "",
     force_refresh: bool = False,
     ttl_sec: float = 25.0,
+    assessment_mode: str = "auto",
 ) -> dict[str, Any]:
     norm_tid = int(task_id or 0)
     norm_ws = (workspace_path or "").strip()
     norm_notes = (extra_notes or "").strip()
-    cache_key = (norm_tid, norm_ws, norm_notes)
+    norm_mode = str(assessment_mode or "auto").strip().lower()
+    if norm_mode not in ("auto", "attacker_infra", "webapp", "own_asset"):
+        norm_mode = "auto"
+    cache_key = (norm_tid, norm_ws, norm_notes, norm_mode)
     now_mono = time.monotonic()
 
     if not force_refresh and norm_tid > 0:
@@ -2720,14 +3252,14 @@ def harvest_task_dossier(
             cached_entry = _DOSSIER_MEM_CACHE.get(cache_key)
         if cached_entry and (now_mono - cached_entry[0]) <= ttl_sec:
             return cached_entry[1]
-        if not norm_ws and not norm_notes:
+        if not norm_ws and not norm_notes and norm_mode == "auto":
             disk_cache = REPORTS_OUT_DIR / f"task_{norm_tid}" / "_dossier_cache.json"
             if disk_cache.is_file():
                 try:
                     age = time.time() - disk_cache.stat().st_mtime
                     if age <= ttl_sec:
                         loaded = json.loads(disk_cache.read_text(encoding="utf-8"))
-                        if isinstance(loaded, dict) and loaded.get("task_id"):
+                        if isinstance(loaded, dict) and loaded.get("task_id") and loaded.get("assessment_mode"):
                             with _DOSSIER_CACHE_LOCK:
                                 _DOSSIER_MEM_CACHE[cache_key] = (now_mono, loaded)
                             return loaded
@@ -3024,16 +3556,62 @@ def harvest_task_dossier(
             val = str(fc.get(k) or "").strip()
             if val:
                 cve_lines.append(val)
-    if briefing.get("briefing_markdown"):
-        cve_lines.append(str(briefing["briefing_markdown"])[:4000])
+    # Strip cross-task pgvector playbook memory before scanning CVEs so past engagements never pollute this task!
+    clean_briefing_md = _strip_playbook_memory_section(str(briefing.get("briefing_markdown") or ""))
+    if clean_briefing_md:
+        cve_lines.append(clean_briefing_md[:4000])
     if extra_notes:
         cve_lines.append(str(extra_notes))
     cve_blob = "\n".join(cve_lines)
     software_cves, auto_filtered_cves = discover_software_cves(cve_blob, asset_techs)
 
-    # Map every active finding to CVE (if applicable) + CWE + OWASP Top 10 + MITRE ATT&CK + full Evidence/Reproduce details
+    # Fetch compliance checklist early so assessment_mode detection sees WSTG checklists
+    compliance_summary = None
+    try:
+        import compliance_templates as _ct
+        if resolved_tid > 0:
+            _cstate = _ct.get_task_checklist(resolved_tid)
+            if _cstate.get("mode") == "standard" and (_cstate.get("items") or []):
+                _citems = _cstate.get("items") or []
+                compliance_summary = {
+                    "template_id": _cstate.get("template_id"),
+                    "template_name": _cstate.get("template_name"),
+                    "progress": _cstate.get("progress"),
+                    "issues": [it for it in _citems if it.get("status") == "Issues"],
+                    "passed_count": sum(1 for it in _citems if it.get("status") == "Pass"),
+                    "na_count": sum(1 for it in _citems if it.get("status") == "N/A"),
+                }
+    except Exception:
+        compliance_summary = None
+
+    task_title_resolved = str(briefing.get("task_description") or briefing.get("task_title") or f"Assessment Task #{resolved_tid}")
+    task_target_resolved = str(briefing.get("target") or briefing.get("task_target") or "")
+    mode_info = _detect_assessment_mode(
+        briefing_md=clean_briefing_md,
+        task_title=task_title_resolved,
+        task_target=task_target_resolved,
+        goals=goals if isinstance(goals, list) else [],
+        assets=assets if isinstance(assets, list) else [],
+        findings=detailed_findings,
+        facts=expanded_facts,
+        workspace_files=(ws_snapshot.get("files") or []) if isinstance(ws_snapshot, dict) else [],
+        compliance_summary=compliance_summary,
+        override=norm_mode,
+    )
+    eff_assessment_mode = mode_info["assessment_mode"]
+    target_ownership = mode_info["target_ownership"]
+    target_profile = _build_target_stack_profile(
+        assets if isinstance(assets, list) else [],
+        expanded_facts,
+        detailed_findings,
+        software_cves,
+    )
+
+    # Map every active finding to CVE (if applicable) + CWE + OWASP Top 10 + MITRE ATT&CK + 4-state evidence status
     finding_mappings: list[dict[str, Any]] = []
     confirmed_cve_to_findings: dict[str, list[dict[str, Any]]] = {}
+    threat_context_cve_ids: set[str] = set()
+    analyst_artifact_mitre_all: list[str] = []
     pos_explicit_cves, neg_explicit_cves = _extract_positive_cves(cve_blob)
     discovered_cve_ids = list(pos_explicit_cves)
     auto_filtered_cves.extend(neg_explicit_cves)
@@ -3041,7 +3619,13 @@ def harvest_task_dossier(
         discovered_cve_ids.extend(sc.get("cves") or [])
 
     for mf in detailed_findings:
-        std = map_finding_standards(mf, software_cves)
+        std = map_finding_standards(
+            mf,
+            software_cves,
+            assessment_mode=eff_assessment_mode,
+            target_profile=target_profile,
+            facts=expanded_facts,
+        )
         f_blob = "\n".join(str(mf.get(k) or "") for k in ("name", "summary", "evidence", "report", "node_detail", "http_traffic"))
         f_assets, f_paths = _extract_assets_and_paths(f_blob, mf.get("asset_ids") if isinstance(mf.get("asset_ids"), list) else None)
         ev_raw = str(mf.get("evidence") or "").strip()
@@ -3053,35 +3637,61 @@ def harvest_task_dossier(
         if repro_m:
             repro_txt = repro_m.group(1).strip()[:1200]
         elif ev_raw:
-            repro_txt = f"ตรวจสอบจากหลักฐาน PoC ที่บันทึกไว้:\n{ev_raw[:900]}"
+            repro_txt = f"ตรวจสอบจากหลักฐานที่บันทึกไว้:\n{ev_raw[:900]}"
         else:
-            target_u = (f_assets[0]["url"] or f_assets[0]["label"]) if f_assets else (str(briefing.get("task_target") or "เป้าหมาย"))
+            target_u = (f_assets[0]["url"] or f_assets[0]["label"]) if f_assets else (task_target_resolved or "เป้าหมาย")
             path_u = f_paths[0] if f_paths else "/"
-            repro_txt = f"ทดสอบส่งคำขอไปยัง {target_u} ที่ path {path_u} เพื่อตรวจสอบพฤติกรรม {std['vulnclass'] or std['owasp']}"
+            repro_txt = f"ตรวจสอบเป้าหมาย {target_u} ({path_u}) ตามขอบเขต {std['vulnclass'] or std['owasp'] or 'recon'}"
 
         std["summary"] = str(mf.get("summary") or "").strip()
-        std["verification_status"] = str(mf.get("verification_status") or mf.get("state") or "recorded")
-        std["fix_group_subject"] = str(mf.get("fix_group_subject") or "")
+        std["verification_status"] = std.get("evidence_status") or str(mf.get("verification_status") or mf.get("state") or "inconclusive")
+        std["fix_group_subject"] = "" if eff_assessment_mode == "attacker_infra" else str(mf.get("fix_group_subject") or "")
         std["affected_assets"] = f_assets
         std["affected_paths"] = f_paths
         std["evidence_excerpt"] = (ev_raw or rpt_raw[:800] or "ไม่มีข้อความ PoC แนบแยก (ดูรายละเอียดใน Summary)")[:1400]
         std["http_traffic_excerpt"] = tr_raw[:1000] if tr_raw and tr_raw not in ("None", "{}") else ""
         std["reproduce_steps"] = repro_txt
 
+        mf["evidence_status"] = std.get("evidence_status") or "inconclusive"
         mf["mapped_cves"] = std["cves"]
         mf["mapped_cwes"] = std["cwes"]
         mf["mapped_owasp"] = std["owasp"]
         mf["mapped_mitre_attack"] = std["mitre_attack"]
+        mf["mapped_mitre_detailed"] = std.get("mitre_detailed") or []
         mf["cve_mapping_note"] = (
             ", ".join(std["cves"])
             if std["cves"]
-            else "N/A (Custom App Logic / Config — อ้างอิงรหัส CWE, OWASP และ MITRE ATT&CK)"
+            else (
+                "N/A (Attacker Infrastructure / Recon — ไม่ใช่ช่องโหว่เว็บที่ยืนยันบนเป้าหมาย)"
+                if (std.get("is_recon_or_attribution") or eff_assessment_mode == "attacker_infra")
+                else "N/A (Custom App Logic / Config — อ้างอิงรหัส CWE, OWASP และ MITRE ATT&CK)"
+            )
         )
         finding_mappings.append(std)
         discovered_cve_ids.extend(std["cves"])
-        for cid in std["cves"]:
-            if std["cve_source"] == "explicit":
+        for tcid in (std.get("threat_context_cves") or []):
+            threat_context_cve_ids.add(tcid)
+            discovered_cve_ids.append(tcid)
+        for am in (std.get("analyst_artifact_mitre") or []):
+            if am not in analyst_artifact_mitre_all:
+                analyst_artifact_mitre_all.append(am)
+        # Only non-recon, non-weak-verdict findings with real host proof may confirm a CVE!
+        if (
+            std["cve_source"] == "explicit"
+            and not std.get("is_recon_or_attribution")
+            and not std.get("weak_verdict")
+            and std.get("evidence_status") == "confirmed"
+        ):
+            for cid in std["cves"]:
                 confirmed_cve_to_findings.setdefault(cid, []).append(std)
+
+    # Also detect threat-context CVEs mentioned only in referral/briefing (e.g. "ใช้ช่องโหว่ NemesIIS โจมตีหน่วยงานอื่น")
+    for cid in list(discovered_cve_ids):
+        if cid not in confirmed_cve_to_findings and eff_assessment_mode == "attacker_infra":
+            m_pos = re.search(re.escape(cid), cve_blob, re.IGNORECASE)
+            win = cve_blob[max(0, m_pos.start() - 180):min(len(cve_blob), m_pos.end() + 180)] if m_pos else ""
+            if _THREAT_CONTEXT_CVE_RE.search(win):
+                threat_context_cve_ids.add(cid)
 
     cve_intel = enrich_cves(discovered_cve_ids, vex_by_cve=vex_by_cve)
 
@@ -3094,6 +3704,9 @@ def harvest_task_dossier(
             cve_to_softwares.setdefault(cid, []).append(sw_name)
             if sc.get("backport_suspected"):
                 cve_backport_flag[cid] = True
+
+    host_cve_intel: list[dict[str, Any]] = []
+    threat_context_cves: list[dict[str, Any]] = []
 
     for citem in cve_intel:
         cid = citem["cve"]
@@ -3116,7 +3729,6 @@ def harvest_task_dossier(
                 if p not in c_paths:
                     c_paths.append(p)
 
-        # Also trace from expanded_facts where either the CVE ID or the matched software (e.g. "WordPress 7.1.5") was observed
         for fc in expanded_facts:
             ftxt = str(fc.get("full_detail") or fc.get("summary") or "")
             matched_sw_in_fact = [
@@ -3124,7 +3736,6 @@ def harvest_task_dossier(
                 if sw.lower() in ftxt.lower() or (sw.split()[0].lower() in ftxt.lower() and sw.split()[-1].lower() in ftxt.lower())
             ]
             if cid.lower() in ftxt.lower() or matched_sw_in_fact:
-                # Extract ONLY the exact lines mentioning this specific CVE or Product+Version
                 rel_lines = [
                     ln.strip() for ln in ftxt.splitlines()
                     if cid.lower() in ln.lower()
@@ -3149,26 +3760,74 @@ def harvest_task_dossier(
                     "excerpt": excerpt[:600],
                 })
 
-        is_confirmed = len(linked_findings) > 0
-        citem["confirmation_status"] = "confirmed" if is_confirmed else "candidate"
         citem["matched_software"] = sw_list
-        citem["backport_suspected"] = bool(cve_backport_flag.get(cid)) and not is_confirmed
         citem["affected_assets"] = list(c_assets.values())[:6]
         citem["affected_paths"] = c_paths[:6]
         citem["source_refs"] = source_refs[:4]
+        citem["evidence_refs"] = [sr["title"] for sr in source_refs[:4]]
 
-        # Build clear, actionable Verify / Reproduce guide tailored to this exact host + CVE!
-        primary_host = (
-            (citem["affected_assets"][0].get("url") or f"https://{citem['affected_assets'][0].get('domain')}")
-            if citem["affected_assets"]
-            else (str(briefing.get("target") or briefing.get("task_target") or "https://target.example.com"))
-        ).rstrip("/")
+        os_ok, os_reason = _check_cve_os_stack_compatibility(citem, target_profile)
+        is_threat_ctx = (cid in threat_context_cve_ids) and not sw_list
+
+        # 4-State Epistemological Evaluation (confirmed | inconclusive | notobserved | notconfirmed)
+        if not os_ok:
+            ev_status = "notconfirmed"
+            ev_reason = os_reason
+            conf_status = "notconfirmed"
+        elif is_threat_ctx:
+            ev_status = "notobserved"
+            ev_reason = "กล่าวถึงเฉพาะในบริบทข้อสงสัย/TTP ที่ผู้โจมตีอาจใช้โจมตีเป้าหมายอื่น ไม่พบหลักฐานหรือบริการที่สอดคล้องบนเครื่องเป้าหมายนี้"
+            conf_status = "notobserved"
+        elif linked_findings and (sw_list or any(not lf.get("is_recon_or_attribution") for lf in linked_findings)):
+            ev_status = "confirmed"
+            ev_reason = "ยืนยันช่องโหว่จากหลักฐาน PoC และบริการที่ตรวจพบจริงบนเป้าหมาย (Confirmed)"
+            conf_status = "confirmed"
+        elif sw_list:
+            ev_status = "inconclusive"
+            ev_reason = f"ตรวจพบเวอร์ชันซอฟต์แวร์ {', '.join(sw_list)} ที่อาจเข้าข่าย แต่ยังไม่มีหลักฐานการทดสอบยืนยันช่องโหว่จริง"
+            conf_status = "candidate"
+        else:
+            ev_status = "notobserved"
+            ev_reason = "ไม่มีซอฟต์แวร์หรือหลักฐานที่ยืนยันว่าช่องโหว่นี้มีอยู่บนเครื่องเป้าหมาย"
+            conf_status = "notobserved"
+
+        citem["evidence_status"] = ev_status
+        citem["evidence_reason"] = ev_reason
+        citem["confirmation_status"] = conf_status
+        citem["cve_role"] = "threat_context_ttp" if is_threat_ctx else "host_vulnerability"
+        citem["backport_suspected"] = bool(cve_backport_flag.get(cid)) and ev_status != "confirmed"
+
+        # Fix primary_host safely (NEVER emit bare "https:" when asset has only ip!)
+        first_a = citem["affected_assets"][0] if citem["affected_assets"] else {}
+        if first_a.get("url"):
+            primary_host = str(first_a["url"]).rstrip("/")
+        elif first_a.get("domain"):
+            primary_host = f"https://{first_a['domain']}".rstrip("/")
+        elif first_a.get("ip"):
+            primary_host = str(first_a["ip"]).strip()
+        elif first_a.get("label"):
+            primary_host = str(first_a["label"]).strip()
+        else:
+            primary_host = (task_target_resolved or "target").rstrip("/")
         primary_path = citem["affected_paths"][0] if citem["affected_paths"] else "/"
         desc_en = str(citem.get("summary") or "")
+        is_ssh_sw = any("ssh" in s.lower() for s in sw_list) or target_profile.get("ssh_only")
 
-        if is_confirmed and linked_findings[0].get("reproduce_steps"):
+        if ev_status == "confirmed" and linked_findings and linked_findings[0].get("reproduce_steps"):
             citem["reproduce_steps"] = linked_findings[0]["reproduce_steps"]
-            citem["verification_note"] = "ยืนยันช่องโหว่นี้จาก Finding ในภารกิจแล้ว (Confirmed)"
+            citem["verification_note"] = ev_reason
+        elif not os_ok or is_threat_ctx:
+            citem["verification_note"] = ev_reason
+            citem["reproduce_steps"] = f"ไม่แนะนำให้ทดสอบโจมตีช่องโหว่นี้บน {primary_host} เนื่องจาก: {ev_reason}"
+        elif is_ssh_sw:
+            citem["verification_note"] = (
+                f"Candidate CVE (สถานะ: {ev_status}) จากซอฟต์แวร์ {', '.join(sw_list) or 'OpenSSH'} บน {primary_host} — "
+                "ต้องตรวจสอบ distro backport / precondition (เช่น glibc vs musl, PAM) ก่อนยืนยันผล"
+            )
+            citem["reproduce_steps"] = (
+                f"1. ตรวจสอบแบนเนอร์ SSH แบบไม่รุกราน: `ssh-keyscan -T 5 -p 22 {primary_host}`\n"
+                f"2. เทียบเคียงเงื่อนไขช่องโหว่ {cid} กับแพ็กเกจ/USN ของระบบปฏิบัติการที่รันจริง"
+            )
         else:
             plug_m = re.search(r"(?i)^The\s+(.+?)\s+plugin\s+for\s+WordPress", desc_en)
             if plug_m:
@@ -3194,6 +3853,25 @@ def harvest_task_dossier(
                     f"1. ตรวจสอบแบนเนอร์/เวอร์ชันบนเป้าหมาย: `curl -skI \"{primary_host}{primary_path}\"`\n"
                     f"2. เทียบเคียงเงื่อนไขช่องโหว่ {cid} ({citem.get('vector') or citem.get('cwe') or 'NVD'}) กับฟีเจอร์ที่เปิดใช้งานจริงบน {primary_host}"
                 )
+
+        if is_threat_ctx or ev_status == "notconfirmed":
+            if is_threat_ctx:
+                threat_context_cves.append(citem)
+            auto_filtered_cves.append({
+                "cve": cid,
+                "software": ", ".join(sw_list) or ("Threat Context TTP" if is_threat_ctx else "OS/Stack Mismatch"),
+                "reason": f"{ev_status.upper()}: {ev_reason}",
+                "cvss": citem.get("cvss"),
+                "summary": citem.get("summary") or "",
+                "evidence_status": ev_status,
+            })
+            if not is_threat_ctx:
+                # Keep OS-mismatched / precondition-unmet CVEs out of active host CVE table unless explicitly inspected
+                continue
+        else:
+            host_cve_intel.append(citem)
+
+    cve_intel = host_cve_intel
 
     # Prepare structured Recon Facts summary for the Report Tab Explorer
     recon_facts_view: list[dict[str, Any]] = []
@@ -3242,15 +3920,77 @@ def harvest_task_dossier(
         seen_filt.add(fkey)
         filtered_cves.append(fc_item)
 
-    all_cwes = sorted({c for fm in finding_mappings for c in (fm.get("cwes") or [])} | {str(c.get("cwe")) for c in cve_intel if c.get("cwe")})
-    all_owasp = sorted({str(fm.get("owasp")) for fm in finding_mappings if fm.get("owasp")})
-    all_mitre = sorted({m for fm in finding_mappings for m in (fm.get("mitre_attack") or [])} | {m for c in cve_intel for m in (c.get("mitre_techniques") or [])})
+    # Filter/adapt FixGroups by target ownership so external attacker infrastructure NEVER receives "Upgrade / Patch" recommendations!
+    raw_fix_groups = fix_groups if isinstance(fix_groups, list) else []
+    eff_fix_groups: list[dict[str, Any]] = []
+    if eff_assessment_mode == "attacker_infra":
+        eff_fix_groups = [
+            {
+                "fix_group_key": "def:egress-block",
+                "type": "DefenderContainment",
+                "owner": "external",
+                "subject": f"ปิดกั้นการเชื่อมต่อขาออก (Egress Block) ไปยัง {task_target_resolved or 'เป้าหมายภายนอก'} ที่ Firewall / Proxy / DNS",
+                "remediation_hint": "บล็อก IP/IOC ภายนอกที่จุดออกอินเทอร์เน็ตขององค์กรและคู่ภาคี พร้อมเปิดแจ้งเตือนเมื่อมีการพยายามเชื่อมต่อ",
+            },
+            {
+                "fix_group_key": "def:retrospective-hunt",
+                "type": "DefenderHunt",
+                "owner": "external",
+                "subject": f"ตรวจค้นย้อนหลังฝั่งเหยื่อ (NetFlow / Firewall Log / EDR / PCAP) เพื่อหาการสื่อสารกับ {task_target_resolved or 'เป้าหมายภายนอก'}",
+                "remediation_hint": "หลักฐานยืนยันสถานะ C2 อยู่ที่ log ฝั่งเครือข่ายภายใน/เหยื่อ (ไม่ใช่การเข้าไปแก้เครื่องผู้โจมตี)",
+            },
+            {
+                "fix_group_key": "def:external-coord",
+                "type": "ExternalCoordination",
+                "owner": "external",
+                "subject": "ประสานผู้ให้บริการโฮสติ้ง/ASN (Abuse Takedown) และแชร์ตัวบ่งชี้ภายใต้ชั้นความลับ TLP:AMBER",
+                "remediation_hint": "เก็บ SSH host key (`ssh-keyscan`) เพื่อเชื่อมโยงโครงสร้างพื้นฐานที่เกี่ยวข้อง และแจ้งผู้ให้บริการโฮสต์ตรวจสอบการละเมิดข้อกำหนด",
+            },
+        ]
+    else:
+        filtered_cve_ids = {str(fc.get("cve") or "").upper() for fc in filtered_cves}
+        for fg in raw_fix_groups:
+            if not isinstance(fg, dict):
+                continue
+            if fg.get("owner") == "external" or fg.get("type") == "ExternalThreatInfra":
+                continue
+            fg_cves = [str(c).upper() for c in (fg.get("cves") or [])]
+            if fg.get("type") == "OpenSourceLib" and fg_cves and all(c in filtered_cve_ids for c in fg_cves):
+                continue
+            eff_fix_groups.append(fg)
+
+    all_cwes = sorted(
+        {c for fm in finding_mappings if fm.get("evidence_status") == "confirmed" for c in (fm.get("cwes") or [])}
+        | {str(c.get("cwe")) for c in cve_intel if c.get("cwe") and c.get("evidence_status") == "confirmed"}
+    )
+    all_owasp = sorted({str(fm.get("owasp")) for fm in finding_mappings if fm.get("owasp") and fm.get("evidence_status") == "confirmed"})
+    all_mitre = sorted(
+        {m for fm in finding_mappings for m in (fm.get("mitre_attack") or [])}
+        | {m for c in cve_intel if c.get("evidence_status") == "confirmed" for m in (c.get("mitre_techniques") or [])}
+    )
+    all_mitre_detailed: list[dict[str, str]] = []
+    seen_md: set[str] = set()
+    for fm in finding_mappings:
+        for md in (fm.get("mitre_detailed") or []):
+            tkey = str(md.get("technique") or "")
+            if tkey and tkey not in seen_md:
+                seen_md.add(tkey)
+                all_mitre_detailed.append(md)
+
     standards_mapping = {
+        "assessment_mode": eff_assessment_mode,
+        "assessment_mode_source": mode_info["assessment_mode_source"],
+        "assessment_mode_reason": mode_info["assessment_mode_reason"],
+        "target_ownership": target_ownership,
+        "target_stack_profile": target_profile,
         "active_finding_count": len(finding_mappings),
         "suppressed_noise_count": len(suppressed_noise),
         "cve_count": len(cve_intel),
-        "confirmed_cve_count": sum(1 for c in cve_intel if c.get("confirmation_status") == "confirmed"),
-        "candidate_cve_count": sum(1 for c in cve_intel if c.get("confirmation_status") == "candidate"),
+        "confirmed_cve_count": sum(1 for c in cve_intel if c.get("evidence_status") == "confirmed"),
+        "candidate_cve_count": sum(1 for c in cve_intel if c.get("evidence_status") == "inconclusive"),
+        "notobserved_cve_count": sum(1 for c in cve_intel if c.get("evidence_status") == "notobserved"),
+        "notconfirmed_cve_count": sum(1 for c in filtered_cves if c.get("evidence_status") == "notconfirmed"),
+        "threat_context_cves": threat_context_cves,
         "filtered_cve_count": len(filtered_cves),
         "filtered_cves": filtered_cves[:30],
         "kev_count": sum(1 for c in cve_intel if c.get("in_cisa_kev")),
@@ -3260,6 +4000,8 @@ def harvest_task_dossier(
         "cwes": all_cwes,
         "owasp_categories": all_owasp,
         "mitre_techniques": all_mitre,
+        "mitre_detailed": all_mitre_detailed,
+        "analyst_artifact_mitre": analyst_artifact_mitre_all,
         "asset_counts": asset_counts,
         "quality_gate": quality_gate,
         "software_cves": software_cves,
@@ -3268,40 +4010,29 @@ def harvest_task_dossier(
         "recon_facts": recon_facts_view,
     }
 
-    compliance_summary = None
-    try:
-        import compliance_templates as _ct
-        if resolved_tid > 0:
-            _cstate = _ct.get_task_checklist(resolved_tid)
-            if _cstate.get("mode") == "standard" and (_cstate.get("items") or []):
-                _citems = _cstate.get("items") or []
-                compliance_summary = {
-                    "template_id": _cstate.get("template_id"),
-                    "template_name": _cstate.get("template_name"),
-                    "progress": _cstate.get("progress"),
-                    "issues": [it for it in _citems if it.get("status") == "Issues"],
-                    "passed_count": sum(1 for it in _citems if it.get("status") == "Pass"),
-                    "na_count": sum(1 for it in _citems if it.get("status") == "N/A"),
-                }
-    except Exception:
-        compliance_summary = None
-
     result_dossier = {
         "task_id": resolved_tid,
-        "task_title": str(briefing.get("task_description") or briefing.get("task_title") or f"Assessment Task #{resolved_tid}"),
-        "task_target": str(briefing.get("target") or briefing.get("task_target") or ""),
+        "task_title": task_title_resolved,
+        "task_target": task_target_resolved,
         "task_state": str(briefing.get("task_status") or briefing.get("task_state") or ""),
+        "assessment_mode": eff_assessment_mode,
+        "assessment_mode_source": mode_info["assessment_mode_source"],
+        "assessment_mode_reason": mode_info["assessment_mode_reason"],
+        "target_ownership": target_ownership,
+        "target_stack_profile": target_profile,
         "workspace_path": resolved_ws,
         "explicit_workspace_path": bool((workspace_path or "").strip()),
-        "briefing_markdown": str(briefing.get("briefing_markdown") or "")[:6000],
+        "briefing_markdown": clean_briefing_md[:6000],
         "goals": goals if isinstance(goals, list) else [],
         "assets": assets if isinstance(assets, list) else [],
         "findings": detailed_findings,
         "suppressed_noise": suppressed_noise,
         "correlation": correlation,
-        "fix_groups": fix_groups if isinstance(fix_groups, list) else [],
+        "fix_groups": eff_fix_groups,
         "quality_gate": quality_gate,
         "cve_intel": cve_intel,
+        "threat_context_cves": threat_context_cves,
+        "filtered_cves": filtered_cves[:30],
         "software_cves": software_cves,
         "standards_mapping": standards_mapping,
         "compliance_checklist": compliance_summary,
@@ -3317,8 +4048,8 @@ def harvest_task_dossier(
         with _DOSSIER_CACHE_LOCK:
             _DOSSIER_MEM_CACHE[cache_key] = (time.monotonic(), result_dossier)
             if resolved_tid != norm_tid:
-                _DOSSIER_MEM_CACHE[(resolved_tid, norm_ws, norm_notes)] = (time.monotonic(), result_dossier)
-        if not norm_ws and not norm_notes:
+                _DOSSIER_MEM_CACHE[(resolved_tid, norm_ws, norm_notes, norm_mode)] = (time.monotonic(), result_dossier)
+        if not norm_ws and not norm_notes and norm_mode == "auto":
             try:
                 tdir = REPORTS_OUT_DIR / f"task_{resolved_tid}"
                 tdir.mkdir(parents=True, exist_ok=True)
@@ -3342,14 +4073,17 @@ def get_task_standards_mapping(task_id: int, force_refresh: bool = False) -> dic
         "task_id": dossier.get("task_id") or task_id,
         "task_title": dossier.get("task_title") or "",
         "task_target": dossier.get("task_target") or "",
+        "assessment_mode": dossier.get("assessment_mode") or "own_asset",
+        "target_ownership": dossier.get("target_ownership") or "own",
         **sm,
     }
 
 
 def _strip_internal_briefing_lines(text: str) -> str:
-    """Remove internal platform banners/IDs from briefing context before feeding to report-writing LLM."""
+    """Remove internal platform banners/IDs and cross-task playbook memory from briefing context before feeding to report-writing LLM."""
+    cleaned = _strip_playbook_memory_section(text)
     lines = []
-    for ln in str(text or "").splitlines():
+    for ln in cleaned.splitlines():
         if re.match(r"^\s*\[ACTIVE SHARED ARTEX WORKSPACE CONTEXT\]", ln, re.IGNORECASE):
             continue
         if re.match(r"^\s*-\s*Active Mission:\s*ARTEX\b", ln, re.IGNORECASE):
@@ -3361,8 +4095,19 @@ def _strip_internal_briefing_lines(text: str) -> str:
 
 def _format_dossier_for_prompt(dossier: dict[str, Any]) -> str:
     target_val = dossier.get("task_target") or "(ตามไฟล์/โฟลเดอร์ที่แนบ)"
+    amode = str(dossier.get("assessment_mode") or "own_asset")
+    ownership = str(dossier.get("target_ownership") or "own")
+    tstack = dossier.get("target_stack_profile") or {}
+    mode_label = (
+        "Attacker Infrastructure Assessment (เชิงรับ ไม่มีการโจมตีกลับ — เครื่องเป้าหมายเป็นโครงสร้างพื้นฐานภายนอก ไม่ใช่ทรัพย์สินขององค์กร ห้ามแนะนำให้แพตช์หรือแก้คอนฟิกบนเครื่องเป้าหมาย!)"
+        if amode == "attacker_infra"
+        else ("Web Application / API Security Assessment (Own Asset)" if amode == "webapp" else "Own Asset / Internal Evidence Assessment")
+    )
     parts = [
         f"Primary Assessment Target: {target_val}",
+        f"Assessment Mode: {amode} ({mode_label})",
+        f"Target Ownership: {ownership}",
+        f"Observed Target OS / Stack Profile: {json.dumps(tstack, ensure_ascii=False)}",
         f"Assessment Context / Subject: {re.sub(r'\\bARTEX\\s+Task\\s*#\\d+\\b', '', str(dossier.get('task_title') or target_val), flags=re.IGNORECASE).strip()}",
     ]
     if dossier.get("workspace_path"):
@@ -3383,6 +4128,11 @@ def _format_dossier_for_prompt(dossier: dict[str, Any]) -> str:
             )
     elif dossier.get("evidence_images"):
         parts.append(f"Available Evidence Screenshots in evidence/: {', '.join(dossier['evidence_images'])}")
+    else:
+        parts.append(
+            "=== EVIDENCE SCREENSHOTS: NONE (0 files) ===\n"
+            "ภารกิจนี้ไม่มีไฟล์ภาพหน้าจอหลักฐาน ห้ามสร้าง block `pull_image` หรือ `placeholder` และห้ามเขียนว่า '[ พื้นที่สำหรับแนบภาพหน้าจอ ]' เด็ดขาด ให้ใช้ `code_card` หรือ `table` แสดงหลักฐาน CLI/แบนเนอร์แทน"
+        )
 
     if dossier.get("quality_gate"):
         qg_clean = json.dumps(dossier["quality_gate"], ensure_ascii=False, indent=2)[:1800]
@@ -3393,10 +4143,30 @@ def _format_dossier_for_prompt(dossier: dict[str, Any]) -> str:
         parts.append("\n=== CROSS-RUN ISSUE CORRELATION DELTA (NEW / OPEN / REOPENED / FIXED / NOISE) ===\n" + json.dumps(dossier["correlation"], ensure_ascii=False, indent=2))
 
     if dossier.get("fix_groups"):
-        parts.append("\n=== ROOT-CAUSE FIXGROUPS (แก้ 1 จุด ปิดได้หลายช่องโหว่ — ต้องระบุในส่วนแผนแก้ไข) ===\n" + json.dumps(dossier["fix_groups"][:15], ensure_ascii=False, indent=2)[:4000])
+        fg_hdr = (
+            "\n=== DEFENDER-OWNED REMEDIATION ACTIONS (สำหรับโครงสร้างพื้นฐานผู้โจมตี — ดำเนินการฝั่งองค์กร/เครือข่ายเราเท่านั้น ห้ามแนะนำให้แพตช์เครื่องเป้าหมาย!) ===\n"
+            if amode == "attacker_infra"
+            else "\n=== ROOT-CAUSE FIXGROUPS (แก้ 1 จุด ปิดได้หลายช่องโหว่ — ต้องระบุในส่วนแผนแก้ไข) ===\n"
+        )
+        parts.append(fg_hdr + json.dumps(dossier["fix_groups"][:15], ensure_ascii=False, indent=2)[:4000])
 
     if dossier.get("cve_intel"):
-        parts.append("\n=== CVE / EPSS / CISA KEV / CVSS / MITRE RISK INTELLIGENCE (บังคับแสดงรหัส CVE, CVSS, EPSS%, สถานะ KEV และ VEX ในตารางและหัวข้อช่องโหว่) ===\n" + json.dumps(dossier["cve_intel"], ensure_ascii=False, indent=2)[:4500])
+        parts.append(
+            "\n=== HOST CVE INTELLIGENCE (แยกตามสถานะหลักฐาน 4 ระดับ: confirmed / inconclusive / notobserved / notconfirmed — ห้ามยกระดับ candidate หรือ inconclusive เป็น 'ยืนยันแล้ว'!) ===\n"
+            + json.dumps(dossier["cve_intel"], ensure_ascii=False, indent=2)[:4500]
+        )
+
+    if dossier.get("threat_context_cves"):
+        parts.append(
+            "\n=== THREAT CONTEXT / ATTACKER TTP CVEs (ไม่ใช่ช่องโหว่บนเครื่องเป้าหมาย! เป็นเพียงช่องโหว่ที่ผู้โจมตีอาจใช้โจมตีเหยื่ออื่นตามข้อมูลแจ้งเหตุ — ห้ามใส่ในตารางช่องโหว่ของเป้าหมายและห้ามแนะนำให้แพตช์บน IP เป้าหมาย!) ===\n"
+            + json.dumps(dossier["threat_context_cves"], ensure_ascii=False, indent=2)[:2500]
+        )
+
+    if dossier.get("filtered_cves"):
+        parts.append(
+            "\n=== DISPROVEN / OS-MISMATCH / ALREADY-FIXED CVEs (สถานะ notconfirmed — ห้ามระบุว่ายืนยันแล้วหรือโจมตีได้บนเป้าหมายนี้) ===\n"
+            + json.dumps(dossier["filtered_cves"][:12], ensure_ascii=False, indent=2)[:2500]
+        )
 
     if dossier.get("compliance_checklist"):
         cc = dossier["compliance_checklist"]
@@ -3417,8 +4187,18 @@ def _format_dossier_for_prompt(dossier: dict[str, Any]) -> str:
     sm = dossier.get("standards_mapping") or {}
     if sm.get("findings"):
         parts.append(
-            "\n=== MANDATORY VULNERABILITY STANDARDS MAPPING PER FINDING (บังคับระบุรหัส CVE หรือ CWE + OWASP Top 10 + MITRE ATT&CK ของทุกข้อค้นพบในรายงาน ห้ามเว้นว่าง) ===\n"
+            "\n=== VULNERABILITY STANDARDS & TARGET-BEHAVIOR MITRE MAPPING (ใส่เฉพาะรหัส CVE/CWE/OWASP/MITRE ที่มีสถานะ confirmed และเป็นพฤติกรรมของเป้าหมายจริงเท่านั้น ห้ามใส่ T1040/T1557 จาก proxy ฝั่งผู้วิเคราะห์ และหากไม่มีช่องโหว่ที่ยืนยันได้ให้ระบุว่า 'ไม่พบช่องโหว่ที่ยืนยันได้') ===\n"
             + json.dumps(sm["findings"], ensure_ascii=False, indent=2)[:4500]
+        )
+    if sm.get("mitre_detailed"):
+        parts.append(
+            "\n=== TARGET-BEHAVIOR MITRE ATT&CK MATRIX (เฉพาะพฤติกรรมของเป้าหมายพร้อมระดับความเชื่อมั่นและหลักฐาน) ===\n"
+            + json.dumps(sm["mitre_detailed"], ensure_ascii=False, indent=2)[:2500]
+        )
+    if sm.get("analyst_artifact_mitre"):
+        parts.append(
+            "\n=== ANALYST-SIDE MEASUREMENT ARTIFACTS (ห้ามนำไปใส่เป็น MITRE ATT&CK หรือความเสี่ยงของเป้าหมาย! ให้ระบุเฉพาะในหัวข้อข้อจำกัดของการวิเคราะห์) ===\n"
+            + json.dumps(sm["analyst_artifact_mitre"], ensure_ascii=False)
         )
 
     if dossier.get("suppressed_noise"):
@@ -3727,13 +4507,26 @@ _KNOWN_CJK_REPLACEMENTS = {
     "ファイร์วอลล์": "ไฟร์วอลล์",
     "หลาย意图": "หลายวัตถุประสงค์",
     "意图": "วัตถุประสงค์",
+    "候选": "Candidate",
+    "确认": "ยืนยันแล้ว",
+    "漏洞": "ช่องโหว่",
+    "主机": "โฮสต์",
+    "端口": "พอร์ต",
+    "攻击者": "ผู้โจมตี",
+    "服务器": "เซิร์ฟเวอร์",
+    "防火墙": "ไฟร์วอลล์",
+    "证据": "หลักฐาน",
+    "可能": "อาจเป็นไปได้",
     "喜羊羊控制台": "Xiyangyang Console [zh-CN]",
     "喜羊羊": "Xiyangyang",
     "OSiint": "OSINT",
     "Osiint": "OSINT",
+    "OpenSSW": "OpenSSH",
+    "อักษรภาษาต่างประเทศ": "",
 }
-# Detect stray CJK/Katakana characters directly glued next to Thai characters (token leak), while preserving quoted/standalone tool names like '喜羊羊'
+# Detect stray CJK/Katakana characters directly glued next to Thai characters OR standalone CJK runs
 _THAI_GLUED_CJK_RE = re.compile(r"(?<=[\u0e00-\u0e7f])[\u3040-\u30ff\u4e00-\u9fff]+|[\u3040-\u30ff\u4e00-\u9fff]+(?=[\u0e00-\u0e7f])")
+_STRAY_CJK_RUN_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+")
 _INTERNAL_JARGON_PATTERNS = [
     (re.compile(r"ภายใต้ภารกิจ\s*ARTEX\s*Task\s*#\d+", re.IGNORECASE), "ตามการแจ้งเหตุและขอบเขตการตรวจสอบ"),
     (re.compile(r"\s*\(\s*ARTEX(?:\s+Task\s*#\d+)?\s*\)", re.IGNORECASE), ""),
@@ -3850,6 +4643,9 @@ def _sanitize_block_text(val: str, redact_mode: Optional[str] = None) -> str:
         s = _PROSE_TOKEN_RE.sub(lambda mt: _mask_secret_value(mt.group(1), mode=m), s)
     s = _BAD_FIVE_OCTET_CIDR_RE.sub(r"\1", s)
     s = _THAI_GLUED_CJK_RE.sub("", s)
+    if _STRAY_CJK_RUN_RE.search(s):
+        s = _STRAY_CJK_RUN_RE.sub("", s)
+    s = re.sub(r"\bCVE\s+ผู้สมัคร\b", "Candidate CVE", s)
     s = re.sub(r"  +", " ", s).strip()
     return s
 
@@ -4176,11 +4972,23 @@ def _validate_section_blocks(
     return issues
 
 
-def _build_section_system_prompt(style_rules: list[str], style_profile: str = "modern", redact_mode: str = "partial") -> str:
+def _build_section_system_prompt(
+    style_rules: list[str],
+    style_profile: str = "modern",
+    redact_mode: str = "partial",
+    has_credentials: bool = True,
+    assessment_mode: str = "own_asset",
+) -> str:
     rules_txt = "\n".join(f"- {r}" for r in style_rules)
     today_th = thai_buddhist_date().replace("วันที่จัดทำรายงาน ", "")
     rmode = str(redact_mode or "partial").strip().lower()
-    if rmode == "full":
+    if not has_credentials:
+        redact_rule = (
+            "นโยบายข้อมูลลับ: ภารกิจนี้ไม่พบข้อมูลรหัสผ่าน โทเค็น หรือ credential ใดๆ ในหลักฐาน — "
+            "ห้ามเขียนข้อความว่า 'ปกปิดค่า credential บางส่วน (Partial Redaction) เพื่อใช้ยืนยันการเปลี่ยนรหัสผ่าน' "
+            "หรือกล่าวถึงการเปลี่ยนรหัสผ่านในหัวข้อที่ 1 และหมายเหตุท้ายรายงาน ให้ระบุเฉพาะชั้นความลับ TLP:AMBER และขอบเขตข้อมูลจริงเท่านั้น"
+        )
+    elif rmode == "full":
         redact_rule = (
             "นโยบายการปกปิดข้อมูลลับ (redact_mode=full): ปกปิดรหัสผ่าน/Token/API Key จริงทั้งหมดเป็น ******** เสมอ "
             "และระบุในหัวข้อที่ 1 และหมายเหตุว่า 'ปกปิดค่า credential จริงทั้งหมดเป็น ********'"
@@ -4195,13 +5003,22 @@ def _build_section_system_prompt(style_rules: list[str], style_profile: str = "m
             "นโยบายการปกปิดข้อมูลลับ (redact_mode=partial - ค่าเริ่มต้น): ปกปิดรหัสผ่าน/Token บางส่วนโดยแสดงเฉพาะอักขระหัวท้าย (เช่น Ae****23, glpat-ab****34) "
             "เพื่อให้ผู้ดูแลระบบยืนยันชุดรหัสผ่านที่รั่วไหลได้โดยไม่เปิดเผยค่าเต็ม และระบุในหัวข้อที่ 1 และหมายเหตุว่า 'ปกปิดค่า credential บางส่วน (Partial Redaction) เพื่อใช้ยืนยันการเปลี่ยนรหัสผ่าน'"
         )
+    attacker_infra_extra = ""
+    if str(assessment_mode or "").lower() == "attacker_infra":
+        attacker_infra_extra = (
+            "\n- โหมดงาน Attacker Infrastructure Assessment (เชิงรับ — เครื่องเป้าหมายเป็นโครงสร้างพื้นฐานภายนอก ไม่ใช่เครื่องขององค์กร):\n"
+            "  * ใช้เกณฑ์สถานะหลักฐาน 4 ระดับอย่างเคร่งครัด: confirmed / inconclusive / notobserved / notconfirmed (ห้ามตีขลุมข้อสงสัยเป็น 'ยืนยันแล้ว')\n"
+            "  * ห้ามแนะนำให้แพตช์ อัปเกรดไลบรารี หรือปิดพอร์ตบนเซิร์ฟเวอร์เป้าหมายเด็ดขาด! แนะนำเฉพาะมาตรการฝั่งองค์กรผู้ป้องกัน (Block Egress, ตรวจ NetFlow/EDR/PCAP, ssh-keyscan pivot, แจ้ง Abuse ไปยัง ISP/Hosting)\n"
+            "  * ห้ามใส่ CVE ที่ไม่ตรงกับ OS/บริการของเป้าหมาย (เช่น ASP.NET/IIS บน Linux) หรือ MITRE ATT&CK ที่เกิดจาก proxy/middlebox ฝั่งผู้วิเคราะห์ (เช่น T1040/T1557) เป็นความเสี่ยงของเป้าหมาย\n"
+            "  * ใส่คำเตือนเชิงนโยบายว่ายังไม่ควรระบุต่อสาธารณะว่า IP นี้เป็น C2 หากยังไม่มีหลักฐานจากฝั่งเหยื่อยืนยัน\n"
+        )
     if str(style_profile or "").lower() == "ncsa_amber":
         return (
             "คุณคือเจ้าหน้าที่วิเคราะห์ความมั่นคงปลอดภัยไซเบอร์อาวุโส สังกัด ฝ่ายปฏิบัติการทางไซเบอร์ สำนักปฏิบัติการ (สกมช. / NCSA)\n"
             "หน้าที่ของคุณคือเขียนเนื้อหารายงานทางการระดับชั้นความลับ [TLP:AMBER] ตามมาตรฐาน ncsa-tlp-report.skill ให้ครบถ้วน แม่นยำ สละสลวย และตรวจสอบย้อนกลับหลักฐานได้จริง 100%\n\n"
             "กติกาเหล็กของรายงาน NCSA TLP:AMBER (อิง Baseline มาตรฐาน สกมช.):\n"
             f"{rules_txt}\n"
-            f"- {redact_rule}\n"
+            f"- {redact_rule}{attacker_infra_extra}\n"
             "- โครงสร้างรายงานมีเพียง 3 หัวข้อหลักเท่านั้น (1. ขอบเขตและลักษณะการตรวจสอบ, 2. ผลการตรวจสอบ, 3. บทสรุปและแนวทางแก้ไข) ห้ามสร้างหัวข้อหลักข้อ 4 หรือภาคผนวกแยกนอกหัวข้อที่ 2\n"
             "- สำนวนภาษาไทย-อังกฤษแบบนักวิเคราะห์ SOC ตัวจริง: ใช้ศัพท์เทคนิคมาตรฐานภาษาอังกฤษตรงๆ ในประโยคไทยได้อย่างเป็นธรรมชาติโดยไม่ต้องแปลไทยแข็งทื่อและไม่ใส่วงเล็บภาษาอังกฤษซ้ำซ้อน เช่น ใช้ 'Script' (แทน 'สคริปต์'), 'Lateral Movement', 'Cloud', 'Security Headers', 'Port', 'Host', 'thread', 'log', 'Passive Reconnaissance', 'OSINT', 'Command-and-Control หรือ C2', 'Static Analysis'\n"
             "- คงตัวพิมพ์เล็ก-ใหญ่ของโค้ด พาธ API พารามิเตอร์ และ IoC ตามต้นฉบับ 100% ห้ามแก้ casing ของโค้ดหรือ URL เช่น ต้องคง '/scriptText', 'script =', '/api/_wisp/*' ตามจริงเสมอ\n"
@@ -4800,9 +5617,11 @@ def pull_images_into_blocks(
                     _register_fig(fig, mode)
                 else:
                     stats["unresolved_slots"] += 1
-                    resolved_blocks.append({"type": "placeholder", "caption": cap or f"ไม่พบไฟล์ภาพ: {ref or url_hint}"})
-            else:
+                    stats["dropped_placeholders"] = int(stats.get("dropped_placeholders") or 0) + 1
+            elif ty != "placeholder":
                 resolved_blocks.append(b)
+            else:
+                stats["dropped_placeholders"] = int(stats.get("dropped_placeholders") or 0) + 1
             continue
 
         # Check text-bearing blocks for inline [[PULL_IMAGE: filename | caption]] tags
@@ -4831,7 +5650,7 @@ def pull_images_into_blocks(
                         _register_fig(fig, mode)
                     else:
                         stats["unresolved_slots"] += 1
-                        resolved_blocks.append({"type": "placeholder", "caption": cap_tok or f"ไม่พบไฟล์ภาพ: {ref_tok}"})
+                        stats["dropped_placeholders"] = int(stats.get("dropped_placeholders") or 0) + 1
                 continue
 
         resolved_blocks.append(b)
@@ -5192,6 +6011,302 @@ def _group_sections_into_batches(sections: list[dict[str, Any]]) -> list[list[di
     return batches
 
 
+_CANONICAL_PRODUCTS = (
+    "OpenSSH", "OpenSSL", "Ubuntu", "Debian", "Alpine", "Nginx", "Apache",
+    "WordPress", "PostgreSQL", "MySQL", "Redis", "MongoDB", "Docker",
+    "Kubernetes", "Jenkins", "GitLab", "Werkzeug", "Python", "OSINT",
+    "Cloudflare", "GreyNoise", "Shodan", "Censys", "NemesIIS",
+)
+_OWNERSHIP_PATCH_RE = re.compile(
+    r"(?i)(?:อัปเกรด(?:หรือ)?แพตช์|แพตช์ไลบรารี|อัปเกรดไลบรารี|แพตช์(?:ช่องโหว่)?\s*CVE-|ปิดพอร์ต\s*(?:\d+|22)\s*บน(?:เครื่อง|เซิร์ฟเวอร์)?เป้าหมาย|อัปเกรด\s*OpenSSH\s*บน\s*\d{1,3}\.)"
+)
+_OWNERSHIP_NEG_RE = re.compile(r"(?:ห้าม|ไม่สามารถ|ไม่ควร|ไม่ใช่เครื่องขององค์กร)")
+_CRED_BOILERPLATE_RE = re.compile(
+    r"(?:และมีการ|พร้อม|มีการ)?ปกปิดค่า\s*credential\s*บางส่วน\s*(?:\([^)]*\)\s*)?เพื่อใช้ยืนยันการเปลี่ยนรหัสผ่าน(?:\s*โดยไม่เปิดเผยค่าเต็มของรหัสผ่านหรือโทเค็นใดๆ\s*ในเนื้อหารายงาน)?|"
+    r"(?:และ|พร้อม)?ยืนยันการปกปิดค่า\s*credential\s*จริงทั้งหมด"
+)
+_TEMPLATE_RESIDUE_RE = re.compile(
+    r"\[\s*พื้นที่สำหรับแนบภาพหน้าจอ\s*\]|\{\{[^}]{1,80}\}\}|\bARTEX\s*Task\s*#\d+\b|\bFinding\s*(?:ID|#)\s*:?\s*\d+\b",
+    re.IGNORECASE,
+)
+_DANGLING_FIG_REF_RE = re.compile(r"\s*(?:ดังแสดง|แสดงรายละเอียดไว้)?ตามรูปภาพที่\s*\d+(?:\s*ถึง\s*\d+)?")
+
+
+def _edit_distance_le1(a: str, b: str) -> bool:
+    """Return True if strings a and b differ by exactly 1 substitution/insertion/deletion (case-sensitive length>=5)."""
+    if a == b:
+        return False
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1 or min(la, lb) < 5:
+        return False
+    if la == lb:
+        return sum(1 for ca, cb in zip(a, b) if ca != cb) == 1
+    if la > lb:
+        a, b = b, a
+        la, lb = lb, la
+    i = j = diffs = 0
+    while i < la and j < lb:
+        if a[i] != b[j]:
+            diffs += 1
+            if diffs > 1:
+                return False
+            j += 1
+        else:
+            i += 1
+            j += 1
+    return True
+
+
+def report_lint(
+    blocks: list[dict[str, Any]],
+    dossier: Optional[dict[str, Any]] = None,
+    assessment_mode: str = "own_asset",
+    has_credentials: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Deterministic post-LLM safety & quality lint before DOCX/MD compilation.
+    Covers: (1) placeholder stripping & figure ref cleanup, (2) CJK & translation scrub,
+    (3) canonical product typo correction, (4) evidence whitelist & disproven CVE guard,
+    (5) attacker-infra ownership remediation guard, (6) conditional credential note & residue guard."""
+    d = dossier or {}
+    sm = d.get("standards_mapping") or {}
+    amode = str(assessment_mode or d.get("assessment_mode") or "own_asset").strip().lower()
+
+    # Build canonical product list from observed stack + known security products
+    canonical_products: list[str] = list(_CANONICAL_PRODUCTS)
+    for sc in (d.get("software_cves") or []):
+        prod = str(sc.get("product") or "").strip()
+        if prod and len(prod) >= 5 and prod not in canonical_products:
+            canonical_products.append(prod)
+    for sv in ((d.get("target_stack_profile") or {}).get("observed_services") or []):
+        tok = str(sv).split()[0].split("_")[0].strip()
+        if tok and len(tok) >= 5 and tok not in canonical_products:
+            canonical_products.append(tok)
+
+    # Build evidence whitelists & disproven sets
+    confirmed_cwes = {str(c).upper() for c in (sm.get("cwes") or [])}
+    confirmed_mitre_codes = {str(m).split()[0].upper() for m in (sm.get("mitre_techniques") or [])}
+    for md in (sm.get("mitre_detailed") or []):
+        if md.get("side") == "target_behavior":
+            confirmed_mitre_codes.add(str(md.get("technique") or "").split()[0].upper())
+    disproven_cves = {
+        str(fc.get("cve") or fc.get("id") or "").upper()
+        for fc in (d.get("filtered_cves") or sm.get("filtered_cves") or [])
+        if (fc.get("cve") or fc.get("id"))
+    } | {
+        str(tc.get("cve") or tc.get("id") or "").upper()
+        for tc in (d.get("threat_context_cves") or sm.get("threat_context_cves") or [])
+        if (tc.get("cve") or tc.get("id"))
+    }
+    confirmed_cves = {
+        str(ci.get("cve") or ci.get("id") or "").upper()
+        for ci in (d.get("cve_intel") or [])
+        if ci.get("evidence_status") == "confirmed" and (ci.get("cve") or ci.get("id"))
+    }
+    disproven_cves -= confirmed_cves
+
+    repairs: dict[str, int] = {
+        "dropped_placeholders": 0,
+        "cjk_cleaned": 0,
+        "typos_fixed": 0,
+        "disproven_cve_downgraded": 0,
+        "hallucinated_codes_scrubbed": 0,
+        "ownership_remediations_removed": 0,
+        "credential_boilerplate_stripped": 0,
+        "residue_stripped": 0,
+    }
+    notes: list[str] = []
+
+    def _fix_text(raw: str, *, is_note: bool = False) -> str:
+        s = str(raw or "")
+        orig = s
+        # 2) CJK + literal translation cleanup
+        for bad, good in _KNOWN_CJK_REPLACEMENTS.items():
+            if bad in s:
+                s = s.replace(bad, good)
+                repairs["cjk_cleaned"] += 1
+        if _STRAY_CJK_RUN_RE.search(s):
+            s = _STRAY_CJK_RUN_RE.sub("", s)
+            repairs["cjk_cleaned"] += 1
+        s = re.sub(r"\bCVE\s+ผู้สมัคร\b", "Candidate CVE", s)
+        s = s.replace("ผู้สมัคร (ไม่สามารถโจมตีได้", "Candidate (ไม่สามารถโจมตีได้")
+
+        # 3) Canonical product typo guard (e.g. OpenSSW -> OpenSSH)
+        def _fix_tok(m: re.Match[str]) -> str:
+            tok = m.group(0)
+            for canon in canonical_products:
+                if tok == canon:
+                    return tok
+                if tok[:4].lower() == canon[:4].lower() and _edit_distance_le1(tok, canon):
+                    repairs["typos_fixed"] += 1
+                    notes.append(f"typo: {tok} -> {canon}")
+                    return canon
+            return tok
+
+        s = re.sub(r"\b[A-Za-z][A-Za-z0-9]{4,18}\b", _fix_tok, s)
+
+        # 6) Conditional credential boilerplate removal when no credentials exist
+        if not has_credentials:
+            s_new = _CRED_BOILERPLATE_RE.sub("", s)
+            if s_new != s:
+                repairs["credential_boilerplate_stripped"] += 1
+                s = s_new
+            if is_note and "เปลี่ยนรหัสผ่าน" in s:
+                s = re.sub(r"[^.。\n]*เปลี่ยนรหัสผ่าน[^.。\n]*", "", s)
+                repairs["credential_boilerplate_stripped"] += 1
+
+        # 6b) Template residue cleanup
+        s_res = _TEMPLATE_RESIDUE_RE.sub("", s)
+        if s_res != s:
+            repairs["residue_stripped"] += 1
+            s = s_res
+
+        # Cleanup stray double spaces / punctuation after stripping
+        s = re.sub(r"\s+([,.;:])", r"\1", s)
+        s = re.sub(r"  +", " ", s).strip()
+        if is_note and not s:
+            s = "หมายเหตุ: รายงานฉบับนี้จัดทำจากหลักฐานการตรวจสอบทางเทคนิคจริง ภายใต้ชั้นความลับ TLP:AMBER สำหรับการเผยแพร่ภายในองค์กรและคู่ภาคีที่เกี่ยวข้องเท่านั้น"
+        return s
+
+    # Pass 1: Drop unresolved placeholders / broken figures, scrub ownership violations, clean text & tables
+    cleaned: list[dict[str, Any]] = []
+    for blk in (blocks or []):
+        if not isinstance(blk, dict):
+            continue
+        ty = str(blk.get("type") or "").strip().lower()
+
+        # 1) Never emit empty placeholder boxes in final deliverables
+        if ty == "placeholder":
+            repairs["dropped_placeholders"] += 1
+            continue
+        if ty == "figure":
+            img = str(blk.get("image") or "").strip()
+            if not img:
+                repairs["dropped_placeholders"] += 1
+                continue
+            img_p = Path(img) if os.path.isabs(img) else (EVIDENCE_DIR / img)
+            if not img_p.is_file():
+                repairs["dropped_placeholders"] += 1
+                continue
+
+        # 5) Ownership remediation guard in attacker_infra mode
+        if amode == "attacker_infra" and ty in ("numbered", "bullet", "dash"):
+            txt_raw = str(blk.get("text") or "")
+            if txt_raw and _OWNERSHIP_PATCH_RE.search(txt_raw) and not _OWNERSHIP_NEG_RE.search(txt_raw):
+                repairs["ownership_remediations_removed"] += 1
+                notes.append(f"dropped_attacker_patch_rec: {txt_raw[:70]}")
+                continue
+
+        b_new = dict(blk)
+        if ty in ("numbered", "bullet", "dash") and isinstance(b_new.get("items"), list):
+            kept_items: list[str] = []
+            for item_raw in b_new["items"]:
+                it_s = _fix_text(str(item_raw))
+                if amode == "attacker_infra" and _OWNERSHIP_PATCH_RE.search(it_s) and not _OWNERSHIP_NEG_RE.search(it_s):
+                    repairs["ownership_remediations_removed"] += 1
+                    notes.append(f"dropped_attacker_patch_rec: {it_s[:70]}")
+                    continue
+                if it_s:
+                    kept_items.append(it_s)
+            b_new["items"] = kept_items
+        if ty == "table" and isinstance(b_new.get("rows"), list):
+            has_separate_headers = isinstance(b_new.get("headers"), list) and len(b_new.get("headers") or []) > 0
+            if has_separate_headers:
+                b_new["headers"] = [_fix_text(str(c)) for c in b_new["headers"]]
+            new_rows: list[list[str]] = []
+            for r_idx, row in enumerate(b_new["rows"]):
+                if not isinstance(row, list):
+                    continue
+                fixed_row = [_fix_text(str(c)) for c in row]
+                if r_idx == 0 and not has_separate_headers:
+                    new_rows.append(fixed_row)
+                    continue
+                row_join = " ".join(fixed_row)
+                row_up = row_join.upper()
+
+                # 4a) Check disproven / OS-mismatched CVE falsely marked Confirmed
+                row_cves = [c.upper() for c in CVE_RE.findall(row_up)]
+                if any(c in disproven_cves for c in row_cves):
+                    for ci, cell in enumerate(fixed_row):
+                        if re.search(r"(?i)(ยืนยันแล้ว|confirmed|ยืนยันในระดับโครงสร้าง)", cell) and not re.search(r"(?i)(ไม่ยืนยัน|not\s*confirmed|ไม่สามารถ)", cell):
+                            fixed_row[ci] = "ไม่ยืนยัน (Not Confirmed - ไม่สอดคล้องกับ OS/บริการเป้าหมาย)"
+                            repairs["disproven_cve_downgraded"] += 1
+                            notes.append(f"downgraded_disproven_cve: {','.join(row_cves)}")
+
+                # 4b) Scrub analyst-side MITRE (T1040/T1557) when NOT in confirmed target-behavior MITRE
+                row_mitre_bad = [code for code in _ANALYST_SIDE_MITRE_CODES if code in row_up and code not in confirmed_mitre_codes]
+                if row_mitre_bad:
+                    for ci, cell in enumerate(fixed_row):
+                        for code in row_mitre_bad:
+                            if code in cell.upper():
+                                fixed_row[ci] = re.sub(rf"(?i)\b{code}\b(?:\s*\([^)]*\))?[,;\s]*", "", fixed_row[ci]).strip(" ,;-")
+                                repairs["hallucinated_codes_scrubbed"] += 1
+                                notes.append(f"scrubbed_analyst_mitre: {code}")
+                    # If the entire MITRE/technique row became empty/meaningless, drop row
+                    if len(fixed_row) >= 2 and not fixed_row[0].strip():
+                        continue
+
+                # 4c) Scrub hallucinated CWEs (e.g. CWE-506/16/295/319) on attacker_infra / recon when NOT confirmed
+                if amode == "attacker_infra" or not confirmed_cwes:
+                    row_cwes = [c.upper() for c in CWE_RE.findall(row_up)]
+                    bad_cwes = [c for c in row_cwes if c not in confirmed_cwes and c in ("CWE-506", "CWE-16", "CWE-295", "CWE-319", "CWE-693")]
+                    if bad_cwes:
+                        for ci, cell in enumerate(fixed_row):
+                            for bc in bad_cwes:
+                                if bc in cell.upper():
+                                    fixed_row[ci] = re.sub(rf"(?i)\b{bc}\b(?:\s*\([^)]*\))?[,;\s]*", "", fixed_row[ci]).strip(" ,;-") or "ไม่พบช่องโหว่ที่ยืนยันได้"
+                                    repairs["hallucinated_codes_scrubbed"] += 1
+                                    notes.append(f"scrubbed_unconfirmed_cwe: {bc}")
+                        # Also downgrade false "ยืนยันแล้ว" on that row if all CWEs were unconfirmed
+                        for ci, cell in enumerate(fixed_row):
+                            if re.search(r"(?i)(ยืนยันแล้ว|confirmed)", cell) and not re.search(r"(?i)(ไม่ยืนยัน|not\s*confirmed)", cell):
+                                fixed_row[ci] = "ไม่ยืนยัน / ไม่มีหลักฐาน (Not Observed)"
+                                repairs["hallucinated_codes_scrubbed"] += 1
+
+                new_rows.append(fixed_row)
+            if len(new_rows) >= 2:
+                b_new["rows"] = new_rows
+            if b_new.get("caption"):
+                b_new["caption"] = _fix_text(str(b_new["caption"]))
+        else:
+            for tk in ("text", "caption", "label", "title", "source"):
+                if isinstance(b_new.get(tk), str) and b_new[tk]:
+                    b_new[tk] = _fix_text(b_new[tk], is_note=(ty == "note" and tk == "text"))
+            if ty in ("code", "code_card") and isinstance(b_new.get("lines"), list):
+                fixed_lines = []
+                for ln in b_new["lines"]:
+                    if isinstance(ln, list) and len(ln) >= 2:
+                        fixed_lines.append([ln[0], _fix_text(str(ln[1]))])
+                    else:
+                        fixed_lines.append(_fix_text(str(ln)))
+                b_new["lines"] = fixed_lines
+        cleaned.append(b_new)
+
+    # Pass 2: Renumber surviving `numbered` runs cleanly (1, 2, 3...) and fix dangling figure references
+    total_visuals = sum(1 for b in cleaned if b.get("type") in ("figure", "diagram"))
+    if total_visuals == 0:
+        for b in cleaned:
+            if isinstance(b.get("text"), str) and "ตามรูปภาพที่" in b["text"]:
+                b["text"] = _DANGLING_FIG_REF_RE.sub("", b["text"]).strip()
+    num_counter = 0
+    for b in cleaned:
+        if b.get("type") == "numbered":
+            num_counter += 1
+            b["n"] = num_counter
+        elif b.get("type") in ("heading", "sub"):
+            num_counter = 0
+
+    total_repairs = sum(repairs.values())
+    lint_report = {
+        "passed": True,
+        "total_repairs": total_repairs,
+        "repairs": repairs,
+        "notes": notes[:25],
+        "assessment_mode": amode,
+        "has_credentials": bool(has_credentials),
+    }
+    return cleaned, lint_report
+
+
 def _run_report_job(
     job_id: str,
     task_id: int,
@@ -5201,6 +6316,7 @@ def _run_report_job(
     extra_notes: str,
     custom_title: str,
     redact_mode: str = "partial",
+    assessment_mode: str = "auto",
 ) -> dict[str, Any]:
     class _JobCancelled(Exception):
         pass
@@ -5239,8 +6355,14 @@ def _run_report_job(
 
         _check_cancelled()
         _upd(status="running", stage="กำลังดึงหลักฐาน ข้อค้นพบ และโค้ดสคริปต์ทั้งหมดจากภารกิจ (Harvesting Dossier)...")
-        dossier = harvest_task_dossier(task_id=task_id, workspace_path=workspace_path, extra_notes=extra_notes)
+        dossier = harvest_task_dossier(
+            task_id=task_id,
+            workspace_path=workspace_path,
+            extra_notes=extra_notes,
+            assessment_mode=assessment_mode,
+        )
         resolved_tid = int(dossier.get("task_id") or task_id or 0)
+        eff_assessment_mode = str(dossier.get("assessment_mode") or "own_asset")
         dossier_prompt = _format_dossier_for_prompt(dossier)
 
         bp = tpl.get("blueprint") or {}
@@ -5250,14 +6372,21 @@ def _run_report_job(
         style_profile = str(
             bp.get("style_profile")
             or tpl.get("style_profile")
-            or ("ncsa_amber" if tpl.get("id") == "ncsa-tlp-amber" else "modern")
+            or ("ncsa_amber" if tpl.get("id") in ("ncsa-tlp-amber", "attacker-infra-assessment") else "modern")
         ).strip().lower()
-        strict_three = bool(bp.get("strict_three_sections") or style_profile == "ncsa_amber")
+        strict_three = bool(bp.get("strict_three_sections", style_profile == "ncsa_amber"))
         eff_redact_mode = str(redact_mode or bp.get("default_redact_mode") or "partial").strip().lower()
         if eff_redact_mode not in ("partial", "full", "none"):
             eff_redact_mode = "partial"
         _ACTIVE_REDACT_MODE.mode = eff_redact_mode
-        sys_prompt = _build_section_system_prompt(style_rules, style_profile=style_profile, redact_mode=eff_redact_mode)
+        has_credentials = bool(_collect_secret_registry(dossier))
+        sys_prompt = _build_section_system_prompt(
+            style_rules,
+            style_profile=style_profile,
+            redact_mode=eff_redact_mode,
+            has_credentials=has_credentials,
+            assessment_mode=eff_assessment_mode,
+        )
 
         code_intel = dossier.get("_code_forensics") or {}
         codebase_relevant = bool(dossier.get("_codebase_relevant"))
@@ -5628,6 +6757,14 @@ def _run_report_job(
             strict_three_sections=strict_three,
         )
 
+        # Deterministic final quality & safety lint before DOCX/MD assembly
+        all_blocks, lint_report = report_lint(
+            all_blocks,
+            dossier=dossier,
+            assessment_mode=eff_assessment_mode,
+            has_credentials=has_credentials,
+        )
+
         # In unified NCSA TLP:AMBER mode, when workspace scripts are relevant to the task, deterministically ensure
         # the verified 4-column SHA256 inventory table is present at the end of Section 2 (just before Section 3).
         if style_profile == "ncsa_amber" and codebase_relevant and ws_hash_items:
@@ -5766,6 +6903,8 @@ def _run_report_job(
             "chars": len(md_content),
             "gate_repairs": gate_repairs,
             "image_pull": pull_stats,
+            "lint": lint_report,
+            "assessment_mode": eff_assessment_mode,
             "docx_size_bytes": docx_path.stat().st_size if docx_path.is_file() else 0,
             "md_size_bytes": md_path.stat().st_size if md_path.is_file() else 0,
         }
@@ -5835,6 +6974,9 @@ def generate_report(body: dict[str, Any]) -> dict[str, Any]:
     redact_mode = str(body.get("redact_mode") or "partial").strip().lower()
     if redact_mode not in ("partial", "full", "none"):
         redact_mode = "partial"
+    assessment_mode = str(body.get("assessment_mode") or "auto").strip().lower()
+    if assessment_mode not in ("auto", "attacker_infra", "webapp", "own_asset"):
+        assessment_mode = "auto"
     wait = bool(body.get("wait", False))
     force = bool(body.get("force", False))
 
@@ -5853,6 +6995,7 @@ def generate_report(body: dict[str, Any]) -> dict[str, Any]:
             "task_id": task_id,
             "template_id": template_id,
             "model": model,
+            "assessment_mode": assessment_mode,
             "status": "queued",
             "stage": "เริ่มต้นเตรียมสร้างรายงานเบื้องหลังบน Backend...",
             "completed_sections": 0,
@@ -5863,11 +7006,21 @@ def generate_report(body: dict[str, Any]) -> dict[str, Any]:
         _persist_jobs_locked()
 
     if wait:
-        return _run_report_job(job_id, task_id, template_id, model, workspace_path, extra_notes, custom_title, redact_mode=redact_mode)
+        return _run_report_job(
+            job_id,
+            task_id,
+            template_id,
+            model,
+            workspace_path,
+            extra_notes,
+            custom_title,
+            redact_mode=redact_mode,
+            assessment_mode=assessment_mode,
+        )
 
     t = threading.Thread(
         target=_run_report_job,
-        args=(job_id, task_id, template_id, model, workspace_path, extra_notes, custom_title, redact_mode),
+        args=(job_id, task_id, template_id, model, workspace_path, extra_notes, custom_title, redact_mode, assessment_mode),
         daemon=True,
     )
     t.start()

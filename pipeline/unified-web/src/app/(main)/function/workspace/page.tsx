@@ -8,6 +8,7 @@ import {
   FolderPlusIcon,
   HardDriveIcon,
   RefreshCwIcon,
+  SearchIcon,
   SaveIcon,
   Trash2Icon,
   UploadIcon,
@@ -70,6 +71,8 @@ type EditState = {
 export default function WorkspacePage() {
   const [path, setPath] = React.useState("");
   const [entries, setEntries] = React.useState<WorkspaceEntry[]>([]);
+  const [search, setSearch] = React.useState("");
+  const [sortBy, setSortBy] = React.useState<"name" | "size" | "modified">("name");
   const [loading, setLoading] = React.useState(true);
   const [edit, setEdit] = React.useState<EditState | null>(null);
   const [mkdirOpen, setMkdirOpen] = React.useState(false);
@@ -105,6 +108,18 @@ export default function WorkspacePage() {
     }
     return acc;
   }, [path]);
+
+  const visibleEntries = React.useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return entries
+      .filter((entry) => !q || entry.name.toLowerCase().includes(q) || entry.path.toLowerCase().includes(q))
+      .sort((a, b) => {
+        if (a.dir !== b.dir) return a.dir ? -1 : 1;
+        if (sortBy === "size") return (b.size ?? 0) - (a.size ?? 0) || a.name.localeCompare(b.name);
+        if (sortBy === "modified") return b.mtime - a.mtime || a.name.localeCompare(b.name);
+        return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
+      });
+  }, [entries, search, sortBy]);
 
   const openFile = (e: WorkspaceEntry) => {
     api
@@ -211,6 +226,35 @@ export default function WorkspacePage() {
         </div>
       </div>
 
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative min-w-[220px] max-w-md flex-1">
+          <SearchIcon className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search this folder by name or path"
+            aria-label="Search workspace files and folders"
+            className="pl-9"
+          />
+        </div>
+        <label className="flex items-center gap-2 text-xs text-muted-foreground">
+          Sort
+          <select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as "name" | "size" | "modified")}
+            className="h-9 rounded-md border bg-background px-2 text-sm text-foreground"
+            aria-label="Sort workspace entries"
+          >
+            <option value="name">Name</option>
+            <option value="size">Largest first</option>
+            <option value="modified">Recently modified</option>
+          </select>
+        </label>
+        <span className="text-xs text-muted-foreground" aria-live="polite">
+          {visibleEntries.length} {visibleEntries.length === 1 ? "item" : "items"}
+        </span>
+      </div>
+
       <Card>
         <CardContent className="p-0">
           <Table>
@@ -223,14 +267,14 @@ export default function WorkspacePage() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {entries.length === 0 && (
+              {visibleEntries.length === 0 && (
                 <TableRow>
                   <TableCell colSpan={4} className="text-muted-foreground py-10 text-center text-sm">
-                    {loading ? "Loading…" : "Empty directory"}
+                    {loading ? "Loading…" : search.trim() ? "No matching files or folders" : "Empty directory"}
                   </TableCell>
                 </TableRow>
               )}
-              {entries.map((e) => (
+              {visibleEntries.map((e) => (
                 <TableRow key={e.path}>
                   <TableCell>
                     <button

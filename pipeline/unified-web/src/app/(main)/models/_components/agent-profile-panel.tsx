@@ -235,7 +235,7 @@ export function AgentProfilePanel({
   );
   const rawCwK = Math.max(0, Number(cw) || 0);
   const effCwK = effectiveCompactionK(rawCwK);
-  const matchedSlotK = matchedSlot ? slotCtxToProfileK(matchedSlot.ctx_size) : null;
+  const matchedSlotK = matchedSlot ? slotCtxToProfileK(matchedSlot.ctx_size, matchedSlot.parallel_slots) : null;
   const isCwOverSlot = matchedSlotK !== null && effCwK > matchedSlotK;
   const isEffortConflict = Boolean(matchedSlot?.reasoning_effort && effort !== NONE);
 

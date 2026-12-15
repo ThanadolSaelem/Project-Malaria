@@ -34,7 +34,13 @@ import { CloudProviderModal } from "./cloud-modal";
 import { findLinkedProfilesForSlot, findMatchedSlotForProfile } from "./context-sync";
 import { FailoverAndRetryPanel } from "./routing-policy-panel";
 import { RunSettingsPanel } from "./run-settings-panel";
-import { type CloudModelInfo, type ModelStudioState, type SlotConfig, studioApi } from "./types";
+import {
+  type CloudModelInfo,
+  type ModelStudioState,
+  type RoleRoutingConfig,
+  type SlotConfig,
+  studioApi,
+} from "./types";
 
 type InspectorSelection =
   | { kind: "slot"; id: string }
@@ -42,6 +48,13 @@ type InspectorSelection =
   | { kind: "new-profile" }
   | { kind: "pool" }
   | { kind: "retry" };
+
+const ROUTED_AGENT_ROLES = [
+  { key: "planner", label: "Planner / Orchestrator (Deep)" },
+  { key: "worker", label: "Worker / Executor (Deep)" },
+  { key: "mainagent", label: "Main Coordinator / Chat (Deep)" },
+  { key: "quickscan", label: "Quick Scan · Single Model" },
+] as const;
 
 export function UnifiedModelsView({
   defaultFocus = "slot",
@@ -59,6 +72,7 @@ export function UnifiedModelsView({
   const [profilesLoading, setProfilesLoading] = React.useState(true);
   const [noaCompaction, setNoaCompaction] = React.useState(false);
   const [savingNoa, setSavingNoa] = React.useState(false);
+  const [routingSaving, setRoutingSaving] = React.useState(false);
 
   // Master-Detail unified selection
   const [selection, setSelection] = React.useState<InspectorSelection>(() => {
@@ -275,6 +289,56 @@ export function UnifiedModelsView({
     }
   }
 
+  async function saveRoleModel(role: string, choice: string) {
+    const next: Record<string, RoleRoutingConfig> = {
+      ...(state?.role_routing ?? {}),
+      planner: state?.role_routing?.planner ?? { mode: "auto", slot_id: "", profile_id: null },
+      worker: state?.role_routing?.worker ?? { mode: "auto", slot_id: "", profile_id: null },
+      mainagent: state?.role_routing?.mainagent ?? { mode: "auto", slot_id: "", profile_id: null },
+      quickscan: state?.role_routing?.quickscan ?? { mode: "auto", slot_id: "", profile_id: null },
+    };
+    if (choice.startsWith("local:")) {
+      next[role] = { mode: "local", slot_id: choice.slice("local:".length), profile_id: null };
+    } else if (choice.startsWith("profile:")) {
+      const id = Number(choice.slice("profile:".length));
+      next[role] = { mode: "profile", slot_id: "", profile_id: Number.isFinite(id) ? id : null };
+    } else {
+      next[role] = { mode: "auto", slot_id: "", profile_id: null };
+    }
+    setRoutingSaving(true);
+    try {
+      const result = await studioApi<{
+        ok: boolean;
+        restarted_slots?: string[];
+        restart_failures?: { slot_id: string; error: string }[];
+        synced_agents?: Record<string, { ok?: boolean; note?: string }>;
+      }>("/routing/save", {
+        method: "POST",
+        body: { role_routing: next, auto_scale_slots: true, auto_restart: true },
+      });
+      await Promise.all([loadStudioState(), loadProfiles()]);
+      const syncFailed = Object.entries(result.synced_agents ?? {}).some(([, value]) => value?.ok === false);
+      const failures = result.restart_failures ?? [];
+      if (syncFailed || failures.length > 0) {
+        const details = [
+          syncFailed ? "ARTEX agent sync failed/offline" : "",
+          failures.length > 0
+            ? `server reload failed: ${failures.map((x) => `${x.slot_id} (${x.error})`).join(", ")}`
+            : "",
+        ]
+          .filter(Boolean)
+          .join("; ");
+        toast.warning(`บันทึก model choice แล้ว แต่มีขั้นตอนที่ต้องตรวจ: ${details}`);
+      } else {
+        toast.success("บันทึกโมเดลต่อบทบาทแล้ว — ระบบจัด slot และ reload server ที่จำเป็นให้อัตโนมัติ");
+      }
+    } catch (e) {
+      toast.error(`บันทึก role model routing ไม่สำเร็จ: ${(e as Error).message}`);
+    } finally {
+      setRoutingSaving(false);
+    }
+  }
+
   async function deleteCustomSlot(slot: SlotConfig) {
     const linked = findLinkedProfilesForSlot(slot, profiles);
     if (linked.some((p) => p.is_default)) {
@@ -430,6 +494,108 @@ export function UnifiedModelsView({
               {poolOn ? `Failover ON · ${poolInChainCount}` : "Failover OFF"}
               {poolTrippedCount > 0 && <span className="text-destructive">· {poolTrippedCount} tripped</span>}
             </Button>
+          </div>
+        </CardContent>
+      </Card>
+
+      <Card className="py-4">
+        <CardContent className="grid gap-4 px-4">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h2 className="font-semibold text-sm">Automatic role model routing</h2>
+              <p className="mt-1 max-w-3xl text-muted-foreground text-xs">
+                เลือกโมเดลสำหรับแต่ละบทบาทเท่านั้น ระบบจะตรวจเองว่าใช้ llama-server เดียวกันหรือไม่, เพิ่ม parallel slots, กำหนด KV
+                slot id, sync profile/context window และ reload server เมื่อจำเป็น
+              </p>
+            </div>
+            <Badge variant="outline" className="font-mono text-[10px]">
+              {(() => {
+                if (!state?.routing_analysis) return "Automatic routing · checking";
+                if (state.routing_analysis.ready) return "Automatic routing · ready";
+                return "Automatic routing · action required";
+              })()}
+            </Badge>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {ROUTED_AGENT_ROLES.map(({ key, label }) => {
+              const route = state?.role_routing?.[key] ?? { mode: "auto" as const, slot_id: "", profile_id: null };
+              let choice = "auto";
+              if (route.mode === "local") choice = `local:${route.slot_id}`;
+              else if (route.mode === "profile" && route.profile_id !== null) choice = `profile:${route.profile_id}`;
+              const assignment = state?.routing_analysis?.roles?.find((role) => role.role === key);
+              let resolved = "No model resolved yet";
+              if (assignment?.backing_kind === "local") {
+                resolved =
+                  key === "quickscan"
+                    ? `${assignment.model_alias || assignment.slot_label} · :${assignment.port} · single-model orchestrator`
+                    : `${assignment.model_alias || assignment.slot_label} · :${assignment.port} · automatic KV slot ${assignment.assigned_slot_id}`;
+              } else if (assignment?.backing_kind === "external") {
+                resolved = `${assignment.profile_name || assignment.model_alias} · external profile`;
+              }
+              return (
+                <label key={key} className="grid min-w-0 gap-1.5 text-xs">
+                  <span className="truncate font-medium">{label}</span>
+                  <select
+                    className="h-9 w-full min-w-0 truncate rounded-md border border-input bg-background px-2 text-xs"
+                    value={choice}
+                    disabled={!state || routingSaving}
+                    onChange={(event) => void saveRoleModel(key, event.target.value)}
+                  >
+                    <option value="auto">Follow active / task model automatically</option>
+                    {slots.length > 0 && (
+                      <optgroup label="Local llama-server models">
+                        {slots.map((slot) => {
+                          const fileName = slot.model_path.split("/").pop() || "";
+                          const suffix = fileName && !fileName.toLowerCase().startsWith(slot.label.toLowerCase()) ? ` · ${fileName}` : "";
+                          return (
+                            <option key={slot.id} value={`local:${slot.id}`}>
+                              {slot.label} · :{slot.port}{suffix}
+                            </option>
+                          );
+                        })}
+                      </optgroup>
+                    )}
+                    {profiles.length > 0 && (
+                      <optgroup label="LLM profiles">
+                        {profiles.map((profile) => (
+                          <option key={profile.id} value={`profile:${profile.id}`}>
+                            {profile.name} ({profile.model})
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
+                  <span className="block min-w-0 truncate font-mono text-[10px] text-muted-foreground" title={resolved}>
+                    {resolved}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+
+          <div
+            className={cn(
+              "grid gap-1 rounded-lg border p-3 text-xs",
+              state?.routing_analysis?.ready ? "border-border bg-muted/30" : "border-foreground/30 bg-muted/50",
+            )}
+          >
+            <div className="font-medium">
+              {state?.routing_analysis?.status_label_th ?? "กำลังตรวจ topology และ slot assignment..."}
+            </div>
+            {(state?.routing_analysis?.servers ?? []).map((server) => (
+              <div key={`${server.port}-${server.slot_id}`} className="text-muted-foreground">
+                llama-server :{server.port} · {server.roles_using.join(" / ")} · {server.configured_slots}/
+                {server.required_slots} slots · {Math.floor(server.per_slot_ctx / 1024)}K ctx/slot
+                {server.needs_slot_bump ? " · auto-expansion pending" : ""}
+                {server.needs_restart ? " · reload required" : ""}
+              </div>
+            ))}
+            {routingSaving && (
+              <div className="flex items-center gap-1.5 text-muted-foreground">
+                <Loader2Icon className="size-3 animate-spin" /> Applying routing and restarting affected servers…
+              </div>
+            )}
           </div>
         </CardContent>
       </Card>

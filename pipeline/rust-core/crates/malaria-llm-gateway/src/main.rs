@@ -81,10 +81,27 @@ async fn list_models(State(state): State<Arc<GatewayState>>) -> Json<Value> {
     Json(json!({ "object": "list", "data": data }))
 }
 
+fn prepare_upstream_body(body: &Value, upstream_model: &str, is_local_llama: bool) -> Value {
+    let mut upstream_body = body.clone();
+    if let Some(obj) = upstream_body.as_object_mut() {
+        obj.insert(
+            "model".to_string(),
+            Value::String(upstream_model.to_string()),
+        );
+        // Strip llama-server-specific slot/cache fields before forwarding to cloud APIs
+        // so local-to-cloud failover never fails with HTTP 400 invalid_request_error.
+        if !is_local_llama {
+            obj.remove("id_slot");
+            obj.remove("cache_prompt");
+        }
+    }
+    upstream_body
+}
+
 async fn proxy_openai_endpoint(
     state: Arc<GatewayState>,
     endpoint_suffix: &str,
-    mut body: Value,
+    body: Value,
 ) -> Response {
     state.total_requests.fetch_add(1, Ordering::Relaxed);
 
@@ -134,19 +151,15 @@ async fn proxy_openai_endpoint(
             );
         }
 
-        if let Some(obj) = body.as_object_mut() {
-            obj.insert(
-                "model".to_string(),
-                Value::String(route.upstream_model.clone()),
-            );
-        }
+        let upstream_body =
+            prepare_upstream_body(&body, &route.upstream_model, route.is_local_llama);
 
         let target_url = format!("{}/{}", route.api_base.trim_end_matches('/'), endpoint_suffix);
         let mut req = state
             .client
             .post(&target_url)
             .header(header::CONTENT_TYPE, "application/json")
-            .json(&body);
+            .json(&upstream_body);
 
         if !route.api_key.is_empty() {
             req = req.header(header::AUTHORIZATION, format!("Bearer {}", route.api_key));
@@ -293,4 +306,38 @@ async fn main() {
         .await
         .expect("failed to bind TCP listener");
     axum::serve(listener, app).await.expect("server error");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prepare_upstream_body;
+    use serde_json::json;
+
+    #[test]
+    fn preserves_slot_and_cache_prompt_for_local_llama() {
+        let req = json!({
+            "model": "cyber-model",
+            "id_slot": 1,
+            "cache_prompt": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let out = prepare_upstream_body(&req, "dark-frost", true);
+        assert_eq!(out["model"], "dark-frost");
+        assert_eq!(out["id_slot"], 1);
+        assert_eq!(out["cache_prompt"], true);
+    }
+
+    #[test]
+    fn strips_slot_and_cache_prompt_on_cloud_failover() {
+        let req = json!({
+            "model": "cyber-model",
+            "id_slot": 1,
+            "cache_prompt": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let out = prepare_upstream_body(&req, "openai/gpt-4o", false);
+        assert_eq!(out["model"], "openai/gpt-4o");
+        assert!(out.get("id_slot").is_none());
+        assert!(out.get("cache_prompt").is_none());
+    }
 }

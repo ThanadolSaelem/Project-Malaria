@@ -60,6 +60,9 @@ type Server struct {
 	// free slots off the same snapshot and over-promote past the limit.
 	concMu sync.Mutex
 
+	quickMu      sync.Mutex
+	quickCancels map[int64]context.CancelFunc
+
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
 	// llmProv is the fully-decorated global provider (recorder + failover chain)
@@ -1687,6 +1690,10 @@ type createTaskReq struct {
 	// Credentials: test accounts declared at creation (#3). An empty password means
 	// "agent generates": the agent registers that account and records it back.
 	Credentials []taskCredentialReq `json:"credentials,omitempty"`
+	// Optional 2-tier Scan Engine selection ("quick" | "deep"); defaults to SharedContext.ScanEngine.
+	ScanEngine          string   `json:"scan_engine,omitempty"`
+	QuickGates          []string `json:"quick_gates,omitempty"`
+	QuickModelProfileID int64    `json:"quick_model_profile_id,omitempty"`
 }
 
 type taskCredentialReq struct {
@@ -1781,6 +1788,45 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 				Source: "user", Note: c.Note,
 			}); err != nil {
 				writeErr(w, 400, "invalid credential for "+c.Domain+": "+err.Error())
+				return
+			}
+		}
+	}
+	// Check whether this task should execute in Quick Scan (Logic-based Gate Pipeline + Single Model)
+	// or Deep Scan (Full Multi-Agent AI).
+	sc := s.loadSharedContext()
+	scanEngine := strings.ToLower(strings.TrimSpace(req.ScanEngine))
+	if scanEngine == "" {
+		scanEngine = strings.ToLower(strings.TrimSpace(sc.ScanEngine))
+	}
+	if scanEngine == "quick" {
+		if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil && tid > 0 && s.m != nil && s.m.pg != nil {
+			op := sc.ScanMode
+			if op == "" || op == "report_only" {
+				op = "full"
+			}
+			qGates := req.QuickGates
+			if len(qGates) == 0 {
+				qGates = sc.QuickGates
+			}
+			prof := &db.TaskScanProfile{
+				TaskID:              tid,
+				ScanMode:            op,
+				ScanEngine:          "quick",
+				QuickModelProfileID: req.QuickModelProfileID,
+				QuickGates:          qGates,
+				BundleID:            sc.BundleID,
+			}
+			_ = s.m.pg.UpsertTaskScanProfile(*prof)
+			if _, qerr := s.startQuickScan(tid, t, prof, ScanOperationOptions{
+				Operation:           op,
+				ScanEngine:          "quick",
+				TemplateID:          sc.ComplianceTemplate,
+				QuickModelProfileID: req.QuickModelProfileID,
+				QuickGates:          qGates,
+				BundleID:            sc.BundleID,
+			}); qerr == nil {
+				writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))
 				return
 			}
 		}

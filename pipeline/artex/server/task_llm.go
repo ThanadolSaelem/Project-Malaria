@@ -256,6 +256,21 @@ func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
 	return agent.Config{}, false
 }
 
+func (r *taskLLMRuntime) withRoleSlot(ctx context.Context) context.Context {
+	if r == nil || r.s == nil || r.s.m == nil || r.s.m.pg == nil {
+		return ctx
+	}
+	cfg, ok := r.activeCfg()
+	if !ok || !cfg.IsLocalEndpoint() {
+		return ctx
+	}
+	a, err := r.s.m.pg.GetAgentByKey(r.agentKey)
+	if err != nil || a == nil || a.LLMSlot == nil {
+		return ctx
+	}
+	return agent.WithLLMSlot(ctx, *a.LLMSlot)
+}
+
 // nonStreaming reports whether the task's currently-active LLM source is set to
 // non-streaming. Unresolvable → streaming (false), the safe default.
 func (r *taskLLMRuntime) nonStreaming() bool {
@@ -302,6 +317,7 @@ func (r *taskLLMRuntime) streamHooks() taskLLMStreamHooks {
 }
 
 func (r *taskLLMRuntime) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	ctx = r.withRoleSlot(ctx)
 	ctx = llmrec.WithTaskID(ctx, r.taskID)
 	return streamTaskLLM(ctx, r.taskID, req, r.streamHooks())
 }
@@ -312,6 +328,7 @@ func (r *taskLLMRuntime) Stream(ctx context.Context, req llm.CompletionRequest) 
 // duplicated model output or tool execution (the "committed" bookkeeping the
 // streaming path needs is unnecessary here).
 func (r *taskLLMRuntime) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	ctx = r.withRoleSlot(ctx)
 	ctx = llmrec.WithTaskID(ctx, r.taskID)
 	return completeTaskLLM(ctx, r.taskID, req, r.streamHooks())
 }

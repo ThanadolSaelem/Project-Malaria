@@ -12,6 +12,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -178,7 +179,16 @@ func isLocalOrCompactEndpoint(c Config) bool {
 	}
 	b := strings.ToLower(strings.TrimSpace(c.BaseURL))
 	m := strings.ToLower(strings.TrimSpace(c.Model))
-	if strings.Contains(b, "litellm:4000") || strings.Contains(b, ":8090") || strings.Contains(b, ":8091") || strings.Contains(b, ":8092") || strings.Contains(b, ":11434") {
+	if u, err := url.Parse(b); err == nil {
+		host := strings.ToLower(u.Hostname())
+		if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "host.docker.internal" {
+			return true
+		}
+	}
+	if strings.Contains(b, "litellm:4000") || strings.Contains(b, ":8090") || strings.Contains(b, ":8091") || strings.Contains(b, ":8092") || strings.Contains(b, ":8093") || strings.Contains(b, ":8094") || strings.Contains(b, ":8095") || strings.Contains(b, ":11434") {
+		return true
+	}
+	if strings.Contains(m, "dark-frost") || strings.Contains(m, "cyber-frost") || strings.Contains(m, "inkling") {
 		return true
 	}
 	switch m {
@@ -186,6 +196,32 @@ func isLocalOrCompactEndpoint(c Config) bool {
 		return true
 	}
 	return false
+}
+
+// IsLocalEndpoint reports whether this config targets a local/compact inference
+// endpoint. Slot pinning is deliberately disabled for ordinary cloud providers.
+func (c Config) IsLocalEndpoint() bool { return isLocalOrCompactEndpoint(c) }
+
+type llmSlotContextKey struct{}
+
+// WithLLMSlot pins a request to a llama-server slot. The HTTP transport only
+// applies it when configured for a local endpoint and Chat Completions.
+func WithLLMSlot(ctx context.Context, slot int) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if slot < 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, llmSlotContextKey{}, slot)
+}
+
+func llmSlotFromContext(ctx context.Context) (int, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	slot, ok := ctx.Value(llmSlotContextKey{}).(int)
+	return slot, ok && slot >= 0
 }
 
 // CompactionWindow returns the model context window in TOKENS for compaction
@@ -218,7 +254,10 @@ func compactionConfig(windowTokens int) *compaction.Config {
 	if windowTokens <= 0 {
 		windowTokens = defaultWindowK * 1000
 	}
-	return &compaction.Config{ContextWindow: windowTokens}
+	return &compaction.Config{
+		ContextWindow: windowTokens,
+		KeepRecent:    8,
+	}
 }
 
 // FromEnv resolves the LLM provider config:
@@ -367,7 +406,7 @@ func (c Config) Provider() string {
 // limiter lives on the single provider instance — so planner + all workers +
 // main agent (which share this provider) are bounded by one shared rate limit.
 func (c Config) NewProvider() (llm.Provider, error) {
-	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey, c.UserAgent)
+	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey, c.UserAgent, c.IsLocalEndpoint())
 	if err != nil {
 		return nil, err
 	}
@@ -469,9 +508,42 @@ type quotaAwareTransport struct {
 	// userAgent, when non-empty, is set as the User-Agent header on every request.
 	// Empty leaves the default UA untouched. See Config.UserAgent.
 	userAgent string
+	// localEndpoint gates id_slot injection; remote cloud APIs must never receive it.
+	localEndpoint bool
 }
 
 func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodPost && req.URL != nil {
+		isChatCompletion := strings.HasSuffix(strings.TrimRight(req.URL.Path, "/"), "/chat/completions")
+		if body := requestBodySnapshot(req); body != "" {
+			curBody := []byte(body)
+			changedAny := false
+			if isChatCompletion {
+				if sanitized, changed := sanitizeOrphanToolMessages(curBody); changed {
+					curBody = sanitized
+					changedAny = true
+				}
+			}
+			var rewritten []byte
+			var changed bool
+			if t.localEndpoint && isChatCompletion {
+				if slot, ok := llmSlotFromContext(req.Context()); ok {
+					rewritten, changed = injectIDSlot(curBody, slot)
+				} else {
+					rewritten, changed = stripIDSlot(curBody)
+				}
+			} else {
+				rewritten, changed = stripIDSlot(curBody)
+			}
+			if changed {
+				curBody = rewritten
+				changedAny = true
+			}
+			if changedAny {
+				req = cloneRequestWithBody(req, curBody)
+			}
+		}
+	}
 	// Custom session-id header: name is user-configured, value is THIS run's
 	// session id (norma stashes it on the context via transcript.WithSessionID).
 	// Stable across a session's turns and distinct across sessions — exactly what
@@ -542,9 +614,24 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	}
 
 	// Tee rather than read: a 200 is an SSE stream that must keep streaming. The
-	// 429 branch below reads through this wrapper, so its body lands in the
-	// capture before being replaced.
+	// 400/422/429 branches below read through this wrapper, so their bodies land in
+	// the capture before being replaced.
 	resp.Body = capt.TeeResponse(resp.StatusCode, resp.Body)
+
+	// Normalize llama-server / local gateway context-overflow 400 errors (e.g.
+	// "exceed_context_size_error" / "exceeds the available context size") so
+	// norma's compaction.IsOverflow(err) recognizes them and triggers Reactive()
+	// auto-compaction + retry instead of failing the worker with model_error.
+	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity {
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr == nil && isContextOverflowMessage(string(body)) {
+			body = normalizeContextOverflowBody(body)
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		resp.ContentLength = int64(len(body))
+		return resp, nil
+	}
 
 	if resp.StatusCode != http.StatusTooManyRequests {
 		return resp, nil
@@ -582,6 +669,179 @@ func requestBodySnapshot(req *http.Request) string {
 	return string(b)
 }
 
+func injectIDSlot(body []byte, slot int) ([]byte, bool) {
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err != nil || payload == nil {
+		return nil, false
+	}
+	encoded, err := json.Marshal(slot)
+	if err != nil {
+		return nil, false
+	}
+	payload["id_slot"] = encoded
+	out, err := json.Marshal(payload)
+	return out, err == nil
+}
+
+// isContextOverflowMessage recognizes llama.cpp / llama-server and local gateway
+// context-overflow error bodies that do not contain OpenAI's exact "context_length"
+// or "too long" substrings expected by norma/compaction.IsOverflow.
+func isContextOverflowMessage(body string) bool {
+	low := strings.ToLower(body)
+	return strings.Contains(low, "exceed_context_size_error") ||
+		strings.Contains(low, "exceeds the available context size") ||
+		strings.Contains(low, "exceeds context") ||
+		strings.Contains(low, "prompt exceeds") ||
+		strings.Contains(low, "context window exceeded")
+}
+
+// normalizeContextOverflowBody appends the standard "context_length_exceeded"
+// token into a JSON error payload (or raw text fallback) so norma's
+// compaction.IsOverflow(err) always triggers Reactive() auto-compaction.
+func normalizeContextOverflowBody(body []byte) []byte {
+	low := strings.ToLower(string(body))
+	if strings.Contains(low, "context_length") || strings.Contains(low, "maximum context") || strings.Contains(low, "too long") {
+		return body
+	}
+	var root map[string]any
+	if err := json.Unmarshal(body, &root); err == nil {
+		if errObj, ok := root["error"].(map[string]any); ok {
+			msg, _ := errObj["message"].(string)
+			errObj["message"] = strings.TrimSpace(msg) + " (maximum context length exceeded: context_length_exceeded)"
+			if out, merr := json.Marshal(root); merr == nil {
+				return out
+			}
+		}
+	}
+	return append(append([]byte(nil), body...), []byte(" (maximum context length exceeded: context_length_exceeded)")...)
+}
+
+func stripIDSlot(body []byte) ([]byte, bool) {
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err != nil || payload == nil {
+		return nil, false
+	}
+	if _, exists := payload["id_slot"]; !exists {
+		return nil, false
+	}
+	delete(payload, "id_slot")
+	out, err := json.Marshal(payload)
+	return out, err == nil
+}
+
+// sanitizeOrphanToolMessages ensures OpenAI Chat Completions message arrays
+// never contain unpaired assistant tool_calls or orphaned role="tool" outputs
+// (which can occur after mid-chain compaction or interrupted tool turns and
+// otherwise trigger HTTP 400 from llama-server / OpenAI-compatible gateways).
+func sanitizeOrphanToolMessages(body []byte) ([]byte, bool) {
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err != nil || payload == nil {
+		return nil, false
+	}
+	rawMsgs, ok := payload["messages"]
+	if !ok || len(rawMsgs) == 0 {
+		return nil, false
+	}
+	var msgs []json.RawMessage
+	if err := json.Unmarshal(rawMsgs, &msgs); err != nil || len(msgs) == 0 {
+		return nil, false
+	}
+
+	type msgHeader struct {
+		Role       string            `json:"role"`
+		ToolCallID string            `json:"tool_call_id"`
+		ToolCalls  []json.RawMessage `json:"tool_calls"`
+		Content    json.RawMessage   `json:"content"`
+	}
+	type toolCallIDOnly struct {
+		ID string `json:"id"`
+	}
+
+	// Pass 1: collect all tool_call_ids that have a role="tool" response.
+	headers := make([]msgHeader, len(msgs))
+	responded := make(map[string]bool)
+	for i, raw := range msgs {
+		_ = json.Unmarshal(raw, &headers[i])
+		if headers[i].Role == "tool" && headers[i].ToolCallID != "" {
+			responded[headers[i].ToolCallID] = true
+		}
+	}
+
+	// Pass 2: keep only matched assistant tool_calls and tool responses whose
+	// matching assistant tool_call appeared earlier.
+	emitted := make(map[string]bool)
+	cleaned := make([]json.RawMessage, 0, len(msgs))
+	changed := false
+
+	isEmptyContent := func(raw json.RawMessage) bool {
+		s := strings.TrimSpace(string(raw))
+		return s == "" || s == "null" || s == `""`
+	}
+
+	for i, raw := range msgs {
+		h := headers[i]
+		switch h.Role {
+		case "assistant":
+			if len(h.ToolCalls) == 0 {
+				cleaned = append(cleaned, raw)
+				continue
+			}
+			keptCalls := make([]json.RawMessage, 0, len(h.ToolCalls))
+			for _, tc := range h.ToolCalls {
+				var meta toolCallIDOnly
+				if json.Unmarshal(tc, &meta) == nil && meta.ID != "" && responded[meta.ID] {
+					keptCalls = append(keptCalls, tc)
+					emitted[meta.ID] = true
+				}
+			}
+			if len(keptCalls) == len(h.ToolCalls) {
+				cleaned = append(cleaned, raw)
+				continue
+			}
+			changed = true
+			if len(keptCalls) == 0 && isEmptyContent(h.Content) {
+				// Entire assistant turn was dangling tool_calls; drop it.
+				continue
+			}
+			var msgMap map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &msgMap); err != nil {
+				cleaned = append(cleaned, raw)
+				continue
+			}
+			if len(keptCalls) == 0 {
+				delete(msgMap, "tool_calls")
+			} else {
+				enc, err := json.Marshal(keptCalls)
+				if err == nil {
+					msgMap["tool_calls"] = enc
+				}
+			}
+			if encMsg, err := json.Marshal(msgMap); err == nil {
+				cleaned = append(cleaned, encMsg)
+			}
+		case "tool":
+			if h.ToolCallID == "" || !emitted[h.ToolCallID] {
+				changed = true
+				continue
+			}
+			cleaned = append(cleaned, raw)
+		default:
+			cleaned = append(cleaned, raw)
+		}
+	}
+
+	if !changed {
+		return nil, false
+	}
+	encMsgs, err := json.Marshal(cleaned)
+	if err != nil {
+		return nil, false
+	}
+	payload["messages"] = encMsgs
+	out, err := json.Marshal(payload)
+	return out, err == nil
+}
+
 func cloneRequestWithBody(req *http.Request, body []byte) *http.Request {
 	cloned := req.Clone(req.Context())
 	payload := append([]byte(nil), body...)
@@ -593,8 +853,9 @@ func cloneRequestWithBody(req *http.Request, body []byte) *http.Request {
 	return cloned
 }
 
-func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Client, error) {
+func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string, localEndpoints ...bool) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	localEndpoint := len(localEndpoints) > 0 && localEndpoints[0]
 	proxy = strings.TrimSpace(proxy)
 	if proxy == "" {
 		transport.Proxy = nil // empty = direct; no fallback to the HTTP_PROXY/HTTPS_PROXY env vars
@@ -612,7 +873,7 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Clie
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
-	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey), userAgent: strings.TrimSpace(userAgent)}}, nil
+	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey), userAgent: strings.TrimSpace(userAgent), localEndpoint: localEndpoint}}, nil
 }
 
 // MaxUserAgentLen bounds a custom User-Agent value. Generous for real UA strings

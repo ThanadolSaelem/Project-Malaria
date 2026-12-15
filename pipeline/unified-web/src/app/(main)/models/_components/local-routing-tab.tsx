@@ -59,7 +59,7 @@ export function LocalRoutingTab({
   }, [linkedProfiles, selectedId]);
 
   const profile = linkedProfiles.find((p) => p.id === selectedId) ?? linkedProfiles[0] ?? null;
-  const slotK = slotCtxToProfileK(slotCtxSize);
+  const slotK = slotCtxToProfileK(slotCtxSize, slot.parallel_slots);
 
   const [name, setName] = React.useState("");
   const [baseUrl, setBaseUrl] = React.useState("http://litellm:4000/v1");

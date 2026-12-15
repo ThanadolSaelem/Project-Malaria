@@ -230,21 +230,30 @@ function SyncWorkbench() {
   const [tasks, setTasks] = React.useState<SSTask[]>([]);
   const [loading, setLoading] = React.useState(false);
   const [search, setSearch] = React.useState("");
+  const [searchQuery, setSearchQuery] = React.useState("");
   const [page, setPage] = React.useState(1);
   const [selected, setSelected] = React.useState<Set<string>>(new Set());
 
   const [syncing, setSyncing] = React.useState(false);
   const [result, setResult] = React.useState<Awaited<ReturnType<typeof api.ssSync>> | null>(null);
 
+  React.useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setPage(1);
+      setSearchQuery(search.trim());
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
   const load = React.useCallback(() => {
     setLoading(true);
     setSelected(new Set());
     const fn =
       dimension === "project"
-        ? api.ssProjects(page, 50, search).then((r) => setProjects(r.projects))
-        : api.ssTasks(page, 50, search).then(setTasks);
+        ? api.ssProjects(page, 50, searchQuery).then((r) => setProjects(r.projects))
+        : api.ssTasks(page, 50, searchQuery).then(setTasks);
     fn.catch((e) => toast.error(`Failed to load the list: ${e.message}`)).finally(() => setLoading(false));
-  }, [dimension, page, search]);
+  }, [dimension, page, searchQuery]);
 
   React.useEffect(() => {
     load();
@@ -396,7 +405,7 @@ function SyncWorkbench() {
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   setPage(1);
-                  load();
+                  setSearchQuery(search.trim());
                 }
               }}
             />

@@ -223,7 +223,12 @@ export function RunSettingsPanel({
     () => linkedProfiles.find((p) => p.is_default) ?? null,
     [linkedProfiles],
   );
-  const draftCtxK = slotCtxToProfileK(draft.ctx_size);
+  const draftParallelSlots = Math.max(1, Math.floor(Number(draft.parallel_slots) || 1));
+  const draftPerSlotTokens = Math.floor((draft.ctx_size || 0) / draftParallelSlots);
+  const draftCtxK = slotCtxToProfileK(draft.ctx_size, draftParallelSlots);
+  const isQwen4Frost = /(?:qwen4|dark-frost|cyber-frost)/i.test(
+    `${draft.model_path || ""} ${draft.alias || ""} ${draft.label || ""}`,
+  );
   const staleLinkedProfiles = React.useMemo(
     () => linkedProfiles.filter((p) => effectiveCompactionK(p.context_window_k ?? 0) !== draftCtxK),
     [linkedProfiles, draftCtxK],
@@ -232,7 +237,7 @@ export function RunSettingsPanel({
   async function syncLinkedProfilesContext(ctxSize: number, silent = false) {
     const targets = findLinkedProfilesForSlot(draft, profiles);
     if (targets.length === 0) return;
-    const targetK = slotCtxToProfileK(ctxSize);
+    const targetK = slotCtxToProfileK(ctxSize, draftParallelSlots);
     const toUpdate = targets.filter((p) => (p.context_window_k ?? 0) !== targetK);
     if (toUpdate.length === 0) return;
     setSyncingProfiles(true);
@@ -784,8 +789,19 @@ export function RunSettingsPanel({
 
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="text-muted-foreground">
-                    ใช้ค่านี้เป็นทั้งความจุ <code className="font-mono">llama-server</code> และเพดาน{" "}
-                    <b>Auto-Compression</b> ของ Agent โดยอัตโนมัติ ({draftCtxK}K · {draft.ctx_size.toLocaleString()} tokens)
+                    {draftParallelSlots > 1 ? (
+                      <>
+                        ความจุรวม <code className="font-mono">{draft.ctx_size.toLocaleString()}</code> tokens ÷{" "}
+                        <code className="font-mono">{draftParallelSlots} slots</code> ={" "}
+                        <code className="font-mono">{draftPerSlotTokens.toLocaleString()}</code> tokens/slot → เพดาน{" "}
+                        <b>Auto-Compression</b> ของ Agent ล็อกที่ <b>{draftCtxK}K/slot</b> โดยอัตโนมัติ
+                      </>
+                    ) : (
+                      <>
+                        ใช้ค่านี้เป็นทั้งความจุ <code className="font-mono">llama-server</code> และเพดาน{" "}
+                        <b>Auto-Compression</b> ของ Agent โดยอัตโนมัติ ({draftCtxK}K · {draft.ctx_size.toLocaleString()} tokens)
+                      </>
+                    )}
                   </span>
                   {staleLinkedProfiles.length > 0 && (
                     <Button
@@ -831,6 +847,12 @@ export function RunSettingsPanel({
                       </button>
                     ))}
                   </div>
+                  {isQwen4Frost && (draft.reasoning_effort || "") === "medium" && (
+                    <p className="text-[11px] text-amber-600 dark:text-amber-500">
+                      โมเดลตระกูล Dark-Frost/Qwen4 รองรับเฉพาะ off / low / high / xhigh — ระบบจะส่งค่า Medium เป็น{" "}
+                      <code className="font-mono">low</code> อัตโนมัติเมื่อ Reload
+                    </p>
+                  )}
                 </div>
 
                 <div className="grid min-w-0 gap-2">

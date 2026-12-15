@@ -635,6 +635,24 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		recentDone = recentDone[:recentDoneCap]
 	}
 	out["recent_done_intents"] = compactIntents(recentDone, parentsOf, yieldsOf)
+	// approaches_tried ledger: compact list of dead-end / zero-finding finished intents
+	// so planner & workers never repeat already-exhausted techniques.
+	findingIDSet := make(map[int64]bool, len(vulnNodes))
+	for _, fn := range vulnNodes {
+		findingIDSet[fn.ID] = true
+	}
+	factSummaryByID := make(map[int64]string, len(factNodes))
+	for _, fn := range factNodes {
+		var fp map[string]any
+		if json.Unmarshal(fn.Payload, &fp) == nil {
+			if s, _ := fp["summary"].(string); strings.TrimSpace(s) != "" {
+				factSummaryByID[fn.ID] = strings.TrimSpace(s)
+			}
+		}
+	}
+	if ledger := buildApproachesTried(recentDone, yieldsOf, findingIDSet, factSummaryByID); len(ledger) > 0 {
+		out["approaches_tried"] = ledger
+	}
 	// cold-digest §6.1: the folded cold region's digest bodies, newest-member first,
 	// capped at N; truncated older digests are given as bare ids (still expandable via
 	// expand_digest) so the cold region's only exit doesn't grow without bound.
@@ -706,6 +724,72 @@ func inheritedMap(m map[string]any, sourceTaskID int64) map[string]any {
 	m["source_task_id"] = sourceTaskID
 	m["inherited"] = true
 	return m
+}
+
+// buildApproachesTried extracts a compact dead-end ledger of finished intents
+// (blocked/exhausted or done with zero findings) so subsequent rounds and
+// workers pivot instead of repeating failed attempts.
+func buildApproachesTried(finished []*db.Node, yieldsOf map[int64][]int64, findingIDs map[int64]bool, factSummaries map[int64]string) []map[string]any {
+	const maxEntries = 12
+	const maxDirRunes = 140
+	const maxOutRunes = 160
+	clip := func(s string, limit int) string {
+		s = strings.TrimSpace(strings.Join(strings.Fields(s), " "))
+		r := []rune(s)
+		if len(r) <= limit {
+			return s
+		}
+		return string(r[:limit]) + "…"
+	}
+	out := make([]map[string]any, 0, maxEntries)
+	for _, n := range finished {
+		if len(out) >= maxEntries {
+			break
+		}
+		if n == nil {
+			continue
+		}
+		// Skip intents that produced at least one confirmed finding (not a dead-end).
+		yieldedFinding := false
+		var outcome string
+		for _, yid := range yieldsOf[n.ID] {
+			if findingIDs[yid] {
+				yieldedFinding = true
+				break
+			}
+			if outcome == "" {
+				if sum := factSummaries[yid]; sum != "" {
+					outcome = sum
+				}
+			}
+		}
+		if yieldedFinding {
+			continue
+		}
+		var p map[string]any
+		_ = json.Unmarshal(n.Payload, &p)
+		dir, _ := p["direction"].(string)
+		if strings.TrimSpace(dir) == "" {
+			dir, _ = p["text"].(string)
+		}
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		entry := map[string]any{
+			"intent_id": n.ID,
+			"state":     n.State,
+			"direction": clip(dir, maxDirRunes),
+		}
+		if outcome != "" {
+			entry["outcome"] = clip(outcome, maxOutRunes)
+		} else if reason, _ := p["reason"].(string); strings.TrimSpace(reason) != "" {
+			entry["outcome"] = clip(reason, maxOutRunes)
+		} else {
+			entry["outcome"] = n.State + " (no finding)"
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 const (

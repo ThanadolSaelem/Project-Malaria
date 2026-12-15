@@ -21,6 +21,8 @@ type sharedWorkspaceContext struct {
 	WorkspacePath        string   `json:"workspace_path,omitempty"`
 	BundleID             int64    `json:"bundle_id,omitempty"`
 	ScanMode             string   `json:"scan_mode,omitempty"`
+	ScanEngine           string   `json:"scan_engine,omitempty"` // deep | quick
+	QuickGates           []string `json:"quick_gates,omitempty"`
 	ComplianceTemplate   string   `json:"compliance_template,omitempty"`
 	ComplianceCategories []string `json:"compliance_categories,omitempty"`
 	UpdatedAt            string   `json:"updated_at,omitempty"`
@@ -48,6 +50,8 @@ type sharedContextResponse struct {
 	WorkspacePath         string              `json:"workspace_path,omitempty"`
 	BundleID              int64               `json:"bundle_id,omitempty"`
 	ScanMode              string              `json:"scan_mode,omitempty"`
+	ScanEngine            string              `json:"scan_engine,omitempty"`
+	QuickGates            []string            `json:"quick_gates,omitempty"`
 	ComplianceTemplate    string              `json:"compliance_template,omitempty"`
 	ComplianceCategories  []string            `json:"compliance_categories,omitempty"`
 	Source                string              `json:"source,omitempty"`
@@ -92,6 +96,20 @@ func (s *Server) saveSharedContext(state sharedWorkspaceContext) error {
 	}
 	if state.ScanMode == "" && prev.ScanMode != "" {
 		state.ScanMode = prev.ScanMode
+	}
+	state.ScanEngine = strings.ToLower(strings.TrimSpace(state.ScanEngine))
+	if state.ScanEngine == "" {
+		if prev.ScanEngine != "" {
+			state.ScanEngine = prev.ScanEngine
+		} else {
+			state.ScanEngine = "deep"
+		}
+	}
+	if state.ScanEngine != "quick" {
+		state.ScanEngine = "deep"
+	}
+	if len(state.QuickGates) == 0 && len(prev.QuickGates) > 0 && state.Source != "quick_gates_policy" {
+		state.QuickGates = prev.QuickGates
 	}
 	state.ComplianceTemplate = strings.TrimSpace(state.ComplianceTemplate)
 	if state.ComplianceTemplate == "" {
@@ -328,6 +346,10 @@ func (s *Server) buildSharedContextResponse() sharedContextResponse {
 	if tplName == "" {
 		tplName = "adaptive_hunter"
 	}
+	engName := strings.ToLower(strings.TrimSpace(state.ScanEngine))
+	if engName != "quick" {
+		engName = "deep"
+	}
 	resp := sharedContextResponse{
 		TaskID:                state.TaskID,
 		ConversationID:        state.ConversationID,
@@ -335,6 +357,8 @@ func (s *Server) buildSharedContextResponse() sharedContextResponse {
 		WorkspacePath:         state.WorkspacePath,
 		BundleID:              state.BundleID,
 		ScanMode:              state.ScanMode,
+		ScanEngine:            engName,
+		QuickGates:            state.QuickGates,
 		ComplianceTemplate:    tplName,
 		ComplianceCategories:  state.ComplianceCategories,
 		Source:                state.Source,
@@ -384,6 +408,8 @@ func (s *Server) putSharedContext(w http.ResponseWriter, r *http.Request) {
 		WorkspacePath        string   `json:"workspace_path"`
 		BundleID             int64    `json:"bundle_id"`
 		ScanMode             string   `json:"scan_mode"`
+		ScanEngine           string   `json:"scan_engine"`
+		QuickGates           []string `json:"quick_gates"`
 		ComplianceTemplate   string   `json:"compliance_template"`
 		ComplianceCategories []string `json:"compliance_categories"`
 		Source               string   `json:"source"`
@@ -407,7 +433,7 @@ func (s *Server) putSharedContext(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		// Preserve active task when only scan_mode / compliance_template policy is updated
-		if req.Source == "compliance_policy" || req.Source == "chat_policy" {
+		if req.Source == "compliance_policy" || req.Source == "chat_policy" || req.Source == "quick_gates_policy" {
 			req.TaskID = prev.TaskID
 			if req.ConversationID <= 0 {
 				req.ConversationID = prev.ConversationID
@@ -426,6 +452,8 @@ func (s *Server) putSharedContext(w http.ResponseWriter, r *http.Request) {
 		WorkspacePath:        req.WorkspacePath,
 		BundleID:             req.BundleID,
 		ScanMode:             req.ScanMode,
+		ScanEngine:           req.ScanEngine,
+		QuickGates:           req.QuickGates,
 		ComplianceTemplate:   req.ComplianceTemplate,
 		ComplianceCategories: req.ComplianceCategories,
 		Source:               req.Source,

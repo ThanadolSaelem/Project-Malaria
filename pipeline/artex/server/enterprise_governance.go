@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/quickscan"
 )
 
 // EvaluateTaskQualityGate implements AppScan's Control-Plane Separation of Duty
@@ -232,6 +233,10 @@ func (s *Server) enterpriseTaskOverview(w http.ResponseWriter, r *http.Request) 
 		gate, _ = s.EvaluateTaskQualityGate(tid, "control_plane")
 	}
 	profile, _ := s.m.pg.GetTaskScanProfile(tid)
+	if profile != nil {
+		profile.QuickRunning = s.isQuickScanRunning(tid)
+	}
+	quickModelPID, _ := s.quickScanLLMSettings()
 	fixGroups, _ := s.m.pg.BuildFixGroups(tid)
 	findings, _ := s.m.pg.ListEnterpriseFindings(tid, true)
 	var bundle *db.ScanContextBundle
@@ -242,12 +247,14 @@ func (s *Server) enterpriseTaskOverview(w http.ResponseWriter, r *http.Request) 
 	bundles, _ := s.m.pg.ListScanBundles()
 
 	writeJSON(w, 200, map[string]any{
-		"ok":          true,
-		"task_id":     tid,
-		"gate":        gate,
-		"profile":     profile,
-		"correlation": corr,
-		"fix_groups":  fixGroups,
+		"ok":                          true,
+		"task_id":                     tid,
+		"gate":                        gate,
+		"profile":                     profile,
+		"quick_scan_gates":            quickscan.AllGates(),
+		"quick_scan_model_profile_id": quickModelPID,
+		"correlation":                 corr,
+		"fix_groups":                  fixGroups,
 		"findings":    findings,
 		"bundle":      bundle,
 		"baselines":   baselines,
@@ -410,10 +417,13 @@ func (s *Server) enterpriseUpdateScanProfile(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	var req struct {
-		ScanMode            string `json:"scan_mode"`
-		BaselineTaskID      int64  `json:"baseline_task_id"`
-		BundleID            int64  `json:"bundle_id"`
-		IsReferenceBaseline *bool  `json:"is_reference_baseline"`
+		ScanMode            string   `json:"scan_mode"`
+		ScanEngine          string   `json:"scan_engine"`
+		QuickModelProfileID *int64   `json:"quick_model_profile_id"`
+		QuickGates          []string `json:"quick_gates"`
+		BaselineTaskID      int64    `json:"baseline_task_id"`
+		BundleID            int64    `json:"bundle_id"`
+		IsReferenceBaseline *bool    `json:"is_reference_baseline"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -421,10 +431,19 @@ func (s *Server) enterpriseUpdateScanProfile(w http.ResponseWriter, r *http.Requ
 	}
 	cur, _ := s.m.pg.GetTaskScanProfile(tid)
 	if cur == nil {
-		cur = &db.TaskScanProfile{TaskID: tid, ScanMode: "full"}
+		cur = &db.TaskScanProfile{TaskID: tid, ScanMode: "full", ScanEngine: "deep"}
 	}
 	if req.ScanMode != "" {
 		cur.ScanMode = req.ScanMode
+	}
+	if req.ScanEngine == "quick" || req.ScanEngine == "deep" {
+		cur.ScanEngine = req.ScanEngine
+	}
+	if req.QuickModelProfileID != nil {
+		cur.QuickModelProfileID = *req.QuickModelProfileID
+	}
+	if req.QuickGates != nil {
+		cur.QuickGates = req.QuickGates
 	}
 	if req.BaselineTaskID >= 0 {
 		cur.BaselineTaskID = req.BaselineTaskID
@@ -443,6 +462,7 @@ func (s *Server) enterpriseUpdateScanProfile(w http.ResponseWriter, r *http.Requ
 	if cur.BaselineTaskID > 0 && (cur.ScanMode == "test_only" || cur.ScanMode == "retest") {
 		copied, _ = s.copyBaselineAssetsToTask(cur.BaselineTaskID, tid)
 	}
+	cur.QuickRunning = s.isQuickScanRunning(tid)
 	writeJSON(w, 200, map[string]any{"ok": true, "profile": cur, "baseline_assets_inherited": copied})
 }
 
@@ -455,17 +475,12 @@ func (s *Server) enterpriseRunScanOperation(w http.ResponseWriter, r *http.Reque
 		writeErr(w, 400, "invalid task id")
 		return
 	}
-	var req struct {
-		Operation      string `json:"operation"` // full | explore_only | test_only | retest | report_only
-		BaselineTaskID int64  `json:"baseline_task_id"`
-		BundleID       int64  `json:"bundle_id"`
-		TemplateID     string `json:"template_id"`
-	}
+	var req ScanOperationOptions
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	res, err := s.executeScanOperation(r.Context(), tid, req.Operation, req.BaselineTaskID, req.BundleID, req.TemplateID)
+	res, err := s.executeScanOperationWithOptions(r.Context(), tid, req)
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return
@@ -474,45 +489,125 @@ func (s *Server) enterpriseRunScanOperation(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) executeScanOperation(ctx context.Context, taskID int64, operation string, baselineID, bundleID int64, templateID string) (map[string]any, error) {
-	op := strings.ToLower(strings.TrimSpace(operation))
+	return s.executeScanOperationWithOptions(ctx, taskID, ScanOperationOptions{
+		Operation:      operation,
+		BaselineTaskID: baselineID,
+		BundleID:       bundleID,
+		TemplateID:     templateID,
+	})
+}
+
+func (s *Server) executeScanOperationWithOptions(ctx context.Context, taskID int64, opts ScanOperationOptions) (map[string]any, error) {
+	op := strings.ToLower(strings.TrimSpace(opts.Operation))
 	if op == "" {
 		op = "full"
 	}
+	opts.Operation = op
 	t, ok := s.m.Task(strconv.FormatInt(taskID, 10))
 	if !ok || t == nil {
 		return nil, fmt.Errorf("task #%d not found", taskID)
 	}
 	prof, _ := s.m.pg.GetTaskScanProfile(taskID)
 	if prof == nil {
-		prof = &db.TaskScanProfile{TaskID: taskID}
+		prof = &db.TaskScanProfile{TaskID: taskID, ScanEngine: "deep"}
 	}
 	prof.ScanMode = op
-	if baselineID > 0 {
-		prof.BaselineTaskID = baselineID
+	eng := strings.ToLower(strings.TrimSpace(opts.ScanEngine))
+	if eng == "quick" || eng == "deep" {
+		prof.ScanEngine = eng
 	}
-	if bundleID > 0 {
-		prof.BundleID = bundleID
+	if prof.ScanEngine == "" {
+		prof.ScanEngine = "deep"
+	}
+	if opts.QuickModelProfileID > 0 {
+		prof.QuickModelProfileID = opts.QuickModelProfileID
+	}
+	if len(opts.QuickGates) > 0 {
+		prof.QuickGates = opts.QuickGates
+	}
+	if opts.BaselineTaskID > 0 {
+		prof.BaselineTaskID = opts.BaselineTaskID
+	}
+	if opts.BundleID > 0 {
+		prof.BundleID = opts.BundleID
 	}
 	_ = s.m.pg.UpsertTaskScanProfile(*prof)
 
+	if strings.TrimSpace(opts.TemplateID) != "" {
+		sc := s.loadSharedContext()
+		sc.TaskID = taskID
+		sc.ComplianceTemplate = strings.TrimSpace(opts.TemplateID)
+		sc.ScanMode = op
+		sc.ScanEngine = prof.ScanEngine
+		sc.Source = "governance_operation"
+		_ = s.saveSharedContext(sc)
+		go s.syncComplianceTemplateToControlPlane(taskID, sc.ComplianceTemplate, nil)
+	}
+
 	var inherited int64
-	if prof.BaselineTaskID > 0 && (op == "test_only" || op == "retest") {
+	if prof.BaselineTaskID > 0 && (op == "test_only" || op == "retest" || op == "retry_failed") {
 		inherited, _ = s.copyBaselineAssetsToTask(prof.BaselineTaskID, taskID)
 	}
 
-	switch op {
-	case "report_only":
+	if op == "report_only" {
 		corr, _ := s.m.pg.CorrelateTaskFindings(taskID)
 		gate, _ := s.EvaluateTaskQualityGate(taskID, "control_plane")
 		return map[string]any{
 			"ok":          true,
 			"operation":   "report_only",
+			"scan_engine": prof.ScanEngine,
 			"task_id":     taskID,
 			"correlation": corr,
 			"gate":        gate,
 			"message":     "Correlated findings and evaluated Quality Gate (ready to generate Report Only without re-scanning).",
 		}, nil
+	}
 
+	// Quick Scan Engine: run deterministic Gate Pipeline + Single-Model AI Orchestrator.
+	if prof.ScanEngine == "quick" {
+		res, err := s.startQuickScan(taskID, t, prof, opts)
+		if err != nil {
+			return nil, err
+		}
+		if inherited > 0 {
+			res["baseline_assets_inherited"] = inherited
+		}
+		return res, nil
+	}
+
+	// Deep Scan Engine: stop any active Quick Scan goroutine and resume full autonomous AI.
+	s.stopQuickScan(taskID)
+
+	if op == "retry_failed" {
+		var failedList []string
+		for _, g := range prof.GateResults {
+			if quickscan.IsFailedOutcome(g.Outcome) {
+				failedList = append(failedList, fmt.Sprintf("%s (%s: %s)", g.GateID, g.GateName, g.FailureCode))
+			}
+		}
+		if t.Store != nil {
+			summary := fmt.Sprintf("[DeepScan Escalation] Deep-dive on gates that Quick Scan could not resolve (%s)", strings.Join(failedList, "; "))
+			if len(failedList) == 0 {
+				summary = "[DeepScan Escalation] Run deep autonomous investigation on remaining untested areas"
+			}
+			in, _ := json.Marshal(map[string]any{
+				"task_id": strconv.FormatInt(taskID, 10),
+				"summary": summary,
+			})
+			_, _ = s.mcpCallDomainTool(ctx, in, true, "add_intent")
+		}
+		s.engine.Resume(t)
+		return map[string]any{
+			"ok":           true,
+			"operation":    "retry_failed",
+			"scan_engine":  "deep",
+			"task_id":      taskID,
+			"failed_gates": failedList,
+			"message":      fmt.Sprintf("ส่งต่อด่านที่ไม่ผ่านไปยัง Deep Scan (%d ด่าน) เรียบร้อยแล้ว", len(failedList)),
+		}, nil
+	}
+
+	switch op {
 	case "explore_only":
 		// Add an explicit exploration-only intent and mark as Reference Baseline candidate.
 		if t.Store != nil {

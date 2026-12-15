@@ -453,7 +453,26 @@ class Report:
             s = re.sub(r"ในโหมด\s*TestOnly\b", "เพิ่มเติมเชิงลึก", s, flags=re.IGNORECASE)
             s = re.sub(r"\bOSiint\b", "OSINT", s, flags=re.IGNORECASE)
             if _CJK_RUN_RE.search(s):
-                s = _CJK_RUN_RE.sub("อักษรภาษาต่างประเทศ", s)
+                _cjk_map = {
+                    "候选": "Candidate",
+                    "确认": "ยืนยันแล้ว",
+                    "漏洞": "ช่องโหว่",
+                    "主机": "โฮสต์",
+                    "端口": "พอร์ต",
+                    "攻击者": "ผู้โจมตี",
+                    "服务器": "เซิร์ฟเวอร์",
+                    "防火墙": "ไฟร์วอลล์",
+                    "证据": "หลักฐาน",
+                    "可能": "อาจเป็นไปได้",
+                    "意图": "วัตถุประสงค์",
+                }
+                for _ck, _th in _cjk_map.items():
+                    if _ck in s:
+                        s = s.replace(_ck, _th)
+                if _CJK_RUN_RE.search(s):
+                    import logging as _lg
+                    _lg.getLogger("build_report").warning("Stripped stray CJK characters from report text")
+                    s = _CJK_RUN_RE.sub("", s)
             s = re.sub(r"  +", " ", s)
         return s
 

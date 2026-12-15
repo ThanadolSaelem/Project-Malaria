@@ -482,6 +482,7 @@ type Agent struct {
 	Builtin          bool   `json:"builtin"`
 	Enabled          bool   `json:"enabled"`
 	LLMProfileID     *int64 `json:"llm_profile_id"`    // bound LLM profile; nil = follow the task/conversation pin, then fall back to the globally active one
+	LLMSlot          *int   `json:"llm_slot"`          // llama-server id_slot; nil = no role pin
 	MaxTurns         int    `json:"max_turns"`         // max turns per run; 0 = unlimited
 	RunSecs          int    `json:"run_seconds"`       // worker per-run wall-clock limit (seconds); 0 = unlimited
 	WebSearch        bool   `json:"web_search"`        // whether web search is enabled (gated by the system-wide switch)
@@ -501,15 +502,20 @@ type Agent struct {
 	TriggerMaxParallel int    `json:"trigger_max_parallel"`
 }
 
-const agentCols = `id,key,name,COALESCE(description,''),role,builtin,enabled,COALESCE(max_turns,0),COALESCE(run_seconds,600),COALESCE(web_search,false),COALESCE(interactive_shell,false),COALESCE(wrapup_prompt,''),COALESCE(wrapup_max_turns,0),COALESCE(task_timeout_wrapup_prompt,''),COALESCE(task_timeout_wrapup_max_turns,0),COALESCE(trigger_run_mode,'serial'),COALESCE(trigger_merge_mode,'all'),COALESCE(trigger_max_parallel,5),llm_profile_id`
+const agentCols = `id,key,name,COALESCE(description,''),role,builtin,enabled,COALESCE(max_turns,0),COALESCE(run_seconds,600),COALESCE(web_search,false),COALESCE(interactive_shell,false),COALESCE(wrapup_prompt,''),COALESCE(wrapup_max_turns,0),COALESCE(task_timeout_wrapup_prompt,''),COALESCE(task_timeout_wrapup_max_turns,0),COALESCE(trigger_run_mode,'serial'),COALESCE(trigger_merge_mode,'all'),COALESCE(trigger_max_parallel,5),llm_profile_id,llm_slot`
 
 func scanAgent(sc interface{ Scan(...any) error }) (*Agent, error) {
 	var a Agent
 	var prof sql.NullInt64 // llm_profile_id is nullable: NULL when unbound
-	err := sc.Scan(&a.ID, &a.Key, &a.Name, &a.Description, &a.Role, &a.Builtin, &a.Enabled, &a.MaxTurns, &a.RunSecs, &a.WebSearch, &a.InteractiveShell, &a.WrapupPrompt, &a.WrapupMaxTurns, &a.TaskTimeoutWrapupPrompt, &a.TaskTimeoutWrapupMaxTurns, &a.TriggerRunMode, &a.TriggerMergeMode, &a.TriggerMaxParallel, &prof)
+	var slot sql.NullInt64 // llm_slot is nullable: NULL when no llama-server slot is pinned
+	err := sc.Scan(&a.ID, &a.Key, &a.Name, &a.Description, &a.Role, &a.Builtin, &a.Enabled, &a.MaxTurns, &a.RunSecs, &a.WebSearch, &a.InteractiveShell, &a.WrapupPrompt, &a.WrapupMaxTurns, &a.TaskTimeoutWrapupPrompt, &a.TaskTimeoutWrapupMaxTurns, &a.TriggerRunMode, &a.TriggerMergeMode, &a.TriggerMaxParallel, &prof, &slot)
 	if err == nil && prof.Valid {
 		v := prof.Int64
 		a.LLMProfileID = &v
+	}
+	if err == nil && slot.Valid {
+		v := int(slot.Int64)
+		a.LLMSlot = &v
 	}
 	return &a, err
 }
@@ -654,6 +660,16 @@ func (d *DB) SetAgentLLMProfile(key string, id *int64) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// SetAgentLLMSlot pins an agent to a llama-server request slot. nil clears the
+// pin so the router can omit id_slot; negative values are never valid.
+func (d *DB) SetAgentLLMSlot(key string, slot *int) error {
+	if slot != nil && *slot < 0 {
+		return fmt.Errorf("llm_slot must be non-negative")
+	}
+	_, err := d.Exec(`UPDATE agents SET llm_slot=$1 WHERE key=$2`, slot, key)
+	return err
 }
 
 // lockLLMProfileForReference makes the profile side of the shared lock-order

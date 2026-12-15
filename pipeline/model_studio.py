@@ -7,6 +7,8 @@ unified-gateway at /model-studio-api/*.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+import contextvars
 import json
 import os
 import re
@@ -22,6 +24,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 HERE = Path(__file__).resolve().parent
 MAC_DIR = HERE / "mac"
@@ -74,6 +77,12 @@ ENGINE_CANDIDATES = [
         "path": "/usr/bin/llama-server",
     },
 ]
+if os.name == "nt":
+    ENGINE_CANDIDATES.insert(0, {
+        "id": "windows-build",
+        "label": "Windows llama.cpp Release build",
+        "path": str(Path.home() / "llama.cpp" / "build" / "bin" / "Release" / "llama-server.exe"),
+    })
 
 SCAN_DIRS = [
     Path.home() / "Downloads",
@@ -377,6 +386,50 @@ def _default_slots() -> list[dict[str, Any]]:
     ]
 
 
+_CORE_ROLES: list[tuple[str, str, int]] = [
+    ("planner", "Planner / Orchestrator", 0),
+    ("worker", "Worker / Executor", 1),
+    ("mainagent", "Main Coordinator / Chat", 0),
+    ("quickscan", "Quick Scan (Single Model)", 0),
+]
+
+
+def _default_role_routing() -> dict[str, dict[str, Any]]:
+    return {
+        "planner": {"mode": "auto", "slot_id": "", "profile_id": None, "pinned_slot": None},
+        "worker": {"mode": "auto", "slot_id": "", "profile_id": None, "pinned_slot": None},
+        "mainagent": {"mode": "auto", "slot_id": "", "profile_id": None, "pinned_slot": None},
+        "quickscan": {"mode": "auto", "slot_id": "", "profile_id": None, "pinned_slot": None},
+    }
+
+
+def _normalize_role_routing(raw: Any) -> dict[str, dict[str, Any]]:
+    base = _default_role_routing()
+    if not isinstance(raw, dict):
+        return base
+    for role_key, _lbl, _def_slot in _CORE_ROLES:
+        item = raw.get(role_key)
+        if not isinstance(item, dict):
+            continue
+        mode = str(item.get("mode") or "auto").strip().lower()
+        if mode not in ("auto", "local", "profile"):
+            mode = "auto"
+        pid = item.get("profile_id")
+        try:
+            pid_int = int(pid) if pid not in (None, "", 0, "0") else None
+        except (TypeError, ValueError):
+            pid_int = None
+        base[role_key] = {
+            "mode": mode,
+            "slot_id": str(item.get("slot_id") or "").strip(),
+            "profile_id": pid_int,
+            # Slot ids are runtime assignments, never user-facing model choices.
+            # Ignore legacy pins so stale values cannot collide after model changes.
+            "pinned_slot": None,
+        }
+    return base
+
+
 def load_studio_config() -> dict[str, Any]:
     with _STUDIO_LOCK:
         if STUDIO_CONFIG_FILE.is_file():
@@ -398,10 +451,11 @@ def load_studio_config() -> dict[str, Any]:
                         if sid not in seen:
                             merged_slots.append(ds)
                     data["slots"] = merged_slots
+                    data["role_routing"] = _normalize_role_routing(data.get("role_routing"))
                     return data
             except Exception:
                 pass
-        data = {"version": 1, "slots": _default_slots()}
+        data = {"version": 1, "slots": _default_slots(), "role_routing": _default_role_routing()}
         _write_studio_config_unlocked(data)
         return data
 
@@ -889,6 +943,29 @@ def discover_engines(refresh: bool = False) -> list[dict[str, Any]]:
 # ── Memory Estimation & Command Builder ──────────────────────────────────────
 
 def get_total_ram_gib() -> float:
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = _MemoryStatusEx()
+            status.dwLength = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return round(status.ullTotalPhys / (1024 ** 3), 1)
+        except Exception:
+            pass
     if sys.platform == "darwin":
         try:
             res = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=2)
@@ -1092,8 +1169,9 @@ def build_slot_argv(slot: dict[str, Any], include_sandbox: bool = True) -> list[
     effort = str(slot.get("reasoning_effort") or "").strip().lower()
     is_qwen4_family = any(k in model_low for k in ("qwen4", "dark-frost", "cyber-frost"))
     if is_qwen4_family and effort == "medium":
-        # Qwen4 / Frost Jinja templates only accept: xhigh, high, low, off (medium raises HTTP 500!)
-        effort = "high"
+        # Qwen4 / Frost Jinja templates only accept: xhigh, high, low, off (medium raises HTTP 500!).
+        # Map medium -> low so multi-slot parallel runs stay fast and stay within worker turn budgets.
+        effort = "low"
     if effort:
         argv.extend(["--chat-template-kwargs", json.dumps({"reasoning_effort": effort})])
 
@@ -1211,7 +1289,29 @@ def build_shell_command(slot: dict[str, Any], include_sandbox: bool = False) -> 
 
 # ── Telemetry & Log Parsing ──────────────────────────────────────────────────
 
+def _parse_windows_netstat_listeners(output: str, port: int) -> list[int]:
+    found: set[int] = set()
+    wanted_port = str(int(port))
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[3].upper() != "LISTENING":
+            continue
+        local_port = parts[1].rsplit(":", 1)[-1]
+        if local_port == wanted_port and parts[4].isdigit():
+            found.add(int(parts[4]))
+    return sorted(found)
+
+
 def _listening_pids(port: int) -> list[int]:
+    if os.name == "nt":
+        try:
+            res = subprocess.run(
+                ["netstat", "-ano", "-p", "tcp"],
+                capture_output=True, text=True, timeout=4,
+            )
+            return _parse_windows_netstat_listeners(res.stdout or "", port)
+        except Exception:
+            return []
     if shutil.which("lsof"):
         try:
             res = subprocess.run(
@@ -1281,6 +1381,32 @@ def _batch_ps_metrics(pids: list[int]) -> dict[int, tuple[float, float, str, str
     clean_pids = sorted({int(p) for p in pids if int(p) > 0})
     out: dict[int, tuple[float, float, str, str]] = {}
     if not clean_pids:
+        return out
+    if os.name == "nt":
+        powershell = shutil.which("powershell.exe") or shutil.which("powershell")
+        if not powershell:
+            return out
+        id_list = ",".join(str(pid) for pid in clean_pids)
+        script = (
+            f"$ids=@({id_list}); Get-Process -Id $ids -ErrorAction SilentlyContinue | "
+            "ForEach-Object { [PSCustomObject]@{ pid=$_.Id; rss=$_.WorkingSet64; "
+            "uptime=([DateTime]::Now-$_.StartTime).ToString(); name=$_.ProcessName } } | "
+            "ConvertTo-Json -Compress"
+        )
+        try:
+            res = subprocess.run(
+                [powershell, "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True, text=True, timeout=4,
+            )
+            parsed = json.loads(res.stdout or "[]")
+            items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+            for item in items:
+                pid = int(item.get("pid") or 0)
+                if pid:
+                    rss_gib = round(int(item.get("rss") or 0) / (1024 ** 3), 2)
+                    out[pid] = (rss_gib, 0.0, str(item.get("uptime") or ""), str(item.get("name") or ""))
+        except Exception:
+            pass
         return out
     try:
         res = subprocess.run(
@@ -1537,6 +1663,8 @@ def get_full_state(force_refresh: bool = False) -> dict[str, Any]:
             })
 
     total_ram = get_total_ram_gib()
+    role_routing = _normalize_role_routing(studio.get("role_routing"))
+    routing_analysis = analyze_role_routing(role_routing=role_routing, slots=slots_out)
     snap = {
         "ok": True,
         "system": {
@@ -1550,6 +1678,8 @@ def get_full_state(force_refresh: bool = False) -> dict[str, Any]:
         "cloud_models": cloud_models,
         "harnesses": node_cfg.get("harnesses") or {},
         "gateway": node_cfg.get("gateway") or {},
+        "role_routing": role_routing,
+        "routing_analysis": routing_analysis,
     }
     _STATE_SNAP_CACHE = (time.monotonic(), snap)
     return snap
@@ -1898,6 +2028,18 @@ def _stop_port(port: int) -> list[int]:
     pids = _listening_pids(port)
     if not pids:
         return []
+    if os.name == "nt":
+        for pid in pids:
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    capture_output=True, text=True, timeout=5,
+                )
+            except Exception:
+                pass
+        time.sleep(0.5)
+        invalidate_state_cache()
+        return pids
     for pid in pids:
         try:
             os.kill(pid, 15)
@@ -2110,3 +2252,540 @@ def delete_cloud_model(model_id: str) -> dict[str, Any]:
     sync_res = control_plane.sync_all_configs(cfg)
     litellm_status = _restart_litellm_best_effort()
     return {"ok": True, "deleted": model_id, "sync": sync_res, "litellm": litellm_status}
+
+
+# ── Role-Based Model Routing & Multi-Slot Auto-Detection ─────────────────────
+
+_ARTEX_API_BASE = os.environ.get("ARTEX_API_URL") or "http://127.0.0.1:8787"
+_ARTEX_AUTH_HEADERS: contextvars.ContextVar[Optional[dict[str, str]]] = contextvars.ContextVar(
+    "artex_auth_headers", default=None
+)
+
+
+@contextmanager
+def artex_auth_context(headers: Optional[dict[str, str]]):
+    clean = {k: str(v) for k, v in (headers or {}).items() if v}
+    tok = _ARTEX_AUTH_HEADERS.set(clean or None)
+    try:
+        yield
+    finally:
+        _ARTEX_AUTH_HEADERS.reset(tok)
+
+
+def _artex_json(path: str, method: str = "GET", payload: Optional[dict[str, Any]] = None, timeout: float = 2.5) -> Optional[Any]:
+    url = _ARTEX_API_BASE.rstrip("/") + path
+    data_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers: dict[str, str] = {}
+    auth_hdrs = _ARTEX_AUTH_HEADERS.get()
+    if auth_hdrs:
+        headers.update(auth_hdrs)
+    if data_bytes is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+
+
+def _norm_alias(raw: Any) -> str:
+    s = str(raw or "").strip().lower()
+    for pfx in ("openai/", "litellm/"):
+        if s.startswith(pfx):
+            s = s[len(pfx):]
+    return s
+
+
+def _slot_alias_set(slot: dict[str, Any]) -> set[str]:
+    names: set[str] = set()
+    for k in (slot.get("id"), slot.get("alias"), slot.get("target_alias")):
+        nk = _norm_alias(k)
+        if nk:
+            names.add(nk)
+    for a in (slot.get("aliases") or []):
+        nk = _norm_alias(a)
+        if nk:
+            names.add(nk)
+    return names
+
+
+def _match_profile_to_slot(profile: dict[str, Any], slots: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """Match a profile to a local server by endpoint, never by model-name coincidence."""
+    try:
+        endpoint = urlparse(str(profile.get("base_url") or ""))
+        hostname = (endpoint.hostname or "").lower()
+        endpoint_port = endpoint.port
+    except ValueError:
+        return None
+    local_hosts = {"localhost", "127.0.0.1", "::1", "host.docker.internal", "host.containers.internal"}
+    if hostname not in local_hosts or endpoint_port is None:
+        return None
+    return next((slot for slot in slots if int(slot.get("port") or 0) == endpoint_port), None)
+
+
+def _canonical_server_key(slot: dict[str, Any]) -> str:
+    """Group roles only when they address the same running llama-server endpoint.
+
+    Two slots may point at identical GGUF files while running as separate servers;
+    they have separate KV caches and cannot share an ``id_slot`` namespace.
+    """
+    return f"port:{int(slot.get('port') or 8090)}"
+
+
+def _parse_live_np(running_cmd: str) -> Optional[int]:
+    if not running_cmd:
+        return None
+    m = re.search(r"(?:^|\s)(?:-np|--parallel)(?:=|\s+)(\d+)\b", running_cmd)
+    if m:
+        try:
+            return max(1, int(m.group(1)))
+        except ValueError:
+            return None
+    return None
+
+
+def analyze_role_routing(
+    role_routing: Optional[dict[str, Any]] = None,
+    slots: Optional[list[dict[str, Any]]] = None,
+    profiles: Optional[list[dict[str, Any]]] = None,
+    agents: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """Auto-detect whether Planner / Worker / Main share the same local model or use separate models,
+    whether enough llama-server slots (-np) are configured & running, and assign non-colliding id_slot pins."""
+    cfg = load_studio_config()
+    eff_slots = slots if slots is not None else cfg.get("slots") or []
+    eff_routing = _normalize_role_routing(role_routing if role_routing is not None else cfg.get("role_routing"))
+
+    if profiles is None:
+        raw_p = _artex_json("/api/llm/profiles")
+        profiles = list((raw_p or {}).get("profiles") or []) if isinstance(raw_p, dict) else (raw_p if isinstance(raw_p, list) else [])
+    if agents is None:
+        raw_a = _artex_json("/api/agents")
+        agents = list((raw_a or {}).get("agents") or []) if isinstance(raw_a, dict) else (raw_a if isinstance(raw_a, list) else [])
+
+    slots_by_id = {str(s.get("id") or ""): s for s in eff_slots}
+    profiles_by_id: dict[int, dict[str, Any]] = {}
+    default_profile: Optional[dict[str, Any]] = None
+    for p in profiles:
+        try:
+            pid = int(p.get("id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if pid > 0:
+            profiles_by_id[pid] = p
+            if p.get("is_default"):
+                default_profile = p
+    if default_profile is None and profiles:
+        default_profile = profiles[0]
+
+    agents_by_key = {str(a.get("key") or ""): a for a in agents if isinstance(a, dict)}
+
+    # Step 1: Resolve each core role to its concrete local slot OR external profile
+    resolved_roles: list[dict[str, Any]] = []
+    for role_key, role_label, default_slot_num in _CORE_ROLES:
+        rr = eff_routing.get(role_key) or {}
+        mode = str(rr.get("mode") or "auto")
+        req_slot_id = str(rr.get("slot_id") or "")
+        req_profile_id = rr.get("profile_id")
+        # Slot IDs are recomputed from the selected model topology below. Never
+        # trust values saved by an older router/runtime as requested pins.
+        pinned_slot = None
+
+        matched_slot: Optional[dict[str, Any]] = None
+        matched_profile: Optional[dict[str, Any]] = None
+        source_kind = "auto"
+
+        if mode == "local" and req_slot_id in slots_by_id:
+            matched_slot = slots_by_id[req_slot_id]
+            source_kind = "local_override"
+            linked = [p for p in profiles if (_match_profile_to_slot(p, [matched_slot]) is not None)]
+            matched_profile = next((p for p in linked if p.get("is_default")), linked[0] if linked else None)
+        elif mode == "profile" and req_profile_id and int(req_profile_id) in profiles_by_id:
+            matched_profile = profiles_by_id[int(req_profile_id)]
+            matched_slot = _match_profile_to_slot(matched_profile, eff_slots)
+            source_kind = "profile_override"
+        else:
+            # Auto: read ARTEX agent binding -> default active profile -> studio running/orchestrator slot
+            ag = agents_by_key.get(role_key) or {}
+            ag_pid = ag.get("llm_profile_id")
+            if ag_pid is not None:
+                try:
+                    matched_profile = profiles_by_id.get(int(ag_pid))
+                except (TypeError, ValueError):
+                    matched_profile = None
+            if matched_profile is None:
+                matched_profile = default_profile
+            if matched_profile is not None:
+                matched_slot = _match_profile_to_slot(matched_profile, eff_slots)
+                source_kind = "agent_binding" if ag_pid is not None else "active_default"
+            else:
+                # ARTEX offline/unconfigured: prefer running/enabled local slots cleanly
+                running_slots = [s for s in eff_slots if (s.get("live") or {}).get("status") == "running" and s.get("role") not in ("summarizer", "vision", "embedding")]
+                if running_slots:
+                    matched_slot = running_slots[0]
+                elif "orchestrator" in slots_by_id:
+                    matched_slot = slots_by_id["orchestrator"]
+                elif eff_slots:
+                    matched_slot = eff_slots[0]
+                source_kind = "studio_default"
+
+        backing_key = (
+            _canonical_server_key(matched_slot)
+            if matched_slot is not None
+            else f"external:{matched_profile.get('id') if matched_profile else 'none'}"
+        )
+        resolved_roles.append({
+            "role": role_key,
+            "label": role_label,
+            "mode": mode,
+            "source_kind": source_kind,
+            "backing_key": backing_key,
+            "backing_kind": "local" if matched_slot is not None else ("external" if matched_profile else "unconfigured"),
+            "slot_id": str(matched_slot.get("id") or "") if matched_slot else "",
+            "slot_label": str(matched_slot.get("label") or "") if matched_slot else "",
+            "port": int(matched_slot.get("port") or 0) if matched_slot else 0,
+            "model_path": str(matched_slot.get("model_path") or "") if matched_slot else "",
+            "profile_id": int(matched_profile["id"]) if matched_profile and str(matched_profile.get("id") or "").isdigit() else None,
+            "profile_name": str(matched_profile.get("name") or "") if matched_profile else "",
+            "model_alias": str((matched_profile or {}).get("model") or (matched_slot or {}).get("alias") or ""),
+            "requested_pinned_slot": pinned_slot,
+            "default_slot_num": default_slot_num,
+            "assigned_slot_id": 0,
+            "is_shared": False,
+            "shared_with": [],
+            "_slot_ref": matched_slot,
+        })
+
+    # Step 2: Group roles sharing the same backing local server / GGUF weights
+    local_groups: dict[str, list[dict[str, Any]]] = {}
+    for r in resolved_roles:
+        if r["backing_kind"] == "local":
+            local_groups.setdefault(r["backing_key"], []).append(r)
+
+    servers_out: list[dict[str, Any]] = []
+    any_needs_bump = False
+    any_needs_restart = False
+    shared_groups_summary: list[list[str]] = []
+
+    for bkey, group_roles in local_groups.items():
+        # Pick primary slot config representing this backing server (prefer exact slot referenced, else lowest port)
+        primary_slot = group_roles[0]["_slot_ref"]
+        distinct_server_ids = {r["slot_id"] for r in group_roles if r["slot_id"]}
+        # Quick Scan pauses Deep Scan roles while running, so it does NOT require an extra
+        # concurrent -np slot when sharing a server with Deep Scan roles.
+        concurrent_roles = [r for r in group_roles if r["role"] != "quickscan"]
+        quick_roles = [r for r in group_roles if r["role"] == "quickscan"]
+        role_names = [r["role"] for r in concurrent_roles] if concurrent_roles else [r["role"] for r in group_roles]
+        is_shared = len(concurrent_roles) >= 2
+
+        # Compute deterministic non-colliding slot indices in stable role order.
+        # Each concurrent Deep Scan role sharing one server gets its own KV slot.
+        configured_np = max(1, int(primary_slot.get("parallel_slots") or 1))
+        used_slots: set[int] = set()
+        if is_shared:
+            role_order = {"planner": 0, "worker": 1, "mainagent": 2}
+            for assigned, r in enumerate(sorted(concurrent_roles, key=lambda item: role_order.get(item["role"], 99))):
+                r["assigned_slot_id"] = assigned
+                r["is_shared"] = True
+                r["shared_with"] = [other["role"] for other in concurrent_roles if other["role"] != r["role"]]
+                used_slots.add(assigned)
+            for qr in quick_roles:
+                qr["assigned_slot_id"] = 0
+                qr["is_shared"] = False
+                qr["shared_with"] = []
+            required_slots = max(2, len(concurrent_roles))
+            shared_groups_summary.append(role_names)
+        else:
+            for r0 in group_roles:
+                r0["assigned_slot_id"] = 0
+            required_slots = 1
+
+        live_info = primary_slot.get("live") or {}
+        live_status = str(live_info.get("status") or "stopped")
+        running_cmd = str(live_info.get("running_cmd") or "")
+        parsed_live_np = _parse_live_np(running_cmd)
+        live_np = (parsed_live_np if parsed_live_np is not None else 1) if live_status in ("running", "loading") else parsed_live_np
+        ctx_size = max(2048, int(primary_slot.get("ctx_size") or 65536))
+        per_slot_ctx = ctx_size // configured_np
+        kv_type = str(primary_slot.get("kv_cache_type") or "f16").lower()
+
+        needs_slot_bump = configured_np < required_slots
+        needs_restart = live_status in ("running", "loading") and (live_np < required_slots or live_np != configured_np)
+        if needs_slot_bump:
+            any_needs_bump = True
+        if needs_restart:
+            any_needs_restart = True
+
+        # Recommend safe KV quant & context budget when splitting slots
+        recommended_kv = "q8_0" if (is_shared and kv_type == "f16") else kv_type
+        recommended_ctx = ctx_size
+        if is_shared and (ctx_size // required_slots) < 49152:
+            # e.g., 65536 across 2 slots would drop each slot to 32K; suggest 131072 if total RAM safely allows
+            meta = live_info.get("model_meta") or read_gguf_metadata(primary_slot.get("model_path", ""))
+            total_ram = get_total_ram_gib()
+            candidate_slot = {**primary_slot, "parallel_slots": required_slots, "kv_cache_type": recommended_kv, "ctx_size": required_slots * 65536}
+            est = estimate_slot_memory(candidate_slot, meta)
+            if est.get("total_gib", 999) <= total_ram * 0.85:
+                recommended_ctx = required_slots * 65536
+
+        servers_out.append({
+            "slot_id": str(primary_slot.get("id") or ""),
+            "label": str(primary_slot.get("label") or ""),
+            "port": int(primary_slot.get("port") or 8090),
+            "model_path": str(primary_slot.get("model_path") or ""),
+            "duplicate_slot_ids": sorted(distinct_server_ids) if len(distinct_server_ids) > 1 else [],
+            "roles_using": role_names,
+            "is_shared": is_shared,
+            "required_slots": required_slots,
+            "configured_slots": configured_np,
+            "live_slots": live_np,
+            "live_status": live_status,
+            "ctx_size": ctx_size,
+            "per_slot_ctx": per_slot_ctx,
+            "kv_cache_type": kv_type,
+            "needs_slot_bump": needs_slot_bump,
+            "needs_restart": needs_restart,
+            "recommended_slots": max(configured_np, required_slots),
+            "recommended_kv_type": recommended_kv,
+            "recommended_ctx_size": recommended_ctx,
+        })
+
+    for r in resolved_roles:
+        r.pop("_slot_ref", None)
+
+    planner_r = next((r for r in resolved_roles if r["role"] == "planner"), None)
+    worker_r = next((r for r in resolved_roles if r["role"] == "worker"), None)
+    planner_worker_same = bool(
+        planner_r and worker_r
+        and planner_r["backing_key"] == worker_r["backing_key"]
+        and planner_r["backing_kind"] != "unconfigured"
+    )
+    distinct_backings = {r["backing_key"] for r in resolved_roles if r["backing_kind"] != "unconfigured"}
+
+    if planner_worker_same and len(distinct_backings) == 1:
+        topology = "same_model_shared"
+    elif planner_worker_same:
+        topology = "mixed_shared"
+    else:
+        topology = "separate_models"
+
+    if any_needs_bump:
+        status = "needs_slot_expansion"
+        status_label_th = "ตรวจพบใช้โมเดลเดียวกันข้ามบทบาท แต่ยังไม่ได้เพิ่ม parallel_slots (-np) ให้เพียงพอ"
+    elif any_needs_restart:
+        status = "needs_server_restart"
+        status_label_th = "บันทึกจำนวนสล็อต (-np) ใหม่แล้ว แต่ llama-server ที่รันอยู่ยังใช้ค่าเดิม ต้องรีสตาร์ทโมเดลเพื่อให้มีผล"
+    elif shared_groups_summary:
+        status = "ok_shared"
+        shared_roles = sorted({role for group in shared_groups_summary for role in group})
+        status_label_th = f"ตรวจพบ {', '.join(shared_roles)} ใช้ llama-server ร่วมกันและแบ่งสล็อต KV Cache เรียบร้อยแล้ว"
+    elif planner_worker_same:
+        status = "ok_external"
+        status_label_th = "บทบาทใช้ LLM profile/provider เดียวกันแบบ external — ไม่ต้องกำหนด llama-server id_slot"
+    else:
+        status = "ok_separate"
+        status_label_th = "ตรวจพบแยกโมเดลคนละตัวตามบทบาท (แต่ละโมเดลดูแลแคชของบทบาทตัวเองแยกขาด)"
+
+    return {
+        "topology": topology,
+        "planner_worker_same_model": planner_worker_same,
+        "shared_groups": shared_groups_summary,
+        "status": status,
+        "status_label_th": status_label_th,
+        "ready": not (any_needs_bump or any_needs_restart),
+        "roles": resolved_roles,
+        "servers": servers_out,
+    }
+
+
+def _ensure_artex_profile_for_slot(
+    slot: dict[str, Any],
+    profiles: list[dict[str, Any]],
+    per_slot_ctx_tokens: int,
+    preferred_profile_id: Optional[int] = None,
+) -> Optional[int]:
+    """Find or create the ARTEX LLM profile corresponding to a Local GGUF slot, keeping context_window_k in sync."""
+    port = int(slot.get("port") or 8090)
+    local_base_url = f"http://host.docker.internal:{port}/v1"
+    matched = next(
+        (profile for profile in profiles if preferred_profile_id is not None and str(profile.get("id")) == str(preferred_profile_id)),
+        None,
+    )
+    if matched is None:
+        matched = next((profile for profile in profiles if _match_profile_to_slot(profile, [slot]) is not None), None)
+    target_k = max(32, min(1000, int(per_slot_ctx_tokens // 1024)))
+    if matched is not None:
+        try:
+            pid = int(matched["id"])
+        except (TypeError, ValueError):
+            pid = 0
+        if pid > 0:
+            if int(matched.get("context_window_k") or 0) != target_k or str(matched.get("base_url") or "").rstrip("/") != local_base_url:
+                update_payload = {
+                    "id": pid,
+                    "name": matched.get("name") or f"Local · {slot.get('label')}",
+                    "format": matched.get("format") or "openai",
+                    "model": matched.get("model") or slot.get("alias") or slot.get("id"),
+                    "base_url": local_base_url,
+                    "proxy": matched.get("proxy") or "",
+                    "api_key": "",
+                    "rate_per_second": matched.get("rate_per_second") or 0,
+                    "rate_per_minute": matched.get("rate_per_minute") or 0,
+                    "context_window_k": target_k,
+                    "thinking_type": matched.get("thinking_type") or "",
+                    "reasoning_effort": matched.get("reasoning_effort") or "",
+                    "priority": matched.get("priority") or 0,
+                    "pool_exclude": bool(matched.get("pool_exclude", False)),
+                    "streaming": bool(matched.get("streaming", True)),
+                    "max_tokens": matched.get("max_tokens") or 0,
+                    "max_tokens_field": matched.get("max_tokens_field") or "",
+                    "session_header_key": matched.get("session_header_key") or "",
+                    "user_agent": matched.get("user_agent") or "",
+                    "retry": matched.get("retry"),
+                }
+                _artex_json("/api/llm/profiles", method="POST", payload=update_payload)
+                matched.update(update_payload)
+            return pid
+
+    # Auto-create a clean Local LLM Profile for this GGUF slot
+    created = _artex_json("/api/llm/profiles", method="POST", payload={
+        "name": f"Local · {slot.get('label') or slot.get('id')}",
+        "format": "openai",
+        "model": str(slot.get("alias") or slot.get("id")),
+        "base_url": local_base_url,
+        "api_key": "sk-local-litellm",
+        "context_window_k": target_k,
+        "streaming": True,
+        "priority": 20,
+    })
+    if isinstance(created, dict) and created.get("id"):
+        try:
+            created_id = int(created["id"])
+            profiles.append({
+                **created,
+                "id": created_id,
+                "name": created.get("name") or f"Local · {slot.get('label') or slot.get('id')}",
+                "format": created.get("format") or "openai",
+                "model": created.get("model") or str(slot.get("alias") or slot.get("id")),
+                "base_url": created.get("base_url") or local_base_url,
+                "context_window_k": created.get("context_window_k") or target_k,
+            })
+            return created_id
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def save_role_routing(payload: dict[str, Any]) -> dict[str, Any]:
+    """Persist per-role routing, auto-scale parallel_slots when roles share a local model,
+    sync ARTEX agent bindings (llm_profile_id + llm_slot), and restart affected running servers."""
+    incoming_roles = payload.get("role_routing") if isinstance(payload, dict) else None
+    if incoming_roles is None and isinstance(payload, dict):
+        # Allow passing planner/worker/mainagent directly at top-level
+        incoming_roles = {k: payload[k] for k, _, _ in _CORE_ROLES if k in payload}
+    auto_scale = bool(payload.get("auto_scale_slots", True)) if isinstance(payload, dict) else True
+    auto_restart = bool(payload.get("auto_restart", True)) if isinstance(payload, dict) else True
+
+    raw_p = _artex_json("/api/llm/profiles")
+    profiles = list((raw_p or {}).get("profiles") or []) if isinstance(raw_p, dict) else (raw_p if isinstance(raw_p, list) else [])
+
+    with _STUDIO_LOCK:
+        data = load_studio_config()
+        norm_routing = _normalize_role_routing(incoming_roles if incoming_roles is not None else data.get("role_routing"))
+        data["role_routing"] = norm_routing
+        pre_analysis = analyze_role_routing(role_routing=norm_routing, slots=data["slots"], profiles=profiles)
+
+        changed_slots: list[str] = []
+        if auto_scale:
+            slots_by_id = {str(s.get("id") or ""): s for s in data["slots"]}
+            for srv in pre_analysis.get("servers") or []:
+                sid = str(srv.get("slot_id") or "")
+                s = slots_by_id.get(sid)
+                if not s:
+                    continue
+                if srv.get("needs_slot_bump"):
+                    s["parallel_slots"] = int(srv.get("recommended_slots") or 2)
+                    if str(s.get("kv_cache_type") or "f16").lower() == "f16":
+                        s["kv_cache_type"] = "q8_0"
+                    rec_ctx = int(srv.get("recommended_ctx_size") or s.get("ctx_size") or 65536)
+                    if rec_ctx > int(s.get("ctx_size") or 0):
+                        s["ctx_size"] = rec_ctx
+                    changed_slots.append(sid)
+
+        save_studio_config(data)
+        slots_snapshot = list(data["slots"])
+
+    sync_res = _sync_downstream(slots_snapshot)
+
+    restarted_slots: list[str] = []
+    to_restart: set[str] = set()
+    slot_action_results: dict[str, dict[str, Any]] = {}
+    if auto_restart:
+        to_restart = set(changed_slots)
+        for srv in pre_analysis.get("servers") or []:
+            if srv.get("needs_restart") and srv.get("slot_id"):
+                to_restart.add(str(srv["slot_id"]))
+        for sid in sorted(to_restart):
+            target = next((s for s in slots_snapshot if s.get("id") == sid), None)
+            if target and _listening_pids(int(target.get("port") or 0)):
+                # slot_action uses "reload" for a stop + fresh launch; "restart"
+                # is not a supported action and previously left stale -np live.
+                res_r = slot_action(sid, "reload")
+                slot_action_results[sid] = res_r
+                if res_r.get("ok"):
+                    restarted_slots.append(sid)
+
+    # Re-analyze post-scale & propagate profile + llm_slot pins to ARTEX agents
+    post_analysis = analyze_role_routing(role_routing=norm_routing, slots=slots_snapshot, profiles=profiles)
+    slots_by_id = {str(s.get("id") or ""): s for s in slots_snapshot}
+    srv_by_port = {int(sv.get("port") or 0): sv for sv in (post_analysis.get("servers") or [])}
+    synced_agents: dict[str, Any] = {}
+
+    for r in post_analysis.get("roles") or []:
+        rkey = r["role"]
+        patch_agent: dict[str, Any] = {}
+        mode = r.get("mode") or "auto"
+        target_pid: Optional[int] = r.get("profile_id")
+        if r.get("backing_kind") == "local" and r.get("slot_id") in slots_by_id:
+            sl = slots_by_id[r["slot_id"]]
+            per_ctx = int((srv_by_port.get(int(r.get("port") or 0)) or {}).get("per_slot_ctx") or sl.get("ctx_size") or 65536)
+            ensured_pid = _ensure_artex_profile_for_slot(sl, profiles, per_ctx, preferred_profile_id=target_pid)
+            if ensured_pid and mode in ("local", "profile"):
+                target_pid = ensured_pid
+        if mode == "auto":
+            target_pid = None  # Follow task/global chain cleanly
+
+        if mode in ("local", "profile"):
+            patch_agent["llm_profile_id"] = target_pid
+        else:
+            patch_agent["llm_profile_id"] = None
+
+        # The user selects a model, never a slot ID. Persist the deterministic
+        # runtime assignment only for local endpoints; cloud roles clear stale pins.
+        if r.get("backing_kind") == "local":
+            patch_agent["llm_slot"] = int(r.get("assigned_slot_id") or 0)
+        else:
+            patch_agent["llm_slot"] = None
+
+        res_ag = _artex_json(f"/api/agents/{rkey}/config", method="PUT", payload=patch_agent)
+        synced_agents[rkey] = res_ag or {"ok": False, "note": "artex offline"}
+
+    invalidate_state_cache()
+    final_state = get_full_state(force_refresh=True)
+    final_analysis = final_state.get("routing_analysis") or analyze_role_routing(role_routing=norm_routing)
+    restart_failures = [
+        {"slot_id": sid, "error": str(result.get("error") or result.get("note") or "restart failed")}
+        for sid, result in ((sid, slot_action_results.get(sid, {})) for sid in sorted(to_restart))
+        if result and not result.get("ok")
+    ] if auto_restart else []
+    return {
+        "ok": True,
+        "role_routing": norm_routing,
+        "changed_slots": changed_slots,
+        "restarted_slots": restarted_slots,
+        "restart_failures": restart_failures,
+        "synced_agents": synced_agents,
+        "sync": sync_res,
+        "analysis": final_analysis,
+    }

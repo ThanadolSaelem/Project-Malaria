@@ -99,6 +99,12 @@ func renderOverviewSections(data map[string]any, env dataEnvelope) string {
 			delete(rest, k)
 		}
 	}
+	hasApproachesTried := false
+	if v, ok := rest["approaches_tried"]; ok {
+		derived["approaches_tried"] = v
+		delete(rest, "approaches_tried")
+		hasApproachesTried = true
+	}
 	var b strings.Builder
 	for _, sec := range []struct {
 		head string
@@ -114,10 +120,13 @@ func renderOverviewSections(data map[string]any, env dataEnvelope) string {
 		b.WriteString(sec.head)
 		b.Write(js)
 	}
-	fields := overviewDerivedFields
+	fields := append([]string(nil), overviewDerivedFields...)
+	if hasApproachesTried {
+		fields = append(fields, "approaches_tried")
+	}
 	if len(agentHints) > 0 {
 		derived["agent_hints"] = agentHints
-		fields = append(append([]string(nil), fields...), "agent_hints")
+		fields = append(fields, "agent_hints")
 	}
 	for _, k := range fields {
 		v, ok := derived[k]

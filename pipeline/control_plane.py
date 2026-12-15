@@ -1624,16 +1624,51 @@ def _compose_cmd() -> list[str]:
     cmd = ["docker", "compose", "-f", str(HERE / "docker-compose.yml")]
     if platform.system() == "Darwin" and (HERE / "docker-compose.mac.yml").exists():
         cmd.extend(["-f", str(HERE / "docker-compose.mac.yml")])
+    if (HERE / "docker-compose.rust.yml").exists():
+        cmd.extend(["-f", str(HERE / "docker-compose.rust.yml")])
     cmd.extend(["--profile", "full"])
     return cmd
 
 
+def _detach_popen_kwargs() -> dict:
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        return {"creationflags": flags}
+    return {"start_new_session": True}
+
+
+def _stop_matching_process(pattern: str, port: int | None = None) -> None:
+    if os.name == "nt":
+        pids: list[int] = []
+        if port:
+            try:
+                pids = list(model_studio._listening_pids(int(port)))
+            except Exception:
+                pids = []
+        if pids:
+            for pid in pids:
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
+            return
+        safe_pat = pattern.replace("'", "''")
+        ps = (
+            f"Get-CimInstance Win32_Process | "
+            f"Where-Object {{ $_.CommandLine -like '*{safe_pat}*' }} | "
+            f"ForEach-Object {{ taskkill /PID $_.ProcessId /T /F | Out-Null }}"
+        )
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True)
+        return
+    subprocess.run(["pkill", "-f", pattern], capture_output=True)
+
+
 def _control_llama(model_id: str, action: str, port: int) -> dict:
     if action in ("stop", "restart"):
-        subprocess.run(["pkill", "-f", f"llama-server.*--port {port}"], capture_output=True)
+        _stop_matching_process(f"llama-server.*--port {port}", port=port)
         time.sleep(1)
         if action == "stop":
             return {"ok": True, "message": f"Stopped llama-server on :{port}"}
+
+    if os.name == "nt":
+        return {"ok": False, "error": "บน Windows กรุณาสตาร์ท/รีโหลด Local GGUF ผ่านหน้า Models (Model Studio)"}
 
     llama_env = MAC_DIR / "llama.env"
     if not llama_env.exists():
@@ -1660,7 +1695,7 @@ def _control_llama(model_id: str, action: str, port: int) -> dict:
         ["bash", "-c", shell_cmd],
         stdout=open(log_path, "a", encoding="utf-8"),
         stderr=subprocess.STDOUT,
-        start_new_session=True,
+        **_detach_popen_kwargs(),
     )
     return {"ok": True, "message": f"Started {model_id} on :{port} (log: pipeline/mac/logs/{log_name})"}
 
@@ -1681,7 +1716,7 @@ def execute_node_action(node_key: str, action: str) -> dict:
     if node_key == "aux:observer":
         port = int(((cfg.get("auxiliary_services") or {}).get("observer") or {}).get("port", 8005))
         if action in ("stop", "restart"):
-            subprocess.run(["pkill", "-f", "summarize-watch.py"], capture_output=True)
+            _stop_matching_process("summarize-watch.py", port=port)
             time.sleep(0.5)
             if action == "stop":
                 return {"ok": True, "message": "Stopped observer dashboard"}
@@ -1691,7 +1726,7 @@ def execute_node_action(node_key: str, action: str) -> dict:
             [sys.executable or "python3", str(MAC_DIR / "summarize-watch.py")],
             stdout=open(log_path, "a", encoding="utf-8"),
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            **_detach_popen_kwargs(),
         )
         return {"ok": True, "message": f"Started observer dashboard on :{port}"}
 
@@ -2746,6 +2781,22 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def _artex_forward_headers(self) -> dict:
+        hdrs = {}
+        auth = self.headers.get("Authorization")
+        cookie = self.headers.get("Cookie")
+        if cookie:
+            hdrs["Cookie"] = cookie
+        if auth:
+            hdrs["Authorization"] = auth
+        elif cookie:
+            for part in cookie.split(";"):
+                k, _, v = part.strip().partition("=")
+                if k == "artex_token" and v:
+                    hdrs["Authorization"] = f"Bearer {v}"
+                    break
+        return hdrs
+
     def _send_json(self, data: dict, status: int = 200):
         raw = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
         self.send_response(status)
@@ -2874,7 +2925,8 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/model-studio/state":
-            self._send_json(model_studio.get_full_state())
+            with model_studio.artex_auth_context(self._artex_forward_headers()):
+                self._send_json(model_studio.get_full_state())
             return
 
         if path == "/api/model-studio/ggufs":
@@ -2985,6 +3037,11 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(raw_bytes)))
             self.end_headers()
             self.wfile.write(raw_bytes)
+            return
+
+        if path == "/api/model-studio/routing/analyze":
+            with model_studio.artex_auth_context(self._artex_forward_headers()):
+                self._send_json(model_studio.analyze_role_routing())
             return
 
         if path == "/api/model-studio/task/live-summary":
@@ -3238,6 +3295,22 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
 
         if path == "/api/model-studio/cloud/delete":
             self._send_json(model_studio.delete_cloud_model(str(body.get("id") or "")))
+            return
+
+        if path == "/api/model-studio/routing/analyze":
+            with model_studio.artex_auth_context(self._artex_forward_headers()):
+                self._send_json(
+                    model_studio.analyze_role_routing(
+                        role_routing=body.get("role_routing") if isinstance(body, dict) else None,
+                        profiles=body.get("profiles") if isinstance(body, dict) else None,
+                        agents=body.get("agents") if isinstance(body, dict) else None,
+                    )
+                )
+            return
+
+        if path == "/api/model-studio/routing/save":
+            with model_studio.artex_auth_context(self._artex_forward_headers()):
+                self._send_json(model_studio.save_role_routing(body or {}))
             return
 
         if path == "/api/model-studio/pick-file":

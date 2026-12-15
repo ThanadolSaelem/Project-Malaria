@@ -346,9 +346,81 @@ func (s *Server) agentByKey(w http.ResponseWriter, r *http.Request) (*db.DB, *db
 	return pg, a, true
 }
 
+const (
+	settingQuickScanLLMProfileID = "quick_scan_llm_profile_id"
+	settingQuickScanLLMSlot      = "quick_scan_llm_slot"
+)
+
+func (s *Server) quickScanLLMSettings() (profileID int64, slot *int) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return 0, nil
+	}
+	if raw, ok, _ := s.m.pg.GetSetting(settingQuickScanLLMProfileID); ok && strings.TrimSpace(raw) != "" {
+		if id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64); err == nil && id > 0 {
+			profileID = id
+		}
+	}
+	if raw, ok, _ := s.m.pg.GetSetting(settingQuickScanLLMSlot); ok && strings.TrimSpace(raw) != "" {
+		if sl, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && sl >= 0 {
+			slot = &sl
+		}
+	}
+	return profileID, slot
+}
+
 // pgSaveAgentConfig updates an agent's runtime config (currently max_turns) and
 // re-applies the live LLM so the change takes effect immediately.
 func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
+	if strings.EqualFold(strings.TrimSpace(r.PathValue("key")), "quickscan") {
+		pg := s.pg(w)
+		if pg == nil {
+			return
+		}
+		var qreq struct {
+			LLMProfileID json.RawMessage `json:"llm_profile_id"`
+			LLMSlot      json.RawMessage `json:"llm_slot"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&qreq); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		if qreq.LLMProfileID != nil {
+			var id *int64
+			if err := json.Unmarshal(qreq.LLMProfileID, &id); err != nil {
+				writeErr(w, 400, "invalid llm_profile_id format")
+				return
+			}
+			if id != nil && *id > 0 {
+				if _, ok := s.loadProfileConfig(*id); !ok {
+					writeErr(w, 400, "the specified LLM profile does not exist or is invalid")
+					return
+				}
+				_ = pg.SetSetting(settingQuickScanLLMProfileID, strconv.FormatInt(*id, 10))
+			} else {
+				_ = pg.SetSetting(settingQuickScanLLMProfileID, "")
+			}
+		}
+		if qreq.LLMSlot != nil {
+			var sl *int
+			if err := json.Unmarshal(qreq.LLMSlot, &sl); err != nil {
+				writeErr(w, 400, "invalid llm_slot format")
+				return
+			}
+			if sl != nil && *sl >= 0 {
+				_ = pg.SetSetting(settingQuickScanLLMSlot, strconv.Itoa(*sl))
+			} else {
+				_ = pg.SetSetting(settingQuickScanLLMSlot, "")
+			}
+		}
+		pid, sl := s.quickScanLLMSettings()
+		writeJSON(w, 200, map[string]any{
+			"ok":             true,
+			"key":            "quickscan",
+			"llm_profile_id": pid,
+			"llm_slot":       sl,
+		})
+		return
+	}
 	pg, a, ok := s.agentByKey(w, r)
 	if !ok {
 		return
@@ -363,6 +435,8 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 		InteractiveShell *bool `json:"interactive_shell"`
 		// llm_profile_id is tri-state: field omitted = leave unchanged; explicit null = unbind (follow task/global); number = bind that profile.
 		LLMProfileID json.RawMessage `json:"llm_profile_id"`
+		// llm_slot is tri-state too: omitted = unchanged; null = automatic/unpinned; integer = llama-server id_slot.
+		LLMSlot json.RawMessage `json:"llm_slot"`
 		// P3 post-trigger handling policy (the three are optional as a group; providing any one writes the whole set; none provided = leave unchanged).
 		TriggerRunMode     *string `json:"trigger_run_mode"`
 		TriggerMergeMode   *string `json:"trigger_merge_mode"`
@@ -390,6 +464,21 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		profileChanged = true
+	}
+	if req.LLMSlot != nil {
+		var slot *int
+		if err := json.Unmarshal(req.LLMSlot, &slot); err != nil {
+			writeErr(w, 400, "invalid llm_slot format")
+			return
+		}
+		if slot != nil && *slot < 0 {
+			writeErr(w, 400, "llm_slot must be non-negative")
+			return
+		}
+		if err := pg.SetAgentLLMSlot(a.Key, slot); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
 	}
 	if req.MaxTurns != nil {
 		mt := *req.MaxTurns

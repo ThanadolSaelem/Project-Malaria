@@ -40,6 +40,8 @@ type Guard struct {
 	interceptor *intercept.Interceptor // optional; nil disables user-configured rules
 	targetOnly  bool                   // planner / main agent: built-in deny rules and target gate only, no user rules, no judge, no audit ring
 	gate        targetGate             // the target gate; nil without an interceptor
+	riskPolicy  RiskPolicy             // opt-in HITL command risk policy (ARTEX_HITL_MODE)
+	ssrfGuard   *SSRFGuard             // opt-in dual-stack DNS-rebinding SSRF guard (ARTEX_SSRF_GUARD)
 }
 
 // New creates a Guard without user-configured intercept rules (used for pentest
@@ -55,19 +57,44 @@ func NewWithInterceptor(ic *intercept.Interceptor) *Guard { return newGuard(ic) 
 // calls that pass are not written to the audit ring (which keeps the worker
 // history of the task's main Guard).
 func NewTargetOnly(ic *intercept.Interceptor) *Guard {
-	g := &Guard{attrib: map[string]int{}, interceptor: ic, targetOnly: true}
+	g := &Guard{
+		attrib:     map[string]int{},
+		interceptor: ic,
+		targetOnly: true,
+		riskPolicy: RiskPolicyFromEnv(),
+		ssrfGuard:  SSRFGuardFromEnv(),
+	}
 	g.setGate(ic)
 	g.reg = hook.NewRegistry().On(hook.PreToolUse, g.preToolUse)
 	return g
 }
 
 func newGuard(ic *intercept.Interceptor) *Guard {
-	g := &Guard{attrib: map[string]int{}, interceptor: ic}
+	g := &Guard{
+		attrib:      map[string]int{},
+		interceptor: ic,
+		riskPolicy:  RiskPolicyFromEnv(),
+		ssrfGuard:   SSRFGuardFromEnv(),
+	}
 	g.setGate(ic)
 	g.reg = hook.NewRegistry().
 		On(hook.PreToolUse, g.preToolUse).
 		On(hook.PostToolUse, g.postToolUse)
 	return g
+}
+
+// SetRiskPolicy overrides the opt-in HITL command risk policy for this Guard.
+func (g *Guard) SetRiskPolicy(p RiskPolicy) {
+	g.mu.Lock()
+	g.riskPolicy = p
+	g.mu.Unlock()
+}
+
+// SetSSRFGuard overrides the opt-in dual-stack SSRF guard for this Guard.
+func (g *Guard) SetSSRFGuard(s *SSRFGuard) {
+	g.mu.Lock()
+	g.ssrfGuard = s
+	g.mu.Unlock()
 }
 
 // setGate wires the interceptor in as the target gate. A nil interceptor leaves
@@ -83,6 +110,12 @@ func (g *Guard) Hooks() *hook.Registry { return g.reg }
 
 func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 	if g.targetOnly {
+		g.mu.Lock()
+		ssrf := g.ssrfGuard
+		g.mu.Unlock()
+		if blocked, reason := ssrf.CheckToolInput(ctx, ev.ToolName, ev.Input); blocked {
+			return hook.Result{Decision: "block", Message: systemBlockMessage(reason)}
+		}
 		// Not recorded: the audit ring is for the gated worker and chat calls.
 		return g.applyIntercept(ctx, ev)
 	}
@@ -104,6 +137,18 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 		}
 		_ = json.Unmarshal(ev.Input, &in)
 		cmd = in.Text
+	}
+	g.mu.Lock()
+	rp := g.riskPolicy
+	ssrf := g.ssrfGuard
+	g.mu.Unlock()
+	if cmd != "" {
+		if blocked, reason := rp.Evaluate(cmd); blocked {
+			return g.block(ev.ToolName, systemBlockMessage(reason), cmd)
+		}
+	}
+	if blocked, reason := ssrf.CheckToolInput(ctx, ev.ToolName, ev.Input); blocked {
+		return g.block(ev.ToolName, systemBlockMessage(reason), cmd)
 	}
 	g.record(ev.ToolName, "allow", "", cmd)
 	return g.applyIntercept(ctx, ev)
