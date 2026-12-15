@@ -805,11 +805,29 @@ export function ReportTab({ taskId }: { taskId: string }) {
     return m;
   }, [mappingData]);
 
-  const dossierFilterOptions: { key: ReportDossierFilter; label: string; count: number }[] = [
-    { key: "assets", label: "Assets · dossier-linked", count: linkedAssets.length },
+  const assetTotal = mappingData?.asset_counts?.total ?? linkedAssets.length;
+  const dossierFilterOptions: {
+    key: ReportDossierFilter;
+    label: string;
+    count: number;
+    countLabel?: string;
+    title?: string;
+  }[] = [
+    {
+      key: "assets",
+      label: "Assets",
+      count: linkedAssets.length,
+      countLabel: `${linkedAssets.length}/${assetTotal}`,
+      title: `Asset ที่เชื่อมกับ dossier ${linkedAssets.length} รายการ จากทั้งหมด ${assetTotal} รายการใน Task นี้ (${mappingData?.asset_counts?.subdomains ?? 0} sub · ${mappingData?.asset_counts?.services ?? 0} http)`,
+    },
     { key: "findings", label: "Findings & Triage/VEX", count: mappingData?.findings.length ?? 0 },
     { key: "fixgroups", label: "Root-Cause FixGroups", count: fixGroups.length },
-    { key: "cves", label: "CVEs", count: mappingData?.cve_intel.length ?? 0 },
+    {
+      key: "cves",
+      label: "CVEs",
+      count: mappingData?.cve_intel.length ?? 0,
+      title: `${mappingData?.confirmed_cve_count ?? 0} confirmed · ${mappingData?.candidate_cve_count ?? 0} candidate`,
+    },
     { key: "kev", label: "CISA KEV", count: kevEntries.length },
     { key: "cwes", label: "CWEs", count: cweValues.length },
     { key: "owasp", label: "OWASP", count: owaspValues.length },
@@ -1173,88 +1191,104 @@ export function ReportTab({ taskId }: { taskId: string }) {
         <CardContent className="flex flex-col gap-4 text-xs">
           {mappingData ? (
             <>
-              {/* Executive Mission Summary Strip */}
-              <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/20 p-2.5 font-mono">
-                {mappingData.quality_gate && (
-                  <Badge
-                    className={cn(
-                      "uppercase",
-                      mappingData.quality_gate.gate_status === "ready"
-                        ? "bg-foreground text-background"
-                        : "border-foreground/50 text-foreground",
+              {/* Unified Mission Summary + Dossier Explorer — the summary chips ARE the filter buttons */}
+              <div className="rounded-lg border bg-card/40 p-3">
+                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {mappingData.quality_gate && (
+                      <Badge
+                        className={cn(
+                          "font-mono uppercase transition-colors duration-300",
+                          mappingData.quality_gate.gate_status === "ready"
+                            ? "bg-foreground text-background"
+                            : "border-foreground/50 text-foreground",
+                        )}
+                        variant={mappingData.quality_gate.gate_status === "ready" ? "default" : "outline"}
+                        title={mappingData.quality_gate.exit_reason}
+                      >
+                        Gate: {mappingData.quality_gate.gate_status}
+                      </Badge>
                     )}
-                    variant={mappingData.quality_gate.gate_status === "ready" ? "default" : "outline"}
-                    title={mappingData.quality_gate.exit_reason}
-                  >
-                    Gate: {mappingData.quality_gate.gate_status}
-                  </Badge>
-                )}
-                {mappingData.asset_counts && (
-                  <Badge variant="secondary">
-                    Assets: {mappingData.asset_counts.total} ({mappingData.asset_counts.subdomains} sub · {mappingData.asset_counts.services} http)
-                  </Badge>
-                )}
-                <Badge variant="secondary">Active Findings: {mappingData.active_finding_count}</Badge>
-                {fixGroups.length > 0 && (
-                  <Badge className="bg-foreground text-background">FixGroups: {fixGroups.length}</Badge>
-                )}
-                {noiseFindings.length > 0 && (
-                  <Badge variant="outline">Noise Suppressed: {noiseFindings.length}</Badge>
-                )}
-                <Badge
-                  className={cn(mappingData.cve_count > 0 ? "bg-foreground text-background" : "")}
-                  variant={mappingData.cve_count > 0 ? "default" : "outline"}
-                >
-                  CVEs: {mappingData.cve_count} ({mappingData.confirmed_cve_count ?? 0} confirmed · {mappingData.candidate_cve_count ?? 0} candidate)
-                </Badge>
-                {mappingData.kev_count > 0 && (
-                  <Badge className="bg-foreground text-background">CISA KEV: {mappingData.kev_count}</Badge>
-                )}
-                <Badge variant="outline">CWEs: {mappingData.cwe_count}</Badge>
-                <Badge variant="outline">OWASP: {mappingData.owasp_count}</Badge>
-                <Badge variant="outline">MITRE ATT&CK: {mappingData.mitre_count}</Badge>
-                {(mappingData.recon_facts?.length ?? 0) > 0 && (
-                  <Badge variant="secondary">Recon Facts: {mappingData.recon_facts?.length}</Badge>
-                )}
+                    <span className="text-[11px] text-muted-foreground">
+                      คลิกชิปเพื่อเปิดหมวดข้อมูลของ Task นี้ด้านล่าง
+                    </span>
+                  </div>
+                  {noiseFindings.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDossierFilter("findings");
+                        setShowNoiseFindings(true);
+                      }}
+                      className="rounded-md border border-dashed px-2 py-1 font-mono text-[11px] text-muted-foreground transition-all duration-200 ease-out hover:border-foreground/50 hover:text-foreground active:scale-95 motion-reduce:transition-none"
+                    >
+                      Noise Suppressed: {noiseFindings.length}
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1.5" role="group" aria-label="Report dossier filters">
+                  {dossierFilterOptions.map((option) => {
+                    const isActive = dossierFilter === option.key;
+                    return (
+                      <button
+                        key={option.key}
+                        type="button"
+                        aria-pressed={isActive}
+                        title={option.title}
+                        onClick={() => {
+                          setDossierFilter(option.key);
+                          if (option.key === "cves") setCveFilter("all");
+                        }}
+                        className={cn(
+                          "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium",
+                          "transition-all duration-200 ease-out motion-reduce:transition-none motion-reduce:transform-none",
+                          "hover:-translate-y-px hover:shadow-sm active:scale-95",
+                          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
+                          isActive
+                            ? "scale-[1.03] border-foreground bg-foreground text-background shadow-sm"
+                            : "border-border bg-background text-muted-foreground hover:border-foreground/40 hover:text-foreground",
+                          !isActive && option.count === 0 && "opacity-60",
+                        )}
+                      >
+                        {option.label}
+                        <span
+                          className={cn(
+                            "rounded px-1 font-mono text-[11px] tabular-nums transition-colors duration-200",
+                            isActive ? "bg-background/20" : "bg-muted",
+                          )}
+                        >
+                          {option.countLabel ?? option.count}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                {(() => {
+                  const hintText =
+                    dossierFilter === "cves"
+                      ? `${mappingData.cve_intel.filter((c) => c.confirmation_status === "confirmed").length} confirmed · ${mappingData.cve_intel.filter((c) => c.confirmation_status === "candidate").length} candidate · ${kevEntries.length} in CISA KEV · ใช้ตัวกรองย่อยด้านล่างเพื่อเลือกสถานะ`
+                      : dossierFilter === "assets"
+                        ? `แสดงเฉพาะ asset ที่เชื่อมโยงกับ CVE, finding หรือ recon fact ใน dossier นี้: ${linkedAssets.length} รายการ จาก asset ทั้งหมดใน task ${mappingData.asset_counts?.total ?? "ไม่ทราบจำนวน"} รายการ (${mappingData.asset_counts?.subdomains ?? 0} sub · ${mappingData.asset_counts?.services ?? 0} http)`
+                        : "";
+                  return (
+                    <div
+                      className={cn(
+                        "grid transition-all duration-300 ease-out motion-reduce:transition-none",
+                        hintText ? "mt-2 grid-rows-[1fr] opacity-100" : "mt-0 grid-rows-[0fr] opacity-0",
+                      )}
+                      aria-hidden={!hintText}
+                    >
+                      <p className="overflow-hidden text-[11px] text-muted-foreground">{hintText}</p>
+                    </div>
+                  );
+                })()}
               </div>
 
-              <div className="rounded-lg border bg-card/40 p-3">
-                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-semibold text-foreground">เลือกหมวดข้อมูลที่ต้องการตรวจ</span>
-                  <span className="text-muted-foreground text-[11px]">จำนวนใน dossier ของ Task นี้</span>
-                </div>
-                <div className="flex flex-wrap gap-1.5" aria-label="Report dossier filters">
-                  {dossierFilterOptions.map((option) => (
-                    <button
-                      key={option.key}
-                      type="button"
-                      aria-pressed={dossierFilter === option.key}
-                      onClick={() => {
-                        setDossierFilter(option.key);
-                        if (option.key === "cves") setCveFilter("all");
-                      }}
-                      className={cn(
-                        "rounded-md border px-2.5 py-1.5 text-xs transition-colors",
-                        dossierFilter === option.key
-                          ? "border-foreground bg-foreground text-background"
-                          : "border-border bg-background text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      {option.label} <span className="ml-1 font-mono">{option.count}</span>
-                    </button>
-                  ))}
-                </div>
-                {dossierFilter === "cves" && (
-                  <p className="mt-2 text-[11px] text-muted-foreground">
-                    {mappingData.cve_intel.filter((c) => c.confirmation_status === "confirmed").length} confirmed · {mappingData.cve_intel.filter((c) => c.confirmation_status === "candidate").length} candidate · {kevEntries.length} in CISA KEV. ใช้ตัวกรองย่อยด้านล่างเพื่อเลือกสถานะ
-                  </p>
-                )}
-                {dossierFilter === "assets" && (
-                  <p className="mt-2 text-[11px] text-muted-foreground">
-                    แสดงเฉพาะ asset ที่เชื่อมโยงกับ CVE, finding หรือ recon fact ใน dossier นี้: {linkedAssets.length} รายการ จาก asset ทั้งหมดใน task {mappingData.asset_counts?.total ?? "ไม่ทราบจำนวน"} รายการ
-                  </p>
-                )}
-              </div>
+              {/* Animated panel: re-keyed per filter so each category fades/slides in smoothly */}
+              <div
+                key={dossierFilter}
+                className="flex flex-col gap-4 duration-300 ease-out animate-in fade-in-0 slide-in-from-bottom-2 motion-reduce:animate-none"
+              >
 
               {/* CVE and KEV share one detailed list; the main filter chooses the subset. */}
               {(dossierFilter === "cves" || dossierFilter === "kev") && (
@@ -2083,7 +2117,7 @@ export function ReportTab({ taskId }: { taskId: string }) {
                           {isOpen && (
                             <div className="flex flex-col gap-1 border-t bg-muted/20 px-4 py-3">
                               {item.related.length === 0 ? (
-                                <span className="text-muted-foreground">Энэ ангилалд dossier-оос шууд холбоос олдсонгүй.</span>
+                                <span className="text-muted-foreground">ไม่พบการเชื่อมโยงโดยตรงใน dossier สำหรับหมวดนี้</span>
                               ) : item.related.map((related) => (
                                 <div key={related} className="rounded bg-background px-2.5 py-1.5 text-foreground">{related}</div>
                               ))}
@@ -2095,6 +2129,7 @@ export function ReportTab({ taskId }: { taskId: string }) {
                   </div>
                 </div>
               )}
+              </div>
             </>
           ) : (
             <div className="py-4 text-center text-muted-foreground">กำลังดึงข้อมูลภารกิจและหลักฐานการจับคู่...</div>
