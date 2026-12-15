@@ -502,7 +502,7 @@ func (s *Server) startQuickScan(
 				})
 			},
 			RunAI: func(aiCtx context.Context, spec quickscan.GateSpec, stage string, logicOut quickscan.LogicOutput, intentID int64) (string, int, string, bool, error) {
-				return s.invokeQuickScanSingleModel(aiCtx, taskID, t, prof.QuickModelProfileID, spec, stage, logicOut, intentID)
+				return s.invokeQuickScanSingleModel(aiCtx, taskID, t, prof.QuickModelProfileID, runState, spec, stage, logicOut, intentID)
 			},
 		}
 
@@ -556,12 +556,14 @@ func mergeGateScorecards(existing, incoming []db.QuickGateResult, isPartialRetry
 
 // invokeQuickScanSingleModel calls ONLY the single configured Quick Scan model
 // (no multi-role Planner/Main/Worker swarm) to validate logic candidates or
-// evaluate a gate failure concisely.
+// evaluate a gate failure concisely. For DAST gates, grants up to 3 bounded,
+// read-only, same-origin HTTP GET inspections so the model verifies real responses.
 func (s *Server) invokeQuickScanSingleModel(
 	ctx context.Context,
 	taskID int64,
 	t *Task,
 	overrideProfileID int64,
+	runState *quickscan.RunState,
 	spec quickscan.GateSpec,
 	stage string,
 	logicOut quickscan.LogicOutput,
@@ -575,49 +577,103 @@ func (s *Server) invokeQuickScanSingleModel(
 		ctx = agent.WithLLMSlot(ctx, *slot)
 	}
 
+	canProbe := runState != nil && runState.NormalizedBase != "" && !strings.HasPrefix(spec.ID, "S")
 	candJSON, _ := json.Marshal(logicOut.Findings)
+	probeInstr := ""
+	if canProbe {
+		probeInstr = "\nYou may perform up to 3 bounded, read-only, same-origin HTTP GET inspections before your final verdict by outputting:\n" +
+			`{"action":"http_get","path":"/example/path"}` + "\n" +
+			"Only request paths starting with '/' on the authorized target. Once you have enough evidence, output your final verdict JSON.\n"
+	}
 	prompt := fmt.Sprintf(
 		"You are the single-model Quick Scan Gate Orchestrator for Gate %s (%s) in stage=%s.\n"+
 			"Deterministic logic summary: %s\n"+
 			"Logic detail: %s\n"+
 			"Failure code/detail: %s / %s\n"+
 			"Candidate observations: %s\n"+
-			"Guidance: %s\n\n"+
-			"Respond ONLY with a compact JSON object (no markdown fences):\n"+
-			`{"resolved": true|false, "summary": "concise factual assessment", "confirmed_findings": [{"vulnclass":"...","name":"...","severity":"low|medium|high","summary":"...","evidence":"..."}]}`+"\n"+
-			"Rules: If the gate was blocked by WAF/403/429 or missing authentication and cannot be resolved with available evidence, set resolved=false and keep confirmed_findings empty. Never fabricate vulnerabilities.",
+			"Guidance: %s\n%s\n"+
+			"Final verdict format — respond ONLY with one compact JSON object (no markdown fences):\n"+
+			`{"resolved": true|false, "summary": "concise factual assessment", "confirmed_findings": [{"vulnclass":"...","name":"...","severity":"low|medium|high","summary":"...","evidence":"...","url":"..."}]}`+"\n"+
+			"Rules: Confirm ONLY vulnerabilities backed by concrete observed HTTP responses or deterministic evidence. Set resolved=false when blocked by WAF/403/429 or missing credentials and keep confirmed_findings empty. Never fabricate vulnerabilities.",
 		spec.ID, spec.Name, stage, logicOut.Summary, logicOut.Detail,
-		logicOut.FailureCode, logicOut.FailureDetail, string(candJSON), logicOut.SuggestedPrompt,
+		logicOut.FailureCode, logicOut.FailureDetail, string(candJSON), logicOut.SuggestedPrompt, probeInstr,
 	)
 
-	msg, _, _, err := prov.Complete(ctx, llm.CompletionRequest{
-		System:    []string{"You are a concise, factual security gate validator. Output strict JSON only."},
-		Messages:  []llm.Message{llm.UserText(prompt)},
-		MaxTokens: 900,
-		Thinking:  "disabled",
-	})
-	if err != nil {
-		return "", 0, modelName, false, err
+	messages := []llm.Message{llm.UserText(prompt)}
+	maxSteps := 1
+	if canProbe {
+		maxSteps = 4 // up to 3 read-only GET probes + 1 final verdict
 	}
-	raw := strings.TrimSpace(msg.Text())
-	// Strip optional ```json ... ``` wrapper if model emitted one.
-	if idx := strings.Index(raw, "{"); idx >= 0 {
-		if end := strings.LastIndex(raw, "}"); end > idx {
-			raw = raw[idx : end+1]
-		}
-	}
+	var lastRaw string
+	var lastText string
 
 	var parsed struct {
+		Action            string                       `json:"action"`
+		Path              string                       `json:"path"`
 		Resolved          bool                         `json:"resolved"`
 		Summary           string                       `json:"summary"`
 		ConfirmedFindings []quickscan.CandidateFinding `json:"confirmed_findings"`
 	}
-	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
-		// Plain-text fallback: treat non-empty refine summary as resolved for ai_refine only.
-		if stage == "ai_refine" && len(strings.TrimSpace(msg.Text())) > 0 {
-			return firstLine(msg.Text(), 220), 0, modelName, true, nil
+
+	parsedFinal := false
+	for step := 0; step < maxSteps; step++ {
+		msg, _, _, cerr := prov.Complete(ctx, llm.CompletionRequest{
+			System:    []string{"You are a concise, factual defensive security gate validator. Output strict JSON only."},
+			Messages:  messages,
+			MaxTokens: 900,
+			Thinking:  "disabled",
+		})
+		if cerr != nil {
+			return "", 0, modelName, false, cerr
 		}
-		return "", 0, modelName, false, fmt.Errorf("quick AI returned non-JSON: %w", err)
+		lastText = strings.TrimSpace(msg.Text())
+		raw := lastText
+		if idx := strings.Index(raw, "{"); idx >= 0 {
+			if end := strings.LastIndex(raw, "}"); end > idx {
+				raw = raw[idx : end+1]
+			}
+		}
+		lastRaw = raw
+		parsed = struct {
+			Action            string                       `json:"action"`
+			Path              string                       `json:"path"`
+			Resolved          bool                         `json:"resolved"`
+			Summary           string                       `json:"summary"`
+			ConfirmedFindings []quickscan.CandidateFinding `json:"confirmed_findings"`
+		}{}
+		if uerr := json.Unmarshal([]byte(raw), &parsed); uerr != nil {
+			break
+		}
+		if canProbe && strings.EqualFold(strings.TrimSpace(parsed.Action), "http_get") && step < maxSteps-1 {
+			probePath := strings.TrimSpace(parsed.Path)
+			if !strings.HasPrefix(probePath, "/") || strings.HasPrefix(probePath, "//") {
+				messages = append(messages, msg, llm.UserText("Invalid path (must start with single '/'). Output your final verdict JSON now."))
+				continue
+			}
+			probeURL := strings.TrimRight(runState.NormalizedBase, "/") + probePath
+			if quickscan.MatchesExcludedPath(probeURL, runState.ExcludePaths) {
+				messages = append(messages, msg, llm.UserText(fmt.Sprintf("Path %s is excluded by scope policy. Output your final verdict JSON or probe another allowed path.", probePath)))
+				continue
+			}
+			obs := runState.InspectReadOnlyGET(ctx, probeURL)
+			messages = append(messages, msg, llm.UserText(fmt.Sprintf("Read-only GET observation for %s:\n%s\n%s", probeURL, obs, func() string {
+				if step == maxSteps-2 {
+					return "Probe budget reached — output your final verdict JSON now."
+				}
+				return "Output another {\"action\":\"http_get\",\"path\":\"...\"} or your final verdict JSON."
+			}())))
+			continue
+		}
+		parsedFinal = true
+		break
+	}
+
+	if !parsedFinal {
+		// Plain-text fallback: treat non-empty refine summary as resolved for ai_refine only.
+		if stage == "ai_refine" && len(lastText) > 0 {
+			return firstLine(lastText, 220), 0, modelName, true, nil
+		}
+		return "", 0, modelName, false, fmt.Errorf("quick AI returned non-JSON: %s", firstLine(lastRaw, 120))
 	}
 
 	added := 0

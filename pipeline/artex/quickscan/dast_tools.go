@@ -413,3 +413,79 @@ func runNucleiDefensive(ctx context.Context, targetURL, templateID, testPolicy s
 	}
 	return findings, true
 }
+
+// SPADiscoverForm represents a rendered HTML/SPA form observed in headless Chromium.
+type SPADiscoverForm struct {
+	Action string   `json:"action"`
+	Method string   `json:"method"`
+	Inputs []string `json:"inputs"`
+}
+
+// SPADiscoverResult holds rendered SPA routes, intercepted XHR/Fetch API URLs, and DOM forms.
+type SPADiscoverResult struct {
+	OK               bool              `json:"ok"`
+	Framework        string            `json:"framework"`
+	APIURLs          []string          `json:"api_urls"`
+	PageURLs         []string          `json:"page_urls"`
+	HashRoutes       []string          `json:"hash_routes"`
+	Forms            []SPADiscoverForm `json:"forms"`
+	HasPasswordInput bool              `json:"has_password_input"`
+	StandaloneInputs []string          `json:"standalone_inputs"`
+	Error            string            `json:"error,omitempty"`
+}
+
+func findSPADiscoverScript() string {
+	candidates := []string{
+		os.Getenv("MALARIA_SPA_DISCOVER_SCRIPT"),
+		"/app/scripts/spa_discover.mjs",
+		filepath.Join("scripts", "spa_discover.mjs"),
+		filepath.Join("..", "scripts", "spa_discover.mjs"),
+	}
+	for _, p := range candidates {
+		if p == "" {
+			continue
+		}
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+// runSPADiscover invokes Playwright headless Chromium to capture live SPA XHR/Fetch API calls,
+// rendered forms, password fields, and hash routes that static HTML parsing cannot see.
+func runSPADiscover(ctx context.Context, baseURL string, authHeaders map[string]string, proxyURL string) (*SPADiscoverResult, bool) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		return nil, false
+	}
+	scriptPath := findSPADiscoverScript()
+	if scriptPath == "" {
+		return nil, false
+	}
+	payload := map[string]any{
+		"base_url":   normalizeTargetBase(baseURL),
+		"timeout_ms": 14000,
+		"headers":    authHeaders,
+	}
+	if p := strings.TrimSpace(proxyURL); p != "" {
+		payload["proxy_url"] = p
+	}
+	stdinBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, false
+	}
+	cctx, cancel := context.WithTimeout(ctx, 22*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, nodeBin, scriptPath)
+	cmd.Stdin = bytes.NewReader(stdinBytes)
+	out, _ := cmd.Output()
+	if len(bytes.TrimSpace(out)) == 0 {
+		return nil, true
+	}
+	var res SPADiscoverResult
+	if json.Unmarshal(bytes.TrimSpace(out), &res) != nil || !res.OK {
+		return nil, true
+	}
+	return &res, true
+}

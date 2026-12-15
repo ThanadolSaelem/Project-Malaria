@@ -29,7 +29,7 @@ type Soft404Baseline struct {
 
 var (
 	reScriptSrc       = regexp.MustCompile(`(?i)<script[^>]+src\s*=\s*["']([^"']+)["']`)
-	reJSAPIRoute      = regexp.MustCompile(`["'](/(?:api|v[1-9]|graphql|admin|internal|auth|oauth|users|account|settings|billing)[a-zA-Z0-9_./:-]{1,80})["']`)
+	reJSAPIRoute      = regexp.MustCompile(`["']((?:/?)(?:api|rest|v[1-9]|graphql|admin|internal|auth|oauth|users|account|settings|billing|metrics|api-docs|swagger|ftp)[/a-zA-Z0-9_.:-]{1,90})["']`)
 	reEnvLine         = regexp.MustCompile(`(?m)^[A-Z][A-Z0-9_]{2,40}=[^\r\n]{1,200}$`)
 	reClientSecretKey = regexp.MustCompile(`(?:AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|sk_live_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{12,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)`)
 	reHSTSMaxAge      = regexp.MustCompile(`(?i)max-age\s*=\s*(\d+)`)
@@ -406,6 +406,176 @@ var signedExposureChecks = []signedExposureSpec{
 			return false, ""
 		},
 	},
+	{
+		Path:      "/metrics",
+		Name:      "Publicly Exposed Prometheus Metrics Endpoint (/metrics)",
+		VulnClass: "information-disclosure",
+		Severity:  "medium",
+		Verify: func(ct, body string) (bool, string) {
+			if strings.Contains(strings.ToLower(ct), "text/html") || strings.Contains(strings.ToLower(body), "<html") {
+				return false, ""
+			}
+			if strings.Contains(body, "# HELP ") && strings.Contains(body, "# TYPE ") {
+				return true, "Prometheus # HELP / # TYPE telemetry verified"
+			}
+			return false, ""
+		},
+	},
+	{
+		Path:      "/api-docs",
+		Name:      "Publicly Exposed API Documentation Portal (/api-docs)",
+		VulnClass: "information-disclosure",
+		Severity:  "low",
+		Verify: func(_, body string) (bool, string) {
+			low := strings.ToLower(body)
+			if strings.Contains(low, "swagger-ui") || (strings.Contains(low, `"openapi"`) && strings.Contains(low, `"paths"`)) {
+				return true, "Swagger UI / OpenAPI schema signature verified"
+			}
+			return false, ""
+		},
+	},
+	{
+		Path:      "/rest/admin/application-configuration",
+		Name:      "Unauthenticated Application Configuration Exposure (/rest/admin/application-configuration)",
+		VulnClass: "information-disclosure",
+		Severity:  "medium",
+		Verify: func(ct, body string) (bool, string) {
+			if !strings.Contains(strings.ToLower(ct), "json") && !strings.HasPrefix(strings.TrimSpace(body), "{") {
+				return false, ""
+			}
+			var doc map[string]any
+			if json.Unmarshal([]byte(body), &doc) == nil {
+				if _, ok := doc["config"]; ok {
+					return true, "JSON application config object returned without authentication"
+				}
+			}
+			return false, ""
+		},
+	},
+	{
+		Path:      "/swagger.json",
+		Name:      "Publicly Exposed Swagger/OpenAPI Specification (/swagger.json)",
+		VulnClass: "information-disclosure",
+		Severity:  "low",
+		Verify: func(_, body string) (bool, string) {
+			var doc map[string]any
+			if json.Unmarshal([]byte(body), &doc) == nil {
+				if _, hasPaths := doc["paths"]; hasPaths {
+					return true, "OpenAPI/Swagger JSON paths object exposed"
+				}
+			}
+			return false, ""
+		},
+	},
+}
+
+// AuditDirectoryListings checks discovered directory-like routes (e.g. /ftp, /uploads, /files, /backup)
+// for genuine HTTP directory index listings, strictly filtered by Soft-404 Canary.
+func AuditDirectoryListings(ctx context.Context, st *RunState) []CandidateFinding {
+	canary := CalibrateSoft404Canary(ctx, st)
+	var findings []CandidateFinding
+	seen := map[string]bool{}
+	var candidates []string
+	addCand := func(u string) {
+		u = strings.TrimRight(strings.TrimSpace(u), "/")
+		if u == "" || seen[u] || MatchesExcludedPath(u, st.ExcludePaths) {
+			return
+		}
+		seen[u] = true
+		candidates = append(candidates, u)
+	}
+	for _, u := range st.KnownURLs {
+		low := strings.ToLower(u)
+		if strings.HasSuffix(low, "/ftp") || strings.HasSuffix(low, "/files") || strings.HasSuffix(low, "/uploads") ||
+			strings.HasSuffix(low, "/backup") || strings.HasSuffix(low, "/backups") || strings.HasSuffix(low, "/logs") ||
+			strings.HasSuffix(low, "/public") || strings.HasSuffix(low, "/assets") {
+			addCand(u)
+		}
+	}
+	for _, p := range []string{"/ftp", "/uploads", "/backup"} {
+		addCand(st.NormalizedBase + p)
+	}
+	if len(candidates) > 10 {
+		candidates = candidates[:10]
+	}
+
+	for _, target := range candidates {
+		resp, body, err := st.doGet(ctx, target, false)
+		if err != nil || resp == nil || resp.StatusCode != http.StatusOK {
+			continue
+		}
+		ct := resp.Header.Get("Content-Type")
+		if canary.IsSoft404(resp.StatusCode, ct, body) {
+			st.Soft404Suppressed++
+			continue
+		}
+		low := strings.ToLower(body)
+		isDirListing := strings.Contains(low, "index of /") ||
+			strings.Contains(low, "listing directory ") ||
+			strings.Contains(low, `<ul id="files"`) ||
+			(strings.Contains(low, "parent directory") && strings.Contains(low, "<a href="))
+		if isDirListing {
+			findings = append(findings, CandidateFinding{
+				VulnClass:  "directory-listing",
+				Name:       fmt.Sprintf("Publicly Accessible Directory Listing (%s)", target),
+				Severity:   "medium",
+				Summary:    fmt.Sprintf("Directory listing is enabled on %s, allowing unauthenticated enumeration of hosted files.", target),
+				Evidence:   fmt.Sprintf("GET %s -> HTTP 200 (%d bytes, canary_diff=pass) | directory index markup verified (title=%q)", target, len(body), extractHTMLTitle(body)),
+				URL:        target,
+				POELevel:   "L2",
+				Confidence: 96,
+				SourceTool: "directory-listing-audit",
+				Confirmed:  true,
+			})
+		}
+	}
+	return findings
+}
+
+// AuditAPICorsPosture checks a sample of discovered JSON API endpoints for permissive wildcard CORS headers.
+func AuditAPICorsPosture(ctx context.Context, st *RunState) []CandidateFinding {
+	var findings []CandidateFinding
+	checked := 0
+	for _, u := range st.DiscoveredAPIs {
+		if checked >= 4 {
+			break
+		}
+		if MatchesExcludedPath(u, st.ExcludePaths) {
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			continue
+		}
+		req.Header.Set("Origin", "https://malaria-cors-probe.invalid")
+		req.Header.Set("User-Agent", "Malaria-QuickScan/1.0 (Authorized Security Assessment)")
+		st.trackRequest(u)
+		resp, derr := st.client().Do(req)
+		if derr != nil || resp == nil {
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		checked++
+		acao := strings.TrimSpace(resp.Header.Get("Access-Control-Allow-Origin"))
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		if acao == "*" && strings.Contains(ct, "json") {
+			findings = append(findings, CandidateFinding{
+				VulnClass:  "cors-misconfiguration",
+				Name:       fmt.Sprintf("Permissive Wildcard CORS (ACAO: *) on JSON API (%s)", u),
+				Severity:   "low",
+				Summary:    fmt.Sprintf("JSON API endpoint %s returns Access-Control-Allow-Origin: *, allowing any third-party origin to read responses.", u),
+				Evidence:   fmt.Sprintf("GET %s (Origin: https://malaria-cors-probe.invalid) -> HTTP %d | Content-Type: %s | ACAO: %s", u, resp.StatusCode, resp.Header.Get("Content-Type"), acao),
+				URL:        u,
+				POELevel:   "L2",
+				Confidence: 92,
+				SourceTool: "cors-probe",
+				Confirmed:  true,
+			})
+			break
+		}
+	}
+	return findings
 }
 
 // AuditSignedExposures checks high-impact exposure endpoints using BOTH Soft-404 Canary
@@ -479,16 +649,23 @@ func MineSameOriginJSBundles(ctx context.Context, st *RunState, rootHTML string)
 		seenJS[jsURL] = true
 		fetched++
 
-		resp, body, rerr := st.doGet(ctx, jsURL, true)
+		resp, body, rerr := st.doGetWithLimit(ctx, jsURL, true, 4*1024*1024)
 		if rerr != nil || resp == nil || resp.StatusCode != http.StatusOK || len(body) == 0 {
 			continue
 		}
 		st.recordTool("js-miner")
 
-		// Extract hidden API/admin routes from JS bundle.
-		for _, rm := range reJSAPIRoute.FindAllStringSubmatch(body, 60) {
+		// Extract hidden API/REST/admin routes from full JS bundle (up to 4MB).
+		for _, rm := range reJSAPIRoute.FindAllStringSubmatch(body, 150) {
 			if len(rm) >= 2 {
-				full := st.NormalizedBase + rm[1]
+				pathPart := strings.TrimSpace(rm[1])
+				if pathPart == "" || strings.Contains(pathPart, " ") || strings.HasSuffix(pathPart, ".js") || strings.HasSuffix(pathPart, ".css") || strings.HasSuffix(pathPart, ".svg") {
+					continue
+				}
+				if !strings.HasPrefix(pathPart, "/") {
+					pathPart = "/" + pathPart
+				}
+				full := st.NormalizedBase + pathPart
 				if !MatchesExcludedPath(full, st.ExcludePaths) {
 					discoveredRoutes = appendUnique(discoveredRoutes, full)
 				}

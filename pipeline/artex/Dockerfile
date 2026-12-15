@@ -214,7 +214,7 @@ COPY --from=build /out/artex /app/artex
 COPY start.sh /app/start.sh
 COPY scripts/ /app/scripts/
 COPY iast-sdks/ /app/iast-sdks/
-RUN chmod +x /app/artex /app/start.sh /app/scripts/browser_login.mjs && mkdir -p /app/keys
+RUN chmod +x /app/artex /app/start.sh /app/scripts/browser_login.mjs /app/scripts/spa_discover.mjs && mkdir -p /app/keys
 COPY skills/ /app/skills/
 # persistence points: data/ (SQLite, task files) and keys/ (jwt.key, via ARTEX_JWT_KEY_DIR)
 VOLUME ["/app/data", "/app/keys"]

@@ -83,6 +83,14 @@ type RunState struct {
 	DisableExternalTools bool
 	KnownURLs            []string
 	ProtectedURLs        []string
+	DiscoveredAPIs       []string
+	DiscoveredHashRoutes []string
+	IsSPA                bool
+	SPAFramework         string
+	SPAHasPasswordForm   bool
+	SPAForms             []SPADiscoverForm
+	SPASearchInputs      []string
+	ActiveInputProbes    int
 	StackHints           []string
 	OpenFindings         []string
 	HTTPClient           *http.Client
@@ -193,9 +201,39 @@ func (st *RunState) trackRequest(targetURL string) {
 	}
 }
 
+// InspectReadOnlyGET performs a bounded, read-only HTTP GET for Quick Scan AI verification,
+// returning status, key security headers, Soft-404 status, and a clipped body preview.
+func (st *RunState) InspectReadOnlyGET(ctx context.Context, targetURL string) string {
+	resp, body, err := st.doGetWithLimit(ctx, targetURL, true, 16*1024)
+	if err != nil {
+		return fmt.Sprintf("error: %v", err)
+	}
+	canary := CalibrateSoft404Canary(ctx, st)
+	soft404 := canary.IsSoft404(resp.StatusCode, resp.Header.Get("Content-Type"), body)
+	var hdrs []string
+	for _, h := range []string{"Content-Type", "Server", "Access-Control-Allow-Origin", "WWW-Authenticate", "Set-Cookie", "Location"} {
+		if v := strings.TrimSpace(resp.Header.Get(h)); v != "" {
+			hdrs = append(hdrs, fmt.Sprintf("%s: %s", h, firstLineClip(v, 90)))
+		}
+	}
+	preview := strings.TrimSpace(body)
+	if len(preview) > 550 {
+		preview = preview[:550] + "...[truncated]"
+	}
+	return fmt.Sprintf("HTTP %d (bytes=%d, soft404_match=%v)\nHeaders: %s\nBodyPreview:\n%s",
+		resp.StatusCode, len(body), soft404, strings.Join(hdrs, " | "), preview)
+}
+
 func (st *RunState) doGet(ctx context.Context, targetURL string, includeAuth bool) (*http.Response, string, error) {
+	return st.doGetWithLimit(ctx, targetURL, includeAuth, 128*1024)
+}
+
+func (st *RunState) doGetWithLimit(ctx context.Context, targetURL string, includeAuth bool, maxBytes int64) (*http.Response, string, error) {
 	if MatchesExcludedPath(targetURL, st.ExcludePaths) {
 		return nil, "", fmt.Errorf("excluded path: %s", targetURL)
+	}
+	if maxBytes <= 0 {
+		maxBytes = 128 * 1024
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
@@ -215,7 +253,7 @@ func (st *RunState) doGet(ctx context.Context, targetURL string, includeAuth boo
 		return nil, "", err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
 	return resp, string(raw), nil
 }
 
@@ -487,12 +525,49 @@ func runGate2Discovery(ctx context.Context, st *RunState) LogicOutput {
 		}
 	}
 
-	// Mine same-origin JS bundles for hidden SPA API routes & client-side secret leaks.
+	// Mine same-origin JS bundles (up to 4MB each) for hidden SPA API routes & client-side secret leaks.
 	jsRoutes, jsSecretFindings := MineSameOriginJSBundles(ctx, st, body)
 	if len(jsRoutes) > 0 || len(jsSecretFindings) > 0 {
 		toolsUsed = appendUnique(toolsUsed, "js-miner")
 		for _, u := range jsRoutes {
 			addURL(u)
+		}
+	}
+
+	// Detect modern SPA shell (Angular/React/Vue/Next.js) and run headless Chromium Playwright discovery
+	// to capture live XHR/Fetch API calls, rendered forms, password fields, and hash routes.
+	lowBody := strings.ToLower(body)
+	if strings.Contains(lowBody, "<app-root") || strings.Contains(lowBody, "ng-version") ||
+		strings.Contains(lowBody, `<div id="root"`) || strings.Contains(lowBody, `<div id="app"`) ||
+		strings.Contains(lowBody, "__next") || strings.Contains(lowBody, "main.js") || strings.Contains(lowBody, "chunk-") {
+		st.IsSPA = true
+	}
+	if st.IsSPA && !st.DisableExternalTools {
+		if spaRes, ran := runSPADiscover(ctx, st.NormalizedBase+"/", st.AuthHeaders, st.ProxyURL); ran {
+			toolsUsed = appendUnique(toolsUsed, "playwright-spa")
+			st.recordTool("playwright-spa")
+			st.RequestsSent += 2
+			if spaRes != nil {
+				if spaRes.Framework != "" {
+					st.SPAFramework = spaRes.Framework
+					st.StackHints = appendUnique(st.StackHints, "SPA: "+spaRes.Framework)
+				}
+				if spaRes.HasPasswordInput {
+					st.SPAHasPasswordForm = true
+				}
+				st.SPAForms = append(st.SPAForms, spaRes.Forms...)
+				st.SPASearchInputs = append(st.SPASearchInputs, spaRes.StandaloneInputs...)
+				for _, u := range spaRes.APIURLs {
+					addURL(u)
+					st.DiscoveredAPIs = appendUnique(st.DiscoveredAPIs, u)
+				}
+				for _, u := range spaRes.PageURLs {
+					addURL(u)
+				}
+				for _, h := range spaRes.HashRoutes {
+					st.DiscoveredHashRoutes = appendUnique(st.DiscoveredHashRoutes, h)
+				}
+			}
 		}
 	}
 
@@ -511,9 +586,13 @@ func runGate2Discovery(ctx context.Context, st *RunState) LogicOutput {
 	sort.Strings(urls)
 	st.KnownURLs = urls
 
-	// Identify candidate protected paths for Gate 6.
+	// Classify discovered API endpoints and candidate protected paths for Gates G4-G6.
 	for _, u := range urls {
-		if looksProtectedRoute(u) || strings.Contains(strings.ToLower(u), "/api/") {
+		low := strings.ToLower(u)
+		if strings.Contains(low, "/api/") || strings.Contains(low, "/rest/") || strings.Contains(low, "/graphql") || strings.Contains(low, "/v1/") || strings.Contains(low, "/v2/") {
+			st.DiscoveredAPIs = appendUnique(st.DiscoveredAPIs, u)
+		}
+		if looksProtectedRoute(u) || strings.Contains(low, "/api/") || strings.Contains(low, "/rest/") || strings.Contains(low, "/ftp") || strings.Contains(low, "/metrics") {
 			st.ProtectedURLs = appendUnique(st.ProtectedURLs, u)
 		}
 	}
@@ -522,20 +601,27 @@ func runGate2Discovery(ctx context.Context, st *RunState) LogicOutput {
 	if len(st.Bundle.SourcesLoaded) > 0 {
 		detail = "bundle=" + strings.Join(st.Bundle.SourcesLoaded, ", ")
 	}
-	// If SPA shell returned zero links/routes, ask Quick AI to inspect JS bundle/SPA routes.
-	if len(urls) <= 1 && (strings.Contains(strings.ToLower(body), "<div id=\"root\"") || strings.Contains(strings.ToLower(body), "<div id=\"app\"")) {
+	if st.SPAFramework != "" {
+		if detail != "" {
+			detail += "; "
+		}
+		detail += fmt.Sprintf("spa=%s, api_routes=%d, hash_routes=%d, forms=%d", st.SPAFramework, len(st.DiscoveredAPIs), len(st.DiscoveredHashRoutes), len(st.SPAForms))
+	}
+	// If SPA shell still yielded zero API routes, escalate to Quick AI to inspect JS/API surface.
+	if st.IsSPA && len(st.DiscoveredAPIs) == 0 {
 		return LogicOutput{
 			Status:         LogicNeedsAI,
-			Summary:        fmt.Sprintf("SPA shell detected with only %d static route(s); needs Quick AI JS/route inspection", len(urls)),
+			Summary:        fmt.Sprintf("SPA detected (%s) with %d static URL(s) but 0 API endpoints mapped; escalating to Quick AI inspection", st.SPAFramework, len(urls)),
 			Detail:         detail,
 			DiscoveredURLs: urls,
+			Findings:       jsSecretFindings,
 			ToolsUsed:      toolsUsed,
-			SuggestedPrompt: fmt.Sprintf("Gate G2 detected an SPA shell on %s with only %d statically parsed routes. Inspect the main JavaScript bundle(s) to extract API routes and record them as assets/facts.", st.NormalizedBase, len(urls)),
+			SuggestedPrompt: fmt.Sprintf("Gate G2 detected an SPA (%s) on %s with %d routes (%v) but no mapped API endpoints yet. Use bounded read-only HTTP inspection on common API/metadata routes (/rest/admin/application-configuration, /api/Products, /api-docs, /metrics, /ftp) and record verified findings.", st.SPAFramework, st.NormalizedBase, len(urls), urls[:minInt(len(urls), 12)]),
 		}
 	}
 	return LogicOutput{
 		Status:         LogicPass,
-		Summary:        fmt.Sprintf("Discovered %d same-origin route(s), %d protected candidate(s), %d JS secret finding(s)", len(urls), len(st.ProtectedURLs), len(jsSecretFindings)),
+		Summary:        fmt.Sprintf("Discovered %d same-origin route(s), %d API route(s), %d protected candidate(s), %d JS secret finding(s)", len(urls), len(st.DiscoveredAPIs), len(st.ProtectedURLs), len(jsSecretFindings)),
 		Detail:         detail,
 		DiscoveredURLs: urls,
 		Findings:       jsSecretFindings,
@@ -627,15 +713,24 @@ func runGate3AuthBaseline(ctx context.Context, st *RunState) LogicOutput {
 		}
 	}
 
-	hasLoginHint := strings.Contains(strings.ToLower(body), `type="password"`) || strings.Contains(strings.ToLower(body), `type='password'`)
-	if hasLoginHint && len(st.AuthHeaders) == 0 {
+	hasLoginRoute := false
+	var authRoutes []string
+	for _, u := range append(append([]string(nil), st.KnownURLs...), st.DiscoveredHashRoutes...) {
+		low := strings.ToLower(u)
+		if strings.Contains(low, "login") || strings.Contains(low, "signin") || strings.Contains(low, "/auth") || strings.Contains(low, "/oauth") {
+			hasLoginRoute = true
+			authRoutes = appendUnique(authRoutes, u)
+		}
+	}
+	hasLoginHint := st.SPAHasPasswordForm || hasLoginRoute || strings.Contains(strings.ToLower(body), `type="password"`) || strings.Contains(strings.ToLower(body), `type='password'`)
+	if (hasLoginHint || st.IsSPA) && len(st.AuthHeaders) == 0 {
 		return LogicOutput{
 			Status:    LogicNeedsAI,
-			Summary:   fmt.Sprintf("Login form detected on %s with no active session headers (%d cookie issue(s) noted)", st.NormalizedBase, len(findings)),
-			Detail:    loginDetail,
+			Summary:   fmt.Sprintf("Authentication surface detected (SPA=%v, password_form=%v, auth_routes=%d) with no active session bundle (%d cookie issue(s) noted)", st.IsSPA, st.SPAHasPasswordForm, len(authRoutes), len(findings)),
+			Detail:    strings.TrimSpace(loginDetail + " auth_routes=" + strings.Join(authRoutes, ", ")),
 			Findings:  findings,
 			ToolsUsed: toolsUsed,
-			SuggestedPrompt: fmt.Sprintf("Gate G3 detected a password login form on %s without attached session credentials. Inspect authentication endpoints and session handling safely; if valid test credentials are unavailable, note AuthRequired cleanly.", st.NormalizedBase),
+			SuggestedPrompt: fmt.Sprintf("Gate G3 detected an authentication surface on %s (SPA=%v, auth_routes=%v, cookies=%d) without an attached session bundle. Inspect authentication/session posture passively using read-only GET checks and report only verified configuration/session findings or note that test credentials are required for authenticated coverage.", st.NormalizedBase, st.IsSPA, authRoutes, len(cookies)),
 		}
 	}
 	return LogicOutput{
@@ -708,17 +803,25 @@ func runGate4ConfigHygiene(ctx context.Context, st *RunState) LogicOutput {
 
 	// Active non-destructive CORS reflection, OPTIONS/TRACE, and Cache-Control checks.
 	corsMethodFindings := AuditCORSAndMethods(ctx, st, resp)
-	if len(corsMethodFindings) > 0 {
+	apiCorsFindings := AuditAPICorsPosture(ctx, st)
+	if len(corsMethodFindings) > 0 || len(apiCorsFindings) > 0 {
 		toolsUsed = appendUnique(toolsUsed, "cors-probe")
 		st.recordTool("cors-probe")
 		findings = append(findings, corsMethodFindings...)
+		findings = append(findings, apiCorsFindings...)
 	}
 
-	// Content-signed high-impact exposure checks gated by Soft-404 Canary diff.
+	// Content-signed high-impact exposure & directory listing checks gated by Soft-404 Canary diff.
 	expFindings := AuditSignedExposures(ctx, st)
+	dirFindings := AuditDirectoryListings(ctx, st)
 	toolsUsed = appendUnique(toolsUsed, "signed-exposure-audit")
 	st.recordTool("signed-exposure-audit")
 	findings = append(findings, expFindings...)
+	if len(dirFindings) > 0 {
+		toolsUsed = appendUnique(toolsUsed, "directory-listing-audit")
+		st.recordTool("directory-listing-audit")
+		findings = append(findings, dirFindings...)
+	}
 
 	// Also run policy-mapped defensive nuclei templates when binary & local templates exist.
 	if !st.DisableExternalTools {
@@ -774,7 +877,18 @@ func runGate5InputSurface(ctx context.Context, st *RunState) LogicOutput {
 		}
 	}
 
+	for _, sf := range st.SPAForms {
+		for _, inp := range sf.Inputs {
+			inputNames = appendUnique(inputNames, inp)
+		}
+	}
+	for _, si := range st.SPASearchInputs {
+		inputNames = appendUnique(inputNames, si)
+	}
+
 	var findings []CandidateFinding
+	toolsUsed := []string{"input-surface-audit"}
+	st.recordTool("input-surface-audit")
 	if formsMissingCSRF > 0 {
 		findings = append(findings, CandidateFinding{
 			VulnClass: "Missing Anti-CSRF Token",
@@ -787,30 +901,77 @@ func runGate5InputSurface(ctx context.Context, st *RunState) LogicOutput {
 		})
 	}
 
-	if len(forms) > 0 || len(findings) > 0 {
+	// Non-destructive API response & error-handling hygiene check across up to 6 discovered API endpoints.
+	apiChecked := 0
+	apiResponded200 := 0
+	for _, u := range st.DiscoveredAPIs {
+		if apiChecked >= 6 {
+			break
+		}
+		if MatchesExcludedPath(u, st.ExcludePaths) {
+			continue
+		}
+		apiResp, apiBody, apiErr := st.doGet(ctx, u, true)
+		if apiErr != nil || apiResp == nil {
+			continue
+		}
+		apiChecked++
+		st.ActiveInputProbes++
+		if apiResp.StatusCode == http.StatusOK {
+			apiResponded200++
+		}
+		lowBody := strings.ToLower(apiBody)
+		if apiResp.StatusCode >= 500 || strings.Contains(lowBody, "stack trace") || strings.Contains(lowBody, "sequelize") || strings.Contains(lowBody, "sqlite_error") || strings.Contains(lowBody, "syntaxerror:") {
+			findings = append(findings, CandidateFinding{
+				VulnClass:  "verbose-error-disclosure",
+				Name:       fmt.Sprintf("Verbose Server Error / Stack Trace Disclosure (%s)", u),
+				Severity:   "medium",
+				Summary:    fmt.Sprintf("Endpoint %s returned HTTP %d with internal error/framework diagnostics.", u, apiResp.StatusCode),
+				Evidence:   fmt.Sprintf("GET %s -> HTTP %d | excerpt: %s", u, apiResp.StatusCode, firstLineClip(apiBody, 180)),
+				URL:        u,
+				POELevel:   "L2",
+				Confidence: 90,
+				SourceTool: "input-surface-audit",
+				Confirmed:  true,
+			})
+		}
+	}
+
+	totalForms := len(forms) + len(st.SPAForms)
+	if totalForms > 0 || len(findings) > 0 || apiResponded200 > 0 || st.IsSPA {
 		return LogicOutput{
-			Status:   LogicNeedsAI,
-			Summary:  fmt.Sprintf("Mapped %d form(s) and %d input field(s); %d CSRF candidate(s) queued for Quick AI verification", len(forms), len(inputNames), len(findings)),
-			Detail:   fmt.Sprintf("inputs=%v", inputNames),
-			Findings: findings,
-			SuggestedPrompt: fmt.Sprintf("Gate G5 mapped %d HTML form(s) (%d fields: %v) on %s. Review server-side input validation, anti-CSRF defenses (SameSite/custom headers), and error handling without destructive actions.", len(forms), len(inputNames), inputNames, target),
+			Status:    LogicNeedsAI,
+			Summary:   fmt.Sprintf("Mapped %d form(s), %d input(s), %d API route(s) (%d checked); %d finding/candidate(s) queued for Quick AI review", totalForms, len(inputNames), len(st.DiscoveredAPIs), apiChecked, len(findings)),
+			Detail:    fmt.Sprintf("inputs=%v apis=%v", inputNames[:minInt(len(inputNames), 15)], st.DiscoveredAPIs[:minInt(len(st.DiscoveredAPIs), 12)]),
+			Findings:  findings,
+			ToolsUsed: toolsUsed,
+			SuggestedPrompt: fmt.Sprintf("Gate G5 mapped %d form(s), %d input field(s) (%v), and %d API endpoints (%v) on %s. Review server-side input validation, error handling, anti-CSRF defenses, and API response hygiene using read-only HTTP inspection; report only verified findings with concrete evidence.", totalForms, len(inputNames), inputNames[:minInt(len(inputNames), 12)], len(st.DiscoveredAPIs), st.DiscoveredAPIs[:minInt(len(st.DiscoveredAPIs), 10)], target),
 		}
 	}
 	return LogicOutput{
-		Status:  LogicPass,
-		Summary: fmt.Sprintf("Input surface inventory clean (0 unverified form anomalies across %d discovered routes)", len(st.KnownURLs)),
+		Status:    LogicPass,
+		Summary:   fmt.Sprintf("Input surface inventory clean (0 forms/APIs detected across %d discovered routes)", len(st.KnownURLs)),
+		ToolsUsed: toolsUsed,
 	}
 }
 
 func runGate6AccessControl(ctx context.Context, st *RunState) LogicOutput {
-	candidates := st.ProtectedURLs
+	var candidates []string
+	for _, u := range st.ProtectedURLs {
+		candidates = appendUnique(candidates, u)
+	}
+	for _, u := range st.DiscoveredAPIs {
+		candidates = appendUnique(candidates, u)
+	}
 	if len(candidates) == 0 {
 		candidates = []string{st.NormalizedBase + "/admin", st.NormalizedBase + "/api/me", st.NormalizedBase + "/api/admin"}
 	}
-	if len(candidates) > 6 {
-		candidates = candidates[:6]
+	if len(candidates) > 12 {
+		candidates = candidates[:12]
 	}
 
+	toolsUsed := []string{"access-control-audit"}
+	st.recordTool("access-control-audit")
 	var findings []CandidateFinding
 	wafCount := 0
 	authEnforced := 0
@@ -835,18 +996,27 @@ func runGate6AccessControl(ctx context.Context, st *RunState) LogicOutput {
 				st.Soft404Suppressed++
 				continue
 			}
-			findings = append(findings, CandidateFinding{
-				VulnClass:  "broken-access-control",
-				Name:       fmt.Sprintf("Unauthenticated HTTP 200 on Protected-Looking Path (%s)", u),
-				Severity:   "medium",
-				Summary:    fmt.Sprintf("Unauthenticated GET to %s returned distinct HTTP 200 content (passed Soft-404 canary diff) without a login form.", u),
-				Evidence:   fmt.Sprintf("GET %s (no auth) -> HTTP 200 (%d bytes, soft404_diff=pass)", u, len(body)),
-				URL:        u,
-				POELevel:   "L1",
-				Confidence: 82,
-				SourceTool: "access-control-audit",
-				Confirmed:  false, // candidate: Quick AI verifies whether this is genuinely sensitive or public page
-			})
+			ct := strings.ToLower(resp.Header.Get("Content-Type"))
+			lowU := strings.ToLower(u)
+			isSensitivePath := strings.Contains(lowU, "/admin") || strings.Contains(lowU, "/users") ||
+				strings.Contains(lowU, "/config") || strings.Contains(lowU, "/internal") ||
+				strings.Contains(lowU, "/private") || strings.Contains(lowU, "/billing") ||
+				strings.Contains(lowU, "/orders") || strings.Contains(lowU, "/account") ||
+				strings.Contains(lowU, "/security-questions") || strings.Contains(lowU, "/feedbacks")
+			if isSensitivePath || strings.Contains(ct, "json") {
+				findings = append(findings, CandidateFinding{
+					VulnClass:  "broken-access-control",
+					Name:       fmt.Sprintf("Unauthenticated HTTP 200 on API/Protected Endpoint (%s)", u),
+					Severity:   "medium",
+					Summary:    fmt.Sprintf("Unauthenticated GET to %s returned distinct HTTP 200 content (%s, %d bytes, passed Soft-404 canary diff).", u, resp.Header.Get("Content-Type"), len(body)),
+					Evidence:   fmt.Sprintf("GET %s (no auth) -> HTTP 200 (%d bytes, ct=%s, soft404_diff=pass) | preview: %s", u, len(body), resp.Header.Get("Content-Type"), firstLineClip(body, 160)),
+					URL:        u,
+					POELevel:   "L1",
+					Confidence: 82,
+					SourceTool: "access-control-audit",
+					Confirmed:  false, // candidate: Quick AI verifies whether sensitive data is exposed vs intentional public catalog
+				})
+			}
 		}
 	}
 
@@ -856,21 +1026,31 @@ func runGate6AccessControl(ctx context.Context, st *RunState) LogicOutput {
 			Summary:       fmt.Sprintf("All %d access-control probe(s) blocked by WAF", wafCount),
 			FailureCode:   "WAFBlocked",
 			FailureDetail: lastWAF,
+			ToolsUsed:     toolsUsed,
 			SuggestedPrompt: fmt.Sprintf("Gate G6 access-control checks were blocked by WAF (%s). Confirm passively or report WAFBlocked.", lastWAF),
 		}
 	}
-	if len(findings) > 0 {
+	if len(findings) > 0 || (authEnforced == 0 && (st.IsSPA || len(st.DiscoveredAPIs) > 0)) {
 		return LogicOutput{
-			Status:   LogicNeedsAI,
-			Summary:  fmt.Sprintf("Access-control audit found %d unauthenticated HTTP 200 candidate(s); needs Quick AI verification", len(findings)),
-			Findings: findings,
-			SuggestedPrompt: fmt.Sprintf("Gate G6 observed %d unauthenticated HTTP 200 response(s) on protected-looking paths. Verify whether real sensitive data is exposed or if it is an SPA fallback shell; report only verified findings.", len(findings)),
+			Status:    LogicNeedsAI,
+			Summary:   fmt.Sprintf("Access-control audit checked %d route(s) (%d returned 401, %d unauthenticated HTTP 200 candidate(s)); queued for Quick AI verification", len(candidates), authEnforced, len(findings)),
+			Findings:  findings,
+			ToolsUsed: toolsUsed,
+			SuggestedPrompt: fmt.Sprintf("Gate G6 checked %d routes (%d enforced 401, %d unauthenticated 200 candidates) on %s. Inspect the unauthenticated endpoints using bounded read-only GET checks to distinguish genuinely exposed sensitive/admin/PII/config data from intentional public catalogs (like product lists); confirm ONLY genuine access-control or data-exposure issues.", len(candidates), authEnforced, len(findings), st.NormalizedBase),
 		}
 	}
 	return LogicOutput{
-		Status:  LogicPass,
-		Summary: fmt.Sprintf("Access-control baseline passed (%d checked, %d properly returned 401/auth required)", len(candidates), authEnforced),
+		Status:    LogicPass,
+		Summary:   fmt.Sprintf("Access-control baseline passed (%d checked, %d properly returned 401/auth required)", len(candidates), authEnforced),
+		ToolsUsed: toolsUsed,
 	}
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 func runGateRetest(ctx context.Context, st *RunState) LogicOutput {

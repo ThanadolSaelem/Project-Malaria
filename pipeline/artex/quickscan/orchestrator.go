@@ -52,7 +52,11 @@ func computeTrustScore(st *RunState, results []db.QuickGateResult, kind string) 
 	}
 	passed := 0
 	failed := 0
+	aiUsed := 0
 	for _, r := range results {
+		if r.AIUsed {
+			aiUsed++
+		}
 		switch r.Outcome {
 		case OutcomePassed, OutcomePassedAIRefined, OutcomePassedAIFallback:
 			passed++
@@ -60,24 +64,41 @@ func computeTrustScore(st *RunState, results []db.QuickGateResult, kind string) 
 			failed++
 		}
 	}
-	// 1) Gate completion coverage (0..45 pts)
-	score := (passed * 45) / len(results)
+	// 1) Gate completion coverage (0..35 pts)
+	score := (passed * 35) / len(results)
 
-	// 2) Anti-false-positive assurance (0..20 pts)
+	// 2) Anti-false-positive assurance (0..15 pts)
 	if kind == "sast" {
 		if len(st.SASTScanFiles) > 0 {
-			score += 20
+			score += 15
 		}
 	} else if st.Soft404 != nil && st.Soft404.Calibrated {
-		score += 20
+		score += 15
 	}
 
-	// 3) Evidence schema & SHA-256 grounding invariant (20 pts when at least 1 gate passed)
+	// 3) Real verification depth (0..20 pts) — prevents shallow scans from showing fake 100/100!
+	if kind == "sast" {
+		if len(st.SASTScanFiles) > 0 {
+			score += 10
+		}
+		if st.DependenciesCount > 0 || aiUsed > 0 {
+			score += 10
+		}
+	} else {
+		if len(st.DiscoveredAPIs) > 0 || len(st.SPAForms) > 0 || (!st.IsSPA && len(st.KnownURLs) >= 5) {
+			score += 10
+		}
+		if st.ActiveInputProbes > 0 || aiUsed > 0 {
+			score += 10
+		}
+	}
+
+	// 4) Evidence schema & SHA-256 grounding invariant (15 pts when at least 1 gate passed)
 	if passed > 0 {
-		score += 20
+		score += 15
 	}
 
-	// 4) Multi-signal depth (0..15 pts based on distinct active deterministic engines)
+	// 5) Multi-signal depth (0..15 pts based on distinct active deterministic engines)
 	toolBonus := len(st.ActiveTools) * 3
 	if toolBonus > 15 {
 		toolBonus = 15
@@ -86,6 +107,12 @@ func computeTrustScore(st *RunState, results []db.QuickGateResult, kind string) 
 
 	// Deduct penalty for unresolved gate failures
 	score -= failed * 8
+
+	// Honest SPA coverage cap: if target is an SPA with zero discovered APIs and zero AI review,
+	// never claim High (Audit-Ready).
+	if kind != "sast" && st.IsSPA && len(st.DiscoveredAPIs) == 0 && aiUsed == 0 && score > 65 {
+		score = 65
+	}
 	if score < 0 {
 		score = 0
 	}

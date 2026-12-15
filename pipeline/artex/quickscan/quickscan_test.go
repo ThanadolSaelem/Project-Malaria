@@ -587,3 +587,94 @@ func TestParseAndGroundDirectiveAntiHallucination(t *testing.T) {
 		t.Fatalf("unexpected SAST assignment: %+v err=%v", sastAssigned, err)
 	}
 }
+
+func TestSPAFullPipelineDiscoveryExposuresAndAIEscalation(t *testing.T) {
+	// Realistic Angular SPA mock server (mirrors Juice Shop structure: >200KB main.js,
+	// SPA catch-all soft-404, /ftp directory listing, /metrics, /api-docs, /rest/admin/application-configuration,
+	// and wildcard CORS JSON API).
+	spaShell := `<!doctype html><html><head><title>Mock SPA Shop</title></head><body><app-root></app-root><script src="main.js"></script></body></html>`
+	bigJS := strings.Repeat("// angular framework runtime padding\n", 5000) + // ~185KB padding past old 128KB cap!
+		`const endpoints = ["rest/user/login", "rest/products/search", "/api/Products", "/rest/admin/application-configuration", "/api/Feedbacks"];`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(spaShell))
+		case "/robots.txt":
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("User-agent: *\nDisallow: /ftp\n"))
+		case "/main.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte(bigJS))
+		case "/ftp":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><title>listing directory /ftp</title></head><body><h1>listing directory /ftp</h1><ul id="files"><li><a href="/ftp/acquisitions.md">acquisitions.md</a></li></ul></body></html>`))
+		case "/metrics":
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("# HELP process_cpu_seconds_total Total CPU\n# TYPE process_cpu_seconds_total counter\nprocess_cpu_seconds_total 4.2\n"))
+		case "/api-docs":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><title>Swagger UI</title></head><body><div id="swagger-ui"></div></body></html>`))
+		case "/rest/admin/application-configuration":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			_, _ = w.Write([]byte(`{"config":{"version":"17.0.0","application":{"name":"Mock Shop"}}}`))
+		case "/api/Products", "/api/Feedbacks":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			_, _ = w.Write([]byte(`{"status":"success","data":[{"id":1,"name":"Apple"}]}`))
+		default:
+			// Catch-all SPA fallback returning HTTP 200 index.html (Soft-404!)
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(spaShell))
+		}
+	}))
+	defer srv.Close()
+
+	st := &RunState{
+		TaskID:               99,
+		ScanKind:             "dast",
+		TargetURL:            srv.URL,
+		TemplateID:           "owasp_wstg_v42",
+		DisableExternalTools: true, // test deterministic Go + AI escalation cleanly offline
+		HTTPClient:           srv.Client(),
+	}
+
+	var recorded []CandidateFinding
+	var aiGates []string
+	plan := ResolveGatePlan(PlanRequest{Operation: "full", TemplateID: "owasp_wstg_v42"})
+	rep := ExecutePipeline(context.Background(), plan, st, Callbacks{
+		RecordFinding: func(_ context.Context, _ int64, f CandidateFinding) error {
+			recorded = append(recorded, f)
+			return nil
+		},
+		RunAI: func(_ context.Context, spec GateSpec, _ string, logicOut LogicOutput, _ int64) (string, int, string, bool, error) {
+			aiGates = append(aiGates, spec.ID)
+			return "AI verified " + spec.ID, 0, "qwen3.5-9b", true, nil
+		},
+	})
+
+	if !st.IsSPA {
+		t.Fatalf("expected SPA detection to be true")
+	}
+	if len(st.DiscoveredAPIs) < 3 {
+		t.Fatalf("expected >200KB JS bundle miner to extract >=3 SPA API routes, got %d: %v", len(st.DiscoveredAPIs), st.DiscoveredAPIs)
+	}
+	if rep.AIUsedCount < 2 {
+		t.Fatalf("expected SPA gates (G3/G5/G6) to escalate to Quick AI at least twice, got ai_used=%d (gates=%v)", rep.AIUsedCount, aiGates)
+	}
+	names := make([]string, 0, len(recorded))
+	for _, f := range recorded {
+		names = append(names, f.Name)
+	}
+	joined := strings.Join(names, " | ")
+	for _, want := range []string{"Directory Listing", "Prometheus Metrics", "API Documentation", "Application Configuration", "Wildcard CORS"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected finding containing %q, got findings: %s", want, joined)
+		}
+	}
+	if st.Soft404Suppressed < 4 {
+		t.Fatalf("expected Soft-404 Canary to suppress catch-all SPA responses (>=4), got %d", st.Soft404Suppressed)
+	}
+}
