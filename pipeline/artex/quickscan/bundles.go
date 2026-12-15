@@ -594,6 +594,7 @@ func ExecuteBrowserLoginSequence(ctx context.Context, baseURL string, authConfig
 	cctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, nodeBin, scriptPath)
+	attachProcessGroupKill(cmd)
 	cmd.Stdin = bytes.NewReader(stdinBytes)
 	out, runErr := cmd.Output()
 	if len(out) == 0 && runErr != nil {

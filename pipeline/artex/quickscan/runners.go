@@ -263,6 +263,31 @@ func (st *RunState) recordTool(name string) {
 	st.progressMu.Unlock()
 }
 
+func (st *RunState) addRequests(n int) {
+	if st == nil || n <= 0 {
+		return
+	}
+	st.progressMu.Lock()
+	st.RequestsSent += n
+	st.progressMu.Unlock()
+}
+
+func (st *RunState) markVisited(u string) {
+	if st == nil {
+		return
+	}
+	u = strings.TrimSpace(u)
+	if u == "" {
+		return
+	}
+	st.progressMu.Lock()
+	if st.VisitedURLSet == nil {
+		st.VisitedURLSet = map[string]bool{}
+	}
+	st.VisitedURLSet[u] = true
+	st.progressMu.Unlock()
+}
+
 func (st *RunState) trackRequest(targetURL string) {
 	st.progressMu.Lock()
 	st.RequestsSent++
@@ -377,8 +402,9 @@ func RunLogicGate(ctx context.Context, gateID string, st *RunState) LogicOutput 
 		}
 	}
 
-	reqBefore := st.RequestsSent
-	pagesBefore := len(st.VisitedURLSet)
+	snapBefore := st.SnapshotProgress()
+	reqBefore := snapBefore.RequestsSent
+	pagesBefore := snapBefore.VisitedPages
 
 	var out LogicOutput
 	switch id {
@@ -405,11 +431,12 @@ func RunLogicGate(ctx context.Context, gateID string, st *RunState) LogicOutput 
 		}
 	}
 
-	if out.RequestsSent == 0 && st.RequestsSent > reqBefore {
-		out.RequestsSent = st.RequestsSent - reqBefore
+	snapAfter := st.SnapshotProgress()
+	if out.RequestsSent == 0 && snapAfter.RequestsSent > reqBefore {
+		out.RequestsSent = snapAfter.RequestsSent - reqBefore
 	}
-	if out.VisitedPages == 0 && len(st.VisitedURLSet) > pagesBefore {
-		out.VisitedPages = len(st.VisitedURLSet) - pagesBefore
+	if out.VisitedPages == 0 && snapAfter.VisitedPages > pagesBefore {
+		out.VisitedPages = snapAfter.VisitedPages - pagesBefore
 	}
 	return out
 }
@@ -470,7 +497,7 @@ func runGate1Reachability(ctx context.Context, st *RunState) LogicOutput {
 		if hres, ran := runHTTPX(ctx, st, st.NormalizedBase+"/", st.AuthHeaders, st.ProxyURL); ran {
 			toolsUsed = appendUnique(toolsUsed, "httpx")
 			st.recordTool("httpx")
-			st.RequestsSent++
+			st.addRequests(1)
 			if hres != nil {
 				if title == "" && hres.Title != "" {
 					title = hres.Title
@@ -527,10 +554,7 @@ func runGate2Discovery(ctx context.Context, st *RunState) LogicOutput {
 		}
 		seen[u] = true
 		urls = append(urls, u)
-		if st.VisitedURLSet == nil {
-			st.VisitedURLSet = map[string]bool{}
-		}
-		st.VisitedURLSet[u] = true
+		st.markVisited(u)
 	}
 	for _, u := range st.KnownURLs {
 		addURL(u)
@@ -628,7 +652,7 @@ func runGate2Discovery(ctx context.Context, st *RunState) LogicOutput {
 		if spaRes, ran := runSPADiscover(ctx, st, st.NormalizedBase+"/", st.AuthHeaders, st.ProxyURL); ran {
 			toolsUsed = appendUnique(toolsUsed, "playwright-spa")
 			st.recordTool("playwright-spa")
-			st.RequestsSent += 2
+			st.addRequests(2)
 			if spaRes != nil {
 				if spaRes.Framework != "" {
 					st.SPAFramework = spaRes.Framework
@@ -660,7 +684,7 @@ func runGate2Discovery(ctx context.Context, st *RunState) LogicOutput {
 		if kurls, ran := runKatana(ctx, st, st.NormalizedBase+"/", st.AuthHeaders, st.ExcludePaths, st.RateLimitRPS, st.ProxyURL); ran {
 			toolsUsed = appendUnique(toolsUsed, "katana")
 			st.recordTool("katana")
-			st.RequestsSent += len(kurls)
+			st.addRequests(len(kurls))
 			for _, u := range kurls {
 				addURL(u)
 			}
@@ -735,7 +759,7 @@ func runGate3AuthBaseline(ctx context.Context, st *RunState) LogicOutput {
 			}
 		}
 		hdrs, reqs, detail, lerr := ExecuteLoginSequence(ctx, st.client(), st.NormalizedBase, authCfg)
-		st.RequestsSent += reqs
+		st.addRequests(reqs)
 		loginDetail = detail
 		if lerr != nil {
 			return LogicOutput{

@@ -154,6 +154,7 @@ func runKatana(ctx context.Context, st *RunState, targetURL string, authHeaders 
 		}
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
+	attachProcessGroupKill(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, true
@@ -338,6 +339,7 @@ func detectTechCVETags(stackHints []string) []string {
 func streamNucleiCmd(ctx context.Context, st *RunState, label, bin string, args []string) []CandidateFinding {
 	st.TouchProgress(label + " started")
 	cmd := exec.CommandContext(ctx, bin, args...)
+	attachProcessGroupKill(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil
@@ -529,6 +531,7 @@ func runSPADiscover(ctx context.Context, st *RunState, baseURL string, authHeade
 		return nil, false
 	}
 	cmd := exec.CommandContext(ctx, nodeBin, scriptPath)
+	attachProcessGroupKill(cmd)
 	cmd.Stdin = bytes.NewReader(stdinBytes)
 	out, _ := cmd.Output()
 	if len(bytes.TrimSpace(out)) == 0 {

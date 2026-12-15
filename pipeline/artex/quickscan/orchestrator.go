@@ -381,7 +381,23 @@ func ExecutePipeline(ctx context.Context, plan []GateSpec, st *RunState, cb Call
 						_ = cb.SaveScorecard(resultsCopy, true)
 					}
 					if cb.SaveTelemetry != nil {
-						_ = cb.SaveTelemetry(buildLiveTelemetry(st, resultsCopy, spec.Phase, spec.ID, "Running"))
+						st.progressMu.Lock()
+						toolsCopy := append([]string(nil), st.ActiveTools...)
+						st.progressMu.Unlock()
+						kind := st.ScanKind
+						if kind == "" {
+							kind = "dast"
+						}
+						_ = cb.SaveTelemetry(db.ScanTelemetry{
+							ScanKind:     kind,
+							VisitedPages: pSnap.VisitedPages,
+							RequestsSent: pSnap.RequestsSent,
+							CurrentPhase: spec.Phase,
+							CurrentGate:  spec.ID,
+							ActiveTools:  toolsCopy,
+							ExitCode:     "Running",
+							UpdatedAt:    time.Now().UTC().Format(time.RFC3339),
+						})
 					}
 				}
 			}()
