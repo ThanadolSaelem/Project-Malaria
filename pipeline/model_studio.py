@@ -1168,11 +1168,25 @@ def build_slot_argv(slot: dict[str, Any], include_sandbox: bool = True) -> list[
 
     effort = str(slot.get("reasoning_effort") or "").strip().lower()
     is_qwen4_family = any(k in model_low for k in ("qwen4", "dark-frost", "cyber-frost"))
-    if is_qwen4_family and effort == "medium":
-        # Qwen4 / Frost Jinja templates only accept: xhigh, high, low, off (medium raises HTTP 500!).
-        # Map medium -> low so multi-slot parallel runs stay fast and stay within worker turn budgets.
-        effort = "low"
-    if effort:
+    is_qwen3_family = (not is_qwen4_family) and any(k in model_low for k in ("qwen3", "qwen3.5", "qwen35"))
+    if is_qwen4_family:
+        if effort == "medium":
+            # Qwen4 / Frost Jinja templates only accept: xhigh, high, low, off (medium raises HTTP 500!).
+            # Map medium -> low so multi-slot parallel runs stay fast and stay within worker turn budgets.
+            effort = "low"
+        elif effort == "none":
+            effort = "off"
+        if effort:
+            argv.extend(["--chat-template-kwargs", json.dumps({"reasoning_effort": effort})])
+    elif is_qwen3_family:
+        # Qwen3 / Qwen3.5 Jinja templates ignore `reasoning_effort` and use `enable_thinking` (boolean).
+        # Passing `{"reasoning_effort": "none"}` leaves thinking enabled, causing short JSON calls to
+        # spend all tokens inside reasoning_content and return empty content.
+        if effort in ("none", "off"):
+            argv.extend(["--chat-template-kwargs", json.dumps({"enable_thinking": False})])
+        elif effort in ("low", "medium", "high", "xhigh"):
+            argv.extend(["--chat-template-kwargs", json.dumps({"enable_thinking": True})])
+    elif effort:
         argv.extend(["--chat-template-kwargs", json.dumps({"reasoning_effort": effort})])
 
     extra = str(slot.get("extra_args") or "").strip()

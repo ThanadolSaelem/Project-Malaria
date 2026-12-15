@@ -6,6 +6,7 @@ import {
   BrainIcon,
   CheckCircle2Icon,
   CircleAlertIcon,
+  DownloadIcon,
   GitBranchIcon,
   LayersIcon,
   Loader2Icon,
@@ -656,8 +657,9 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
                 <p className="text-[11px] text-muted-foreground">
                   แนบ middleware ในระบบ UAT/Staging เพื่อส่งข้อมูล runtime sink & session จริงกลับมาที่{" "}
                   <code className="rounded bg-muted px-1 py-0.5 font-mono text-[10px]">
-                    POST /api/enterprise/tasks/{taskId}/iast/events
-                  </code>
+                    POST /artex-api/api/enterprise/tasks/{taskId}/iast/events
+                  </code>{" "}
+                  (พร้อม <code className="rounded bg-muted px-1 py-0.5 font-mono text-[10px]">Authorization: Bearer &lt;token&gt;</code>)
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
@@ -667,14 +669,27 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
                   { file: "malaria_iast.go", label: "Go SDK" },
                   { file: "MalariaIastFilter.java", label: "Java Filter" },
                 ].map((sdk) => (
-                  <a
+                  <Button
                     key={sdk.file}
-                    href={`/api/enterprise/iast/sdks/${sdk.file}`}
-                    download={sdk.file}
-                    className="inline-flex h-7 items-center rounded-md border bg-card px-2 font-mono text-[10px] hover:bg-muted"
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={busy !== null}
+                    className="h-7 gap-1 px-2 font-mono text-[10px]"
+                    onClick={() =>
+                      void runAction(`dl-iast-${sdk.file}`, async () => {
+                        await api.enterpriseDownloadIASTSDK(sdk.file);
+                        toast.success(`ดาวน์โหลด ${sdk.file} เรียบร้อย`);
+                      })
+                    }
                   >
+                    {busy === `dl-iast-${sdk.file}` ? (
+                      <Loader2Icon className="size-3 animate-spin" />
+                    ) : (
+                      <DownloadIcon className="size-3" />
+                    )}
                     {sdk.label}
-                  </a>
+                  </Button>
                 ))}
               </div>
             </div>

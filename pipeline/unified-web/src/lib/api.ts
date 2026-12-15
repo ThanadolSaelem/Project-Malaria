@@ -1231,6 +1231,28 @@ export const api = {
   },
   enterpriseAttachBundle: (body: { bundle_id: number; task_id?: number; conversation_id?: number }) =>
     post<{ ok: boolean; bundle_id: number }>("/enterprise/bundles/attach", body),
+  enterpriseDownloadIASTSDK: async (filename: string) => {
+    const token = getToken();
+    const r = await fetch(artexPath(`/enterprise/iast/sdks/${encodeURIComponent(filename)}`), {
+      method: "GET",
+      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    });
+    if (!r.ok) {
+      throw new Error(`SDK download failed (${r.status}): ${await r.text()}`);
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  },
   enterpriseListPlaybooks: (params?: { q?: string; task_id?: string | number; limit?: number }) => {
     const sp = new URLSearchParams();
     if (params?.q) sp.set("q", params.q);

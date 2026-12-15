@@ -593,6 +593,17 @@ func (s *Server) resolveChatAgent(c *db.Conversation) *agent.ChatAgent {
 			return pa
 		}
 	}
+	// When Quick Scan mode is selected in /chat and no per-conversation model override
+	// is set, route auto/pentest chat turns through the configured Quick Scan Single Model
+	// (e.g. Qwen3.5-9B) so operators can stop heavy Deep Scan models without chat stalling
+	// or failing over to cloud models.
+	if c != nil && (c.AgentKey == "auto" || c.AgentKey == "pentest") && s.loadSharedContext().ScanEngine == "quick" {
+		if quickPID, _ := s.quickScanLLMSettings(); quickPID > 0 {
+			if pa := s.chatAgentForProfile(quickPID); pa != nil {
+				return pa
+			}
+		}
+	}
 	if c != nil {
 		if eff := s.effectiveProfileForAgent(c.AgentKey, nil); eff != nil {
 			if pa := s.chatAgentForProfile(*eff); pa != nil {
