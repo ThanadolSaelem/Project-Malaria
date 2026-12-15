@@ -3355,12 +3355,28 @@ def harvest_task_dossier(
     detailed_findings = []
     if isinstance(findings, list):
         kept_findings: list[tuple[dict[str, Any], Any, Any, dict[str, Any], Any]] = []
-        for f in findings[:16]:
-            if not isinstance(f, dict):
+        seen_finding_sigs: set[tuple[str, str]] = set()
+        # Sort so rows backed by a live findings.id come before orphaned exploration nodes (finding_id=None).
+        ordered_findings = sorted(
+            [f for f in findings if isinstance(f, dict)],
+            key=lambda x: (0 if x.get("finding_id") else 1),
+        )
+        for f in ordered_findings[:24]:
+            if len(kept_findings) >= 16:
+                break
+            nid = f.get("node_id") or f.get("finding_node_id") or f.get("id")
+            fid = f.get("finding_id")
+            # Skip orphaned exploration finding nodes whose finding row was deleted when enterprise findings exist.
+            if not fid and ent_by_id:
                 continue
-            nid = f.get("node_id") or f.get("id")
-            fid = f.get("finding_id") or f.get("id")
+            fid = fid or f.get("id")
             ef = ent_by_id.get(int(fid or 0)) or ent_by_node.get(int(nid or 0)) or {}
+            sig_key = (
+                str(f.get("vulnclass") or ef.get("vulnclass") or "").strip().lower(),
+                str(f.get("summary") or f.get("name") or ef.get("name") or "").strip().lower()[:160],
+            )
+            if sig_key[1] and sig_key in seen_finding_sigs:
+                continue
             f_status = str(f.get("status") or ef.get("status") or "").strip().lower()
             if ef.get("triage_status") == "noise" or f_status in ("false_positive", "ignored", "duplicate"):
                 continue  # Exclude Noise/False Positives from active risk findings
@@ -3380,6 +3396,8 @@ def harvest_task_dossier(
                     "triggered_codes": (sv.get("deterministic") or {}).get("triggered_codes") or [],
                 })
                 continue
+            if sig_key[1]:
+                seen_finding_sigs.add(sig_key)
             kept_findings.append((f, nid, fid, ef, sv))
 
         detail_futs: dict[int, Any] = {}

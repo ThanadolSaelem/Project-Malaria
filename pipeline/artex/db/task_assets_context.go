@@ -86,6 +86,10 @@ target AS (
        ))
   )
   JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  UNION
+  SELECT l.asset_id AS id
+  FROM task_asset_links l
+  JOIN context_tasks ctx ON ctx.task_id=l.task_id
 )`
 
 // ListTaskScopeWithSources returns the current task's scope followed by the
