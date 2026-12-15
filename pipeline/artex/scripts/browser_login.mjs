@@ -34,10 +34,15 @@ async function main() {
   const timeoutMs = Number(cfg.timeout_ms) > 0 ? Number(cfg.timeout_ms) : 25000;
   const steps = Array.isArray(cfg.steps) ? cfg.steps : [];
 
-  const browser = await playwright.chromium.launch({
+  const launchOpts = {
     headless: true,
     args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
-  });
+  };
+  const proxyURL = String(cfg.proxy_url || process.env.HTTPS_PROXY || process.env.HTTP_PROXY || "").trim();
+  if (proxyURL) {
+    launchOpts.proxy = { server: proxyURL };
+  }
+  const browser = await playwright.chromium.launch(launchOpts);
 
   try {
     const context = await browser.newContext({ ignoreHTTPSErrors: true });

@@ -61,7 +61,8 @@ type Server struct {
 	concMu sync.Mutex
 
 	quickMu      sync.Mutex
-	quickCancels map[int64]context.CancelFunc
+	quickSeq     uint64
+	quickCancels map[int64]quickCancelEntry
 
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM

@@ -1,7 +1,6 @@
 package quickscan
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -81,7 +80,11 @@ func runSASTGate1Discovery(ctx context.Context, st *RunState) LogicOutput {
 		cloneCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(cloneCtx, gitBin, "clone", "--depth", "1", "--single-branch", src, tmpDir)
-		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+		env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+		if p := strings.TrimSpace(st.ProxyURL); p != "" {
+			env = append(env, "HTTP_PROXY="+p, "HTTPS_PROXY="+p, "http_proxy="+p, "https_proxy="+p)
+		}
+		cmd.Env = env
 		if out, err := cmd.CombinedOutput(); err != nil {
 			_ = os.RemoveAll(tmpDir)
 			return LogicOutput{
@@ -569,13 +572,15 @@ func runExternalSemgrepOrOpengrep(ctx context.Context, rootDir string, detectedL
 	if outBuf.Len() == 0 {
 		return nil, toolName
 	}
-	sc := bufio.NewScanner(&outBuf)
-	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if strings.HasPrefix(line, "{") {
-			return ParseSemgrepJSON([]byte(line), rootDir, toolName), toolName
+	rawBytes := bytes.TrimSpace(outBuf.Bytes())
+	if len(rawBytes) > 0 && rawBytes[0] == '{' {
+		if parsed := ParseSemgrepJSON(rawBytes, rootDir, toolName); len(parsed) > 0 {
+			return parsed, toolName
 		}
+	}
+	// Fallback if tool emitted non-JSON preamble before the JSON payload
+	if idx := bytes.IndexByte(rawBytes, '{'); idx > 0 {
+		return ParseSemgrepJSON(rawBytes[idx:], rootDir, toolName), toolName
 	}
 	return nil, toolName
 }

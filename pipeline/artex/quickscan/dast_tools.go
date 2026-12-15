@@ -45,7 +45,7 @@ func ParseHTTPXJSON(raw []byte) []HTTPXResult {
 }
 
 // runHTTPX invokes the installed `httpx` CLI (if available) for tech fingerprinting and TLS/redirect inspection.
-func runHTTPX(ctx context.Context, targetURL string, authHeaders map[string]string) (*HTTPXResult, bool) {
+func runHTTPX(ctx context.Context, targetURL string, authHeaders map[string]string, proxyURL string) (*HTTPXResult, bool) {
 	bin, err := exec.LookPath("httpx")
 	if err != nil {
 		return nil, false
@@ -55,9 +55,12 @@ func runHTTPX(ctx context.Context, targetURL string, authHeaders map[string]stri
 
 	args := []string{
 		"-u", targetURL,
-		"-json", "-silent", "-no-color",
+		"-json", "-silent", "-no-color", "-duc",
 		"-tech-detect", "-status-code", "-title", "-follow-redirects",
 		"-timeout", "10", "-retries", "1",
+	}
+	if p := strings.TrimSpace(proxyURL); p != "" {
+		args = append(args, "-http-proxy", p)
 	}
 	for k, v := range authHeaders {
 		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
@@ -122,7 +125,7 @@ func ParseKatanaJSONL(raw []byte, baseHost string, excludePaths []string) []stri
 }
 
 // runKatana runs a bounded same-origin crawl (depth 2, JS parsing enabled) via `katana` if installed.
-func runKatana(ctx context.Context, targetURL string, authHeaders map[string]string, excludePaths []string, rps int) ([]string, bool) {
+func runKatana(ctx context.Context, targetURL string, authHeaders map[string]string, excludePaths []string, rps int, proxyURL string) ([]string, bool) {
 	bin, err := exec.LookPath("katana")
 	if err != nil {
 		return nil, false
@@ -137,11 +140,14 @@ func runKatana(ctx context.Context, targetURL string, authHeaders map[string]str
 		"-u", targetURL,
 		"-d", "2",
 		"-jc",
-		"-silent", "-no-color", "-jsonl",
+		"-silent", "-no-color", "-duc", "-jsonl",
 		"-c", "4",
 		"-rl", fmt.Sprintf("%d", rps),
 		"-timeout", "8",
 		"-ct", "18",
+	}
+	if p := strings.TrimSpace(proxyURL); p != "" {
+		args = append(args, "-proxy", p)
 	}
 	for k, v := range authHeaders {
 		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
@@ -271,8 +277,31 @@ func ParseNucleiJSONL(raw []byte) []CandidateFinding {
 	return out
 }
 
+// detectTechCVETags extracts safe, known product tags from httpx/header StackHints so
+// Quick Scan nuclei runs targeted product CVEs instead of timing out across 5,000+ blind CVEs.
+func detectTechCVETags(stackHints []string) []string {
+	blob := strings.ToLower(strings.Join(stackHints, " "))
+	if blob == "" {
+		return nil
+	}
+	known := []string{
+		"nginx", "apache", "tomcat", "spring", "wordpress", "drupal", "joomla",
+		"jenkins", "gitlab", "grafana", "php", "iis", "nextjs", "struts",
+		"weblogic", "laravel", "django", "flask", "express", "kibana", "minio",
+	}
+	var matched []string
+	for _, k := range known {
+		if strings.Contains(blob, k) {
+			matched = append(matched, k)
+		}
+	}
+	return matched
+}
+
 // runNucleiDefensive executes policy-mapped defensive nuclei checks when both binary and local templates exist.
-func runNucleiDefensive(ctx context.Context, targetURL, templateID, testPolicy string, authHeaders map[string]string, rps int) ([]CandidateFinding, bool) {
+// Uses focused high-signal template subdirectories (completing cleanly in ~10-20s) plus
+// tech-matched CVE checks when StackHints identify a specific stack, instead of timing out on all 14K+ templates.
+func runNucleiDefensive(ctx context.Context, targetURL, templateID, testPolicy string, authHeaders map[string]string, rps int, proxyURL string, stackHints []string) ([]CandidateFinding, bool) {
 	bin, err := exec.LookPath("nuclei")
 	if err != nil {
 		return nil, false
@@ -281,24 +310,60 @@ func runNucleiDefensive(ctx context.Context, targetURL, templateID, testPolicy s
 	if tplDir == "" {
 		return nil, false
 	}
-	cctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
 
-	if rps <= 0 || rps > 25 {
-		rps = 15
+	if rps <= 0 {
+		rps = 40
+	} else if rps > 60 {
+		rps = 60
 	}
-	tags := NucleiPolicyTags(templateID, testPolicy)
-	args := []string{
-		"-u", targetURL,
-		"-t", tplDir,
-		"-tags", tags,
+
+	// Build targeted fast template paths so nuclei finishes cleanly instead of hitting timeout loading 14K+ YAMLs.
+	low := strings.ToLower(strings.TrimSpace(templateID + " " + testPolicy))
+	candidateSubpaths := []string{
+		filepath.Join(tplDir, "http", "exposures", "configs"),
+		filepath.Join(tplDir, "http", "exposures", "files"),
+		filepath.Join(tplDir, "http", "misconfiguration", "http-missing-security-headers.yaml"),
+		filepath.Join(tplDir, "ssl"),
+	}
+	if strings.Contains(low, "api") {
+		candidateSubpaths = append(candidateSubpaths,
+			filepath.Join(tplDir, "http", "exposures", "apis"),
+			filepath.Join(tplDir, "http", "exposures", "tokens"),
+		)
+	} else if strings.Contains(low, "passive") {
+		candidateSubpaths = []string{
+			filepath.Join(tplDir, "http", "misconfiguration", "http-missing-security-headers.yaml"),
+			filepath.Join(tplDir, "ssl"),
+		}
+	}
+
+	args := []string{"-u", targetURL}
+	addedSub := 0
+	for _, p := range candidateSubpaths {
+		if _, serr := os.Stat(p); serr == nil {
+			args = append(args, "-t", p)
+			addedSub++
+		}
+	}
+	if addedSub == 0 {
+		// Fallback for custom/minimal template packs
+		tags := NucleiPolicyTags(templateID, testPolicy)
+		args = append(args, "-t", tplDir, "-tags", tags)
+	}
+	args = append(args,
 		"-severity", "low,medium,high,critical",
 		"-jsonl", "-silent", "-nc",
 		"-no-interactsh", "-disable-update-check",
+		"-c", "25",
 		"-rl", fmt.Sprintf("%d", rps),
-		"-timeout", "6",
-		"-retries", "1",
+		"-timeout", "5",
+		"-retries", "0",
 		"-max-host-error", "10",
+	)
+	if p := strings.TrimSpace(proxyURL); p != "" {
+		args = append(args, "-proxy", p)
 	}
 	for k, v := range authHeaders {
 		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
@@ -306,6 +371,45 @@ func runNucleiDefensive(ctx context.Context, targetURL, templateID, testPolicy s
 		}
 	}
 	cmd := exec.CommandContext(cctx, bin, args...)
-	out, _ := cmd.Output()
-	return ParseNucleiJSONL(out), true
+	var outBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	_ = cmd.Run()
+	findings := ParseNucleiJSONL(outBuf.Bytes())
+
+	// Second bounded pass: if httpx/headers identified specific products (e.g. nginx, spring, wordpress),
+	// run targeted CVE templates matching ONLY those detected products!
+	if techTags := detectTechCVETags(stackHints); len(techTags) > 0 && !strings.Contains(low, "passive") {
+		cveDir := filepath.Join(tplDir, "http", "cves")
+		if fi, serr := os.Stat(cveDir); serr == nil && fi.IsDir() {
+			cveCtx, cveCancel := context.WithTimeout(ctx, 18*time.Second)
+			defer cveCancel()
+			cveArgs := []string{
+				"-u", targetURL,
+				"-t", cveDir,
+				"-tags", strings.Join(techTags, ","),
+				"-severity", "medium,high,critical",
+				"-jsonl", "-silent", "-nc",
+				"-no-interactsh", "-disable-update-check",
+				"-c", "25",
+				"-rl", fmt.Sprintf("%d", rps),
+				"-timeout", "5",
+				"-retries", "0",
+				"-max-host-error", "10",
+			}
+			if p := strings.TrimSpace(proxyURL); p != "" {
+				cveArgs = append(cveArgs, "-proxy", p)
+			}
+			for k, v := range authHeaders {
+				if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+					cveArgs = append(cveArgs, "-H", fmt.Sprintf("%s: %s", k, v))
+				}
+			}
+			cveCmd := exec.CommandContext(cveCtx, bin, cveArgs...)
+			var cveOut bytes.Buffer
+			cveCmd.Stdout = &cveOut
+			_ = cveCmd.Run()
+			findings = append(findings, ParseNucleiJSONL(cveOut.Bytes())...)
+		}
+	}
+	return findings, true
 }

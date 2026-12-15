@@ -76,6 +76,7 @@ type RunState struct {
 	NormalizedBase       string
 	TemplateID           string
 	AuthHeaders          map[string]string
+	ProxyURL             string
 	Bundle               BundleInputs
 	ExcludePaths         []string
 	RateLimitRPS         int
@@ -346,7 +347,7 @@ func runGate1Reachability(ctx context.Context, st *RunState) LogicOutput {
 
 	// Enrich stack fingerprint with installed `httpx` binary when available.
 	if !st.DisableExternalTools {
-		if hres, ran := runHTTPX(ctx, st.NormalizedBase+"/", st.AuthHeaders); ran {
+		if hres, ran := runHTTPX(ctx, st.NormalizedBase+"/", st.AuthHeaders, st.ProxyURL); ran {
 			toolsUsed = appendUnique(toolsUsed, "httpx")
 			st.recordTool("httpx")
 			st.RequestsSent++
@@ -497,7 +498,7 @@ func runGate2Discovery(ctx context.Context, st *RunState) LogicOutput {
 
 	// Run bounded JS-aware same-origin crawl via `katana` when installed.
 	if !st.DisableExternalTools {
-		if kurls, ran := runKatana(ctx, st.NormalizedBase+"/", st.AuthHeaders, st.ExcludePaths, st.RateLimitRPS); ran {
+		if kurls, ran := runKatana(ctx, st.NormalizedBase+"/", st.AuthHeaders, st.ExcludePaths, st.RateLimitRPS, st.ProxyURL); ran {
 			toolsUsed = appendUnique(toolsUsed, "katana")
 			st.recordTool("katana")
 			st.RequestsSent += len(kurls)
@@ -551,7 +552,16 @@ func runGate3AuthBaseline(ctx context.Context, st *RunState) LogicOutput {
 	if st.Bundle.AuthType == "login_sequence" && len(st.AuthHeaders) == 0 && len(st.Bundle.AuthConfig) > 0 {
 		toolsUsed = appendUnique(toolsUsed, "login-sequence")
 		st.recordTool("login-sequence")
-		hdrs, reqs, detail, lerr := ExecuteLoginSequence(ctx, st.client(), st.NormalizedBase, st.Bundle.AuthConfig)
+		authCfg := make(map[string]any, len(st.Bundle.AuthConfig)+1)
+		for k, v := range st.Bundle.AuthConfig {
+			authCfg[k] = v
+		}
+		if st.ProxyURL != "" {
+			if _, hasP := authCfg["proxy_url"]; !hasP {
+				authCfg["proxy_url"] = st.ProxyURL
+			}
+		}
+		hdrs, reqs, detail, lerr := ExecuteLoginSequence(ctx, st.client(), st.NormalizedBase, authCfg)
 		st.RequestsSent += reqs
 		loginDetail = detail
 		if lerr != nil {
@@ -712,7 +722,7 @@ func runGate4ConfigHygiene(ctx context.Context, st *RunState) LogicOutput {
 
 	// Also run policy-mapped defensive nuclei templates when binary & local templates exist.
 	if !st.DisableExternalTools {
-		if nFindings, ran := runNucleiDefensive(ctx, st.NormalizedBase+"/", st.TemplateID, st.Bundle.TestPolicy, st.AuthHeaders, st.RateLimitRPS); ran {
+		if nFindings, ran := runNucleiDefensive(ctx, st.NormalizedBase+"/", st.TemplateID, st.Bundle.TestPolicy, st.AuthHeaders, st.RateLimitRPS, st.ProxyURL, st.StackHints); ran {
 			toolsUsed = appendUnique(toolsUsed, "nuclei")
 			st.recordTool("nuclei")
 			findings = append(findings, nFindings...)

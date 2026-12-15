@@ -41,6 +41,11 @@ type ScanOperationOptions struct {
 	RateLimitRPS        int               `json:"rate_limit_rps,omitempty"`
 }
 
+type quickCancelEntry struct {
+	runID  uint64
+	cancel context.CancelFunc
+}
+
 func (s *Server) isQuickScanRunning(taskID int64) bool {
 	s.quickMu.Lock()
 	defer s.quickMu.Unlock()
@@ -53,13 +58,13 @@ func (s *Server) isQuickScanRunning(taskID int64) bool {
 
 func (s *Server) stopQuickScan(taskID int64) {
 	s.quickMu.Lock()
-	cancel, ok := s.quickCancels[taskID]
+	entry, ok := s.quickCancels[taskID]
 	if ok {
 		delete(s.quickCancels, taskID)
 	}
 	s.quickMu.Unlock()
-	if ok && cancel != nil {
-		cancel()
+	if ok && entry.cancel != nil {
+		entry.cancel()
 	}
 }
 
@@ -276,9 +281,11 @@ func (s *Server) startQuickScan(
 	runCtx, cancel := context.WithCancel(s.ctx)
 	s.quickMu.Lock()
 	if s.quickCancels == nil {
-		s.quickCancels = map[int64]context.CancelFunc{}
+		s.quickCancels = map[int64]quickCancelEntry{}
 	}
-	s.quickCancels[taskID] = cancel
+	s.quickSeq++
+	myRunID := s.quickSeq
+	s.quickCancels[taskID] = quickCancelEntry{runID: myRunID, cancel: cancel}
 	s.quickMu.Unlock()
 
 	bundleObj := s.loadScanBundle(prof.BundleID)
@@ -334,6 +341,7 @@ func (s *Server) startQuickScan(
 		SourcePath:   sourcePath,
 		TemplateID:   tplID,
 		AuthHeaders:  authHeaders,
+		ProxyURL:     activeProxy,
 		Bundle:       bundleInputs,
 		ExcludePaths: excludePaths,
 		RateLimitRPS: rateLimit,
@@ -346,11 +354,14 @@ func (s *Server) startQuickScan(
 	if sourcePath != "" {
 		profileCopy.SourcePath = sourcePath
 	}
+	gateTimeout := 65 * time.Second
+	if isSAST {
+		gateTimeout = 90 * time.Second
+	}
 	go func() {
 		defer func() {
 			s.quickMu.Lock()
-			if cur, ok := s.quickCancels[taskID]; ok {
-				_ = cur
+			if cur, ok := s.quickCancels[taskID]; ok && cur.runID == myRunID {
 				delete(s.quickCancels, taskID)
 			}
 			s.quickMu.Unlock()
@@ -365,7 +376,7 @@ func (s *Server) startQuickScan(
 		parentNodeID, _ := t.Store.OriginFactID()
 
 		cb := quickscan.Callbacks{
-			PerGateTimeout: 45 * time.Second,
+			PerGateTimeout: gateTimeout,
 			CreateGateIntent: func(_ context.Context, spec quickscan.GateSpec) (int64, error) {
 				payload := map[string]any{
 					"direction":      fmt.Sprintf("[QuickScan %s] %s — %s", spec.ID, spec.Name, spec.Description),
