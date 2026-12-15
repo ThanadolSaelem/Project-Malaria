@@ -50,6 +50,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_conv_links_conv_task ON conversation_links
 	if aerr := d.EnsureAntiFoxMergeTables(); aerr != nil {
 		return aerr
 	}
+	if lerr := d.EnsureLedgerSchema(); lerr != nil {
+		return lerr
+	}
 	return nil
 }
 

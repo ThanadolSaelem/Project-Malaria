@@ -89,6 +89,34 @@ func (s *Server) detectEngineCapabilities() []EngineCapabilityItem {
 			Ready:    true,
 			Detail:   "sdks=python,nodejs,go,java (POE L3)",
 		},
+		{
+			ID:       "code_index_taint",
+			Name:     "Code-Index Taint & Variant Hunter",
+			Category: "sast",
+			Ready:    true,
+			Detail:   "callers/callees + route-to-sink BFS + variant hunter",
+		},
+		{
+			ID:       "ai_modelscan",
+			Name:     "AI Model & MCP Supply-Chain Audit",
+			Category: "sca",
+			Ready:    true,
+			Detail:   "gguf, pickle/pt, keras, onnx, mcp.json, AGENTS.md",
+		},
+		{
+			ID:       "binary_hardening",
+			Name:     "Binary & Firmware Hardening Audit",
+			Category: "sast",
+			Ready:    true,
+			Detail:   "ELF/PE/Mach-O NX/PIE/RELRO/Canary + firmware zip/tar",
+		},
+		{
+			ID:       "dsse_ledger",
+			Name:     "Hash-Chained Ledger · DSSE · RFC 3161",
+			Category: "auth",
+			Ready:    true,
+			Detail:   "SHA-256 chain + Ed25519 DSSE + RFC3161 + SIEM + SARIF/SBOM",
+		},
 	}
 }
 

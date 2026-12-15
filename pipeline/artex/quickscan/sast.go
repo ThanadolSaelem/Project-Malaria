@@ -341,6 +341,45 @@ func runSASTGate3StaticScan(ctx context.Context, st *RunState) LogicOutput {
 		}
 	}
 
+	// 3) Cross-file Code-Index, Call-Graph Taint Tracer & Variant Hunter (Pillar 1 — 0security parity).
+	if st.ResolvedRoot != "" && len(st.SASTScanFiles) > 0 && ctx.Err() == nil {
+		st.TouchProgress("code-index taint & variant graph")
+		codeIdx := BuildCodeIndex(st.ResolvedRoot, st.SASTScanFiles)
+		if codeIdx != nil && (len(codeIdx.Symbols) > 0 || len(codeIdx.Routes) > 0) {
+			toolsUsed = appendUnique(toolsUsed, "code-index-taint")
+			st.recordTool("code-index-taint")
+			for _, cf := range codeIdx.ToCandidateFindings() {
+				addCand(cf)
+			}
+		}
+	}
+
+	// 4) AI Model & Agent/MCP Supply-Chain Scanner (Pillar 2 — .gguf, .pkl/.pt, .keras, .onnx, mcp.json/AGENTS.md).
+	if st.ResolvedRoot != "" && ctx.Err() == nil {
+		st.TouchProgress("ai-model & mcp supply-chain audit")
+		msRep := ScanAIModelAndAgentSupplyChain(st.ResolvedRoot)
+		if msRep.ModelFiles+msRep.AgentConfigs > 0 {
+			toolsUsed = appendUnique(toolsUsed, "ai-modelscan")
+			st.recordTool("ai-modelscan")
+			for _, mf := range msRep.Findings {
+				addCand(mf)
+			}
+		}
+	}
+
+	// 5) Defensive Binary & Firmware Hardening Analyzer (Pillar 3 — ELF/PE/Mach-O + firmware archives).
+	if st.ResolvedRoot != "" && ctx.Err() == nil {
+		st.TouchProgress("binary & firmware hardening audit")
+		binRep := AuditBinaryOrFirmware(st.ResolvedRoot)
+		if len(binRep.Binaries) > 0 || len(binRep.Findings) > 0 {
+			toolsUsed = appendUnique(toolsUsed, "binary-hardening-audit")
+			st.recordTool("binary-hardening-audit")
+			for _, bf := range binRep.Findings {
+				addCand(bf)
+			}
+		}
+	}
+
 	st.SASTCandidates = allCandidates
 	confirmedCnt := 0
 	ambiguousCnt := 0

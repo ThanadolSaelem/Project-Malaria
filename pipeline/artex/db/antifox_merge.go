@@ -599,6 +599,10 @@ WHERE ur.user_id = $1`, uid)
 }
 
 func (d *DB) RecordAudit(actor, category, action, result, ip, message string, detail map[string]any) {
+	if _, err := d.AppendLedgerEntry(actor, "system", category, action, result, ip, message, detail); err == nil {
+		return
+	}
+	// Fallback if ledger columns are not migrated yet in an early boot test.
 	if actor == "" {
 		actor = "system"
 	}
@@ -607,7 +611,7 @@ func (d *DB) RecordAudit(actor, category, action, result, ip, message string, de
 	}
 	dj := "{}"
 	if detail != nil {
-		if raw, err := json.Marshal(detail); err == nil {
+		if raw, err := json.Marshal(RedactSensitiveDetail(detail)); err == nil {
 			dj = string(raw)
 		}
 	}

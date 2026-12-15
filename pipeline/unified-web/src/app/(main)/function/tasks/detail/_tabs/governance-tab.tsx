@@ -31,6 +31,7 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { SecuritySuiteCard } from "./security-suite-card";
 
 type OverviewData = Awaited<ReturnType<typeof api.enterpriseTaskOverview>>;
 type PlaybookItem = Awaited<ReturnType<typeof api.enterpriseListPlaybooks>>["playbooks"][number];
@@ -1608,6 +1609,8 @@ export function GovernanceTab({ taskId, onOpenReport }: { taskId: string; onOpen
           )}
         </CardContent>
       </Card>
+      {/* 0security Clean-Room Parity & Enterprise Assurance Suite */}
+      <SecuritySuiteCard taskId={taskId} onFindingsUpdated={() => loadOverview(true)} />
     </div>
   );
 }

@@ -1254,6 +1254,247 @@ export const api = {
       URL.revokeObjectURL(url);
     }
   },
+  // ---- 0security Clean-Room Parity & Enterprise Assurance Suite (Pillars 1–6) ----
+  enterpriseVerifyAuditLedger: () =>
+    get<{
+      verification: {
+        valid: boolean;
+        schema_version: string;
+        total_chained: number;
+        legacy_unchained_count: number;
+        head_seq: number;
+        head_hash: string;
+        broken_seq?: number;
+        broken_reason?: string;
+        verified_at: string;
+      };
+      anchors: {
+        id: number;
+        head_seq: number;
+        head_hash: string;
+        imprint_hex: string;
+        anchor_mode: string;
+        tsa_url?: string;
+        created_at: string;
+      }[];
+      pubkey_hex: string;
+      key_id: string;
+    }>("/enterprise/audit-ledger/verify"),
+  enterpriseAnchorAuditLedger: (tsaUrl?: string) =>
+    post<{
+      ok: boolean;
+      warning?: string;
+      receipt: {
+        id: number;
+        head_seq: number;
+        head_hash: string;
+        imprint_hex: string;
+        anchor_mode: string;
+        tsa_url?: string;
+        created_at: string;
+      };
+    }>("/enterprise/audit-ledger/anchor", { tsa_url: tsaUrl ?? "" }),
+  enterpriseDownloadAuditLedger: async (format: "ndjson" | "cef" | "syslog", limit = 500) => {
+    const token = getToken();
+    const r = await fetch(
+      artexPath(`/enterprise/audit-ledger/export?format=${encodeURIComponent(format)}&limit=${limit}`),
+      { headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) } },
+    );
+    if (!r.ok) throw new Error(`Audit export failed (${r.status}): ${await r.text()}`);
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const ext = format === "cef" ? "cef" : format === "syslog" ? "log" : "ndjson";
+    try {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `malaria_audit_ledger.${ext}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  },
+  enterpriseApplyRetention: (body: {
+    audit_retention_days?: number;
+    server_log_retention_days?: number;
+    noise_finding_retention_days?: number;
+    dry_run: boolean;
+  }) =>
+    post<{
+      dry_run: boolean;
+      audit_retention_days: number;
+      server_log_retention_days: number;
+      noise_finding_retention_days: number;
+      expired_legacy_audit_count: number;
+      expired_server_logs_count: number;
+      expired_notification_count: number;
+      expired_noise_findings_count: number;
+      chained_audit_protected_count: number;
+      executed_at: string;
+    }>("/enterprise/retention/apply", body),
+  enterpriseSignTaskEvidence: (taskId: string | number) =>
+    post<{
+      ok: boolean;
+      task_id: number;
+      pubkey_hex: string;
+      envelope: {
+        payloadType: string;
+        payload: string;
+        signatures: { keyid: string; sig: string }[];
+      };
+      statement: Record<string, unknown>;
+    }>(`/enterprise/tasks/${encodeURIComponent(String(taskId))}/evidence/sign`, {}),
+  enterpriseVerifyDSSE: (envelope: Record<string, unknown>, pubkeyHex?: string) =>
+    post<{ valid: boolean; message: string; payload?: unknown }>("/enterprise/evidence/verify", {
+      envelope,
+      pubkey_hex: pubkeyHex ?? "",
+    }),
+  enterpriseGetSIEMConfig: () =>
+    get<{
+      config: {
+        enabled: boolean;
+        provider: string;
+        url: string;
+        token?: string;
+        index?: string;
+        verify_tls: boolean;
+      };
+      has_token: boolean;
+    }>("/enterprise/siem/config"),
+  enterpriseSaveSIEMConfig: (cfg: {
+    enabled: boolean;
+    provider: string;
+    url: string;
+    token?: string;
+    index?: string;
+    verify_tls?: boolean;
+  }) => post<{ ok: boolean; provider: string; enabled: boolean }>("/enterprise/siem/config", cfg),
+  enterprisePushSIEM: (body?: { limit?: number; dry_run?: boolean }) =>
+    post<{
+      ok: boolean;
+      dry_run?: boolean;
+      http_status?: number;
+      provider: string;
+      event_count: number;
+      chain_head: string;
+      note?: string;
+      response?: string;
+    }>("/enterprise/siem/push", body ?? {}),
+  enterpriseDownloadTaskSARIF: async (taskId: string | number) => {
+    const token = getToken();
+    const r = await fetch(artexPath(`/enterprise/tasks/${encodeURIComponent(String(taskId))}/export/sarif`), {
+      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    });
+    if (!r.ok) throw new Error(`SARIF export failed (${r.status}): ${await r.text()}`);
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `malaria_task_${taskId}.sarif.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  },
+  enterpriseDownloadTaskSBOM: async (taskId: string | number, sourcePath?: string) => {
+    const token = getToken();
+    const qs = sourcePath ? `?source_path=${encodeURIComponent(sourcePath)}` : "";
+    const r = await fetch(artexPath(`/enterprise/tasks/${encodeURIComponent(String(taskId))}/export/sbom${qs}`), {
+      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    });
+    if (!r.ok) throw new Error(`SBOM export failed (${r.status}): ${await r.text()}`);
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `malaria_task_${taskId}.cdx.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  },
+  enterpriseListFrameworkPacks: () =>
+    get<{
+      packs: {
+        id: number;
+        pack_id: string;
+        name: string;
+        version: string;
+        jurisdiction: string;
+        description: string;
+        controls: { control_id: string; title: string; description: string; cwes?: string[]; severity_min?: string }[];
+        signed_by: string;
+        built_in: boolean;
+      }[];
+      total: number;
+    }>("/enterprise/framework-packs"),
+  enterpriseSaveFrameworkPack: (pack: {
+    pack_id: string;
+    name: string;
+    version?: string;
+    jurisdiction?: string;
+    description?: string;
+    controls: { control_id: string; title: string; description: string; cwes?: string[]; severity_min?: string }[];
+  }) => post<{ ok: boolean; pack: Record<string, unknown>; pubkey_hex: string }>("/enterprise/framework-packs", pack),
+  enterpriseRunCodeIndex: (
+    taskId: string | number,
+    body: { source_path: string; callers_of?: string; callees_of?: string; sink_filter?: string; persist_findings?: boolean },
+  ) =>
+    post<{
+      ok: boolean;
+      files_indexed: number;
+      symbols_count: number;
+      routes_count: number;
+      traces: { route: string; sink_kind: string; call_chain: string[]; file: string; line: number; sanitized: boolean }[];
+      variants: { symbol: string; file: string; line: number; sink_kind: string; callers: number }[];
+      findings_recorded: number;
+    }>(`/enterprise/tasks/${encodeURIComponent(String(taskId))}/code-index`, body),
+  enterpriseRunModelScan: (taskId: string | number, body: { target_path: string; persist_findings?: boolean }) =>
+    post<{
+      ok: boolean;
+      report: {
+        root_dir: string;
+        model_files: number;
+        agent_configs: number;
+        scanned_formats: string[];
+        findings: { name: string; severity: string; rule_id?: string; cwe?: string; summary: string }[];
+      };
+      findings_recorded: number;
+    }>(`/enterprise/tasks/${encodeURIComponent(String(taskId))}/modelscan`, body),
+  enterpriseRunBinaryAudit: (taskId: string | number, body: { target_path: string; persist_findings?: boolean }) =>
+    post<{
+      ok: boolean;
+      report: {
+        target_path: string;
+        binaries: { file: string; format: string; arch: string; nx_enabled: boolean; pie_enabled: boolean; full_relro?: boolean; stack_canary?: boolean }[];
+        findings: { name: string; severity: string; rule_id?: string; cwe?: string; summary: string }[];
+      };
+      findings_recorded: number;
+    }>(`/enterprise/tasks/${encodeURIComponent(String(taskId))}/binary-audit`, body),
+  enterpriseVerifyFixInSandbox: (
+    taskId: string | number,
+    body: { source_path: string; patch_diff?: string; test_command?: string[] },
+  ) =>
+    post<{
+      ok: boolean;
+      verdict: string;
+      sandbox_only: boolean;
+      patch_applied: boolean;
+      patch_message: string;
+      before_traces: number;
+      after_traces: number;
+      test_ran: boolean;
+      test_passed: boolean;
+      test_exit: number;
+      test_output: string;
+    }>(`/enterprise/tasks/${encodeURIComponent(String(taskId))}/verify-fix`, body),
   enterpriseListPlaybooks: (params?: { q?: string; task_id?: string | number; limit?: number }) => {
     const sp = new URLSearchParams();
     if (params?.q) sp.set("q", params.q);
