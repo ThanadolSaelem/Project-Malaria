@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
 )
 
 // HTTPXResult holds parsed output from a single httpx JSONL probe.
@@ -45,14 +44,13 @@ func ParseHTTPXJSON(raw []byte) []HTTPXResult {
 }
 
 // runHTTPX invokes the installed `httpx` CLI (if available) for tech fingerprinting and TLS/redirect inspection.
-func runHTTPX(ctx context.Context, targetURL string, authHeaders map[string]string, proxyURL string) (*HTTPXResult, bool) {
+// Duration is governed by parent gateCtx (supervised by AI Watchdog) rather than an arbitrary short cap.
+func runHTTPX(ctx context.Context, st *RunState, targetURL string, authHeaders map[string]string, proxyURL string) (*HTTPXResult, bool) {
 	bin, err := exec.LookPath("httpx")
 	if err != nil {
 		return nil, false
 	}
-	cctx, cancel := context.WithTimeout(ctx, 18*time.Second)
-	defer cancel()
-
+	st.TouchProgress("httpx fingerprinting " + targetURL)
 	args := []string{
 		"-u", targetURL,
 		"-json", "-silent", "-no-color", "-duc",
@@ -67,7 +65,7 @@ func runHTTPX(ctx context.Context, targetURL string, authHeaders map[string]stri
 			args = append(args, "-H", fmt.Sprintf("%s: %s", k, v))
 		}
 	}
-	cmd := exec.CommandContext(cctx, bin, args...)
+	cmd := exec.CommandContext(ctx, bin, args...)
 	out, err := cmd.Output()
 	if err != nil && len(out) == 0 {
 		return nil, true
@@ -76,6 +74,7 @@ func runHTTPX(ctx context.Context, targetURL string, authHeaders map[string]stri
 	if len(parsed) == 0 {
 		return nil, true
 	}
+	st.TouchProgress(fmt.Sprintf("httpx completed (%d tech hints)", len(parsed[0].Tech)))
 	return &parsed[0], true
 }
 
@@ -117,34 +116,34 @@ func ParseKatanaJSONL(raw []byte, baseHost string, excludePaths []string) []stri
 		}
 		seen[u] = true
 		urls = append(urls, u)
-		if len(urls) >= 80 {
+		if len(urls) >= 250 {
 			break
 		}
 	}
 	return urls
 }
 
-// runKatana runs a bounded same-origin crawl (depth 2, JS parsing enabled) via `katana` if installed.
-func runKatana(ctx context.Context, targetURL string, authHeaders map[string]string, excludePaths []string, rps int, proxyURL string) ([]string, bool) {
+// runKatana runs a JS-aware same-origin crawl (depth 3) via `katana` if installed.
+// Streams stdout line-by-line so live progress feeds the AI Watchdog and all discovered URLs
+// are preserved cleanly if the Watchdog decides to advance to the next gate.
+func runKatana(ctx context.Context, st *RunState, targetURL string, authHeaders map[string]string, excludePaths []string, rps int, proxyURL string) ([]string, bool) {
 	bin, err := exec.LookPath("katana")
 	if err != nil {
 		return nil, false
 	}
-	cctx, cancel := context.WithTimeout(ctx, 22*time.Second)
-	defer cancel()
+	st.TouchProgress("katana starting depth-3 JS crawl on " + targetURL)
 
-	if rps <= 0 || rps > 20 {
-		rps = 10
+	if rps <= 0 || rps > 25 {
+		rps = 12
 	}
 	args := []string{
 		"-u", targetURL,
-		"-d", "2",
+		"-d", "3",
 		"-jc",
 		"-silent", "-no-color", "-duc", "-jsonl",
-		"-c", "4",
+		"-c", "6",
 		"-rl", fmt.Sprintf("%d", rps),
-		"-timeout", "8",
-		"-ct", "18",
+		"-timeout", "10",
 	}
 	if p := strings.TrimSpace(proxyURL); p != "" {
 		args = append(args, "-proxy", p)
@@ -154,13 +153,49 @@ func runKatana(ctx context.Context, targetURL string, authHeaders map[string]str
 			args = append(args, "-H", fmt.Sprintf("%s: %s", k, v))
 		}
 	}
-	cmd := exec.CommandContext(cctx, bin, args...)
-	out, _ := cmd.Output()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, true
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, true
+	}
+	var collected bytes.Buffer
+	sc := bufio.NewScanner(stdout)
+	sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	lineCount := 0
+	for sc.Scan() {
+		line := sc.Bytes()
+		collected.Write(line)
+		collected.WriteByte('\n')
+		lineCount++
+		if lineCount <= 250 {
+			var obj struct {
+				Request struct {
+					Endpoint string `json:"endpoint"`
+				} `json:"request"`
+				Endpoint string `json:"endpoint"`
+			}
+			ep := ""
+			if json.Unmarshal(line, &obj) == nil {
+				ep = strings.TrimSpace(obj.Request.Endpoint)
+				if ep == "" {
+					ep = strings.TrimSpace(obj.Endpoint)
+				}
+			}
+			if ep == "" {
+				ep = firstLineClip(string(line), 80)
+			}
+			st.TouchProgress(fmt.Sprintf("katana URL #%d: %s", lineCount, ep))
+		}
+	}
+	_ = cmd.Wait()
 	baseHost := ""
 	if pu, err := url.Parse(targetURL); err == nil {
 		baseHost = pu.Host
 	}
-	return ParseKatanaJSONL(out, baseHost, excludePaths), true
+	return ParseKatanaJSONL(collected.Bytes(), baseHost, excludePaths), true
 }
 
 // NucleiPolicyTags maps Malaria Assessment Policy TemplateID to safe, high-coverage nuclei tags.
@@ -298,10 +333,37 @@ func detectTechCVETags(stackHints []string) []string {
 	return matched
 }
 
+// streamNucleiCmd runs a nuclei subprocess streaming stdout lines into RunState progress so
+// the AI Watchdog tracks real activity and preserves every finding emitted if advancing early.
+func streamNucleiCmd(ctx context.Context, st *RunState, label, bin string, args []string) []CandidateFinding {
+	st.TouchProgress(label + " started")
+	cmd := exec.CommandContext(ctx, bin, args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil
+	}
+	if err := cmd.Start(); err != nil {
+		return nil
+	}
+	var outBuf bytes.Buffer
+	sc := bufio.NewScanner(stdout)
+	sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	matches := 0
+	for sc.Scan() {
+		line := sc.Bytes()
+		outBuf.Write(line)
+		outBuf.WriteByte('\n')
+		matches++
+		st.TouchProgress(fmt.Sprintf("%s match #%d", label, matches))
+	}
+	_ = cmd.Wait()
+	st.TouchProgress(fmt.Sprintf("%s finished (%d raw matches)", label, matches))
+	return ParseNucleiJSONL(outBuf.Bytes())
+}
+
 // runNucleiDefensive executes policy-mapped defensive nuclei checks when both binary and local templates exist.
-// Uses focused high-signal template subdirectories (completing cleanly in ~10-20s) plus
-// tech-matched CVE checks when StackHints identify a specific stack, instead of timing out on all 14K+ templates.
-func runNucleiDefensive(ctx context.Context, targetURL, templateID, testPolicy string, authHeaders map[string]string, rps int, proxyURL string, stackHints []string) ([]CandidateFinding, bool) {
+// Runs without an arbitrary hard wall-clock cutoff (governed by gateCtx + AI Watchdog) and streams findings live.
+func runNucleiDefensive(ctx context.Context, st *RunState, targetURL, templateID, testPolicy string, authHeaders map[string]string, rps int, proxyURL string, stackHints []string) ([]CandidateFinding, bool) {
 	bin, err := exec.LookPath("nuclei")
 	if err != nil {
 		return nil, false
@@ -310,8 +372,6 @@ func runNucleiDefensive(ctx context.Context, targetURL, templateID, testPolicy s
 	if tplDir == "" {
 		return nil, false
 	}
-	cctx, cancel := context.WithTimeout(ctx, 35*time.Second)
-	defer cancel()
 
 	if rps <= 0 {
 		rps = 40
@@ -319,7 +379,7 @@ func runNucleiDefensive(ctx context.Context, targetURL, templateID, testPolicy s
 		rps = 60
 	}
 
-	// Build targeted fast template paths so nuclei finishes cleanly instead of hitting timeout loading 14K+ YAMLs.
+	// Build targeted high-signal template paths so nuclei stays fast and high-precision.
 	low := strings.ToLower(strings.TrimSpace(templateID + " " + testPolicy))
 	candidateSubpaths := []string{
 		filepath.Join(tplDir, "http", "exposures", "configs"),
@@ -358,8 +418,8 @@ func runNucleiDefensive(ctx context.Context, targetURL, templateID, testPolicy s
 		"-no-interactsh", "-disable-update-check",
 		"-c", "25",
 		"-rl", fmt.Sprintf("%d", rps),
-		"-timeout", "5",
-		"-retries", "0",
+		"-timeout", "6",
+		"-retries", "1",
 		"-max-host-error", "10",
 	)
 	if p := strings.TrimSpace(proxyURL); p != "" {
@@ -370,45 +430,37 @@ func runNucleiDefensive(ctx context.Context, targetURL, templateID, testPolicy s
 			args = append(args, "-H", fmt.Sprintf("%s: %s", k, v))
 		}
 	}
-	cmd := exec.CommandContext(cctx, bin, args...)
-	var outBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	_ = cmd.Run()
-	findings := ParseNucleiJSONL(outBuf.Bytes())
+	findings := streamNucleiCmd(ctx, st, "nuclei-exposures", bin, args)
 
-	// Second bounded pass: if httpx/headers identified specific products (e.g. nginx, spring, wordpress),
+	// Second pass: if httpx/headers identified specific products (e.g. nginx, spring, wordpress),
 	// run targeted CVE templates matching ONLY those detected products!
-	if techTags := detectTechCVETags(stackHints); len(techTags) > 0 && !strings.Contains(low, "passive") {
-		cveDir := filepath.Join(tplDir, "http", "cves")
-		if fi, serr := os.Stat(cveDir); serr == nil && fi.IsDir() {
-			cveCtx, cveCancel := context.WithTimeout(ctx, 18*time.Second)
-			defer cveCancel()
-			cveArgs := []string{
-				"-u", targetURL,
-				"-t", cveDir,
-				"-tags", strings.Join(techTags, ","),
-				"-severity", "medium,high,critical",
-				"-jsonl", "-silent", "-nc",
-				"-no-interactsh", "-disable-update-check",
-				"-c", "25",
-				"-rl", fmt.Sprintf("%d", rps),
-				"-timeout", "5",
-				"-retries", "0",
-				"-max-host-error", "10",
-			}
-			if p := strings.TrimSpace(proxyURL); p != "" {
-				cveArgs = append(cveArgs, "-proxy", p)
-			}
-			for k, v := range authHeaders {
-				if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
-					cveArgs = append(cveArgs, "-H", fmt.Sprintf("%s: %s", k, v))
+	if ctx.Err() == nil {
+		if techTags := detectTechCVETags(stackHints); len(techTags) > 0 && !strings.Contains(low, "passive") {
+			cveDir := filepath.Join(tplDir, "http", "cves")
+			if fi, serr := os.Stat(cveDir); serr == nil && fi.IsDir() {
+				cveArgs := []string{
+					"-u", targetURL,
+					"-t", cveDir,
+					"-tags", strings.Join(techTags, ","),
+					"-severity", "medium,high,critical",
+					"-jsonl", "-silent", "-nc",
+					"-no-interactsh", "-disable-update-check",
+					"-c", "25",
+					"-rl", fmt.Sprintf("%d", rps),
+					"-timeout", "6",
+					"-retries", "1",
+					"-max-host-error", "10",
 				}
+				if p := strings.TrimSpace(proxyURL); p != "" {
+					cveArgs = append(cveArgs, "-proxy", p)
+				}
+				for k, v := range authHeaders {
+					if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+						cveArgs = append(cveArgs, "-H", fmt.Sprintf("%s: %s", k, v))
+					}
+				}
+				findings = append(findings, streamNucleiCmd(ctx, st, "nuclei-tech-cves("+strings.Join(techTags, ",")+")", bin, cveArgs)...)
 			}
-			cveCmd := exec.CommandContext(cveCtx, bin, cveArgs...)
-			var cveOut bytes.Buffer
-			cveCmd.Stdout = &cveOut
-			_ = cveCmd.Run()
-			findings = append(findings, ParseNucleiJSONL(cveOut.Bytes())...)
 		}
 	}
 	return findings, true
@@ -454,7 +506,7 @@ func findSPADiscoverScript() string {
 
 // runSPADiscover invokes Playwright headless Chromium to capture live SPA XHR/Fetch API calls,
 // rendered forms, password fields, and hash routes that static HTML parsing cannot see.
-func runSPADiscover(ctx context.Context, baseURL string, authHeaders map[string]string, proxyURL string) (*SPADiscoverResult, bool) {
+func runSPADiscover(ctx context.Context, st *RunState, baseURL string, authHeaders map[string]string, proxyURL string) (*SPADiscoverResult, bool) {
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
 		return nil, false
@@ -463,9 +515,10 @@ func runSPADiscover(ctx context.Context, baseURL string, authHeaders map[string]
 	if scriptPath == "" {
 		return nil, false
 	}
+	st.TouchProgress("playwright-spa rendering " + baseURL)
 	payload := map[string]any{
 		"base_url":   normalizeTargetBase(baseURL),
-		"timeout_ms": 14000,
+		"timeout_ms": 25000,
 		"headers":    authHeaders,
 	}
 	if p := strings.TrimSpace(proxyURL); p != "" {
@@ -475,9 +528,7 @@ func runSPADiscover(ctx context.Context, baseURL string, authHeaders map[string]
 	if err != nil {
 		return nil, false
 	}
-	cctx, cancel := context.WithTimeout(ctx, 22*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(cctx, nodeBin, scriptPath)
+	cmd := exec.CommandContext(ctx, nodeBin, scriptPath)
 	cmd.Stdin = bytes.NewReader(stdinBytes)
 	out, _ := cmd.Output()
 	if len(bytes.TrimSpace(out)) == 0 {
@@ -487,5 +538,6 @@ func runSPADiscover(ctx context.Context, baseURL string, authHeaders map[string]
 	if json.Unmarshal(bytes.TrimSpace(out), &res) != nil || !res.OK {
 		return nil, true
 	}
+	st.TouchProgress(fmt.Sprintf("playwright-spa done (%s, %d APIs, %d forms)", res.Framework, len(res.APIURLs), len(res.Forms)))
 	return &res, true
 }

@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 )
 
 const (
@@ -77,9 +76,8 @@ func runSASTGate1Discovery(ctx context.Context, st *RunState) LogicOutput {
 				FailureDetail: err.Error(),
 			}
 		}
-		cloneCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(cloneCtx, gitBin, "clone", "--depth", "1", "--single-branch", src, tmpDir)
+		st.TouchProgress("git clone " + src)
+		cmd := exec.CommandContext(ctx, gitBin, "clone", "--depth", "1", "--single-branch", src, tmpDir)
 		env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 		if p := strings.TrimSpace(st.ProxyURL); p != "" {
 			env = append(env, "HTTP_PROXY="+p, "HTTPS_PROXY="+p, "http_proxy="+p, "https_proxy="+p)
@@ -510,9 +508,6 @@ func runExternalSemgrepOrOpengrep(ctx context.Context, rootDir string, detectedL
 	if bin == "" {
 		return nil, ""
 	}
-	cctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
-
 	args := []string{"scan", "--json", "--quiet"}
 	if toolName == "semgrep" {
 		args = append(args, "--metrics=off")
@@ -565,7 +560,7 @@ func runExternalSemgrepOrOpengrep(ctx context.Context, rootDir string, detectedL
 	}
 	args = append(args, rootDir)
 
-	cmd := exec.CommandContext(cctx, bin, args...)
+	cmd := exec.CommandContext(ctx, bin, args...)
 	var outBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	_ = cmd.Run()

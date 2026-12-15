@@ -31,7 +31,7 @@ async function main() {
     throw new Error("invalid base_url");
   }
   const baseOrigin = new URL(baseURL).origin;
-  const timeoutMs = Number(cfg.timeout_ms) > 0 ? Math.min(Number(cfg.timeout_ms), 20000) : 14000;
+  const timeoutMs = Number(cfg.timeout_ms) > 0 ? Math.min(Number(cfg.timeout_ms), 35000) : 25000;
   const extraHeaders = cfg.headers && typeof cfg.headers === "object" ? cfg.headers : {};
 
   const launchOpts = {

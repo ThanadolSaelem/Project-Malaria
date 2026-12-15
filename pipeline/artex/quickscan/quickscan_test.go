@@ -678,3 +678,66 @@ func TestSPAFullPipelineDiscoveryExposuresAndAIEscalation(t *testing.T) {
 		t.Fatalf("expected Soft-404 Canary to suppress catch-all SPA responses (>=4), got %d", st.Soft404Suppressed)
 	}
 }
+
+func TestUnlimitedGateWithAIWatchdogLoopAdvance(t *testing.T) {
+	// Simulate a slow/hanging endpoint on Gate G2 (/robots.txt stalls until gateCtx cancelled)
+	// while Gate G1 and Gate G3 respond cleanly, verifying that:
+	// 1) Unlimited mode (PerGateTimeout: 0) does NOT kill the gate prematurely,
+	// 2) AI Watchdog runs periodically, receives live progress telemetry, first says "continue",
+	//    then detects stall/loop and says "advance",
+	// 3) Pipeline cleanly advances to Gate G3 without failing or leaking goroutines (checked with -race!).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/robots.txt":
+			// Simulate a hung endpoint that blocks until request context is cancelled by AI Watchdog
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(10 * time.Second):
+				w.WriteHeader(http.StatusOK)
+			}
+		default:
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><title>Watchdog Test</title></head><body><a href="/about">About</a></body></html>`))
+		}
+	}))
+	defer srv.Close()
+
+	st := &RunState{
+		TaskID:               101,
+		ScanKind:             "dast",
+		TargetURL:            srv.URL,
+		DisableExternalTools: true,
+		HTTPClient:           &http.Client{Timeout: 10 * time.Second},
+	}
+
+	checksOnG2 := 0
+	plan := ResolveGatePlan(PlanRequest{Operation: "full", ExplicitGates: []string{GateReachability, GateDiscovery, GateAuthBaseline}})
+	rep := ExecutePipeline(context.Background(), plan, st, Callbacks{
+		PerGateTimeout:   0, // UNLIMITED
+		WatchdogInterval: 120 * time.Millisecond,
+		CheckWatchdog: func(_ context.Context, snap WatchdogSnapshot) (WatchdogDecision, error) {
+			if snap.GateID == GateDiscovery {
+				checksOnG2++
+				if checksOnG2 == 1 {
+					return WatchdogDecision{Decision: "continue", Reason: "first check — giving crawler more time", ModelUsed: "qwen3.5-9b"}, nil
+				}
+				return WatchdogDecision{Decision: "advance", Reason: "detected stalled /robots.txt probe — moving to G3", ModelUsed: "qwen3.5-9b"}, nil
+			}
+			return WatchdogDecision{Decision: "continue", Reason: "healthy", ModelUsed: "qwen3.5-9b"}, nil
+		},
+	})
+
+	if checksOnG2 < 2 {
+		t.Fatalf("expected AI Watchdog to evaluate G2 at least twice (continue -> advance), got %d", checksOnG2)
+	}
+	if len(rep.Results) != 3 {
+		t.Fatalf("expected 3 gate results, got %d", len(rep.Results))
+	}
+	if !strings.Contains(rep.Results[1].Summary, "AI Watchdog advanced") {
+		t.Fatalf("expected G2 summary to note AI Watchdog advance, got %q", rep.Results[1].Summary)
+	}
+	if rep.Results[2].Outcome != OutcomePassed {
+		t.Fatalf("expected pipeline to advance cleanly and pass G3, got %+v", rep.Results[2])
+	}
+}

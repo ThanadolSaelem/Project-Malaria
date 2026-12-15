@@ -11,7 +11,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // DependencyRecord represents one third-party component discovered in a build manifest (SBOM).
@@ -328,11 +327,9 @@ func RunTrivyFS(ctx context.Context, rootDir string) ([]CandidateFinding, int, b
 		return nil, 0, false
 	}
 	runWithArgs := func(extra ...string) ([]byte, error) {
-		cctx, cancel := context.WithTimeout(ctx, 40*time.Second)
-		defer cancel()
 		args := append([]string{"fs", "--scanners", "vuln,misconfig", "--format", "json", "--quiet", "--severity", "MEDIUM,HIGH,CRITICAL"}, extra...)
 		args = append(args, rootDir)
-		cmd := exec.CommandContext(cctx, bin, args...)
+		cmd := exec.CommandContext(ctx, bin, args...)
 		var out bytes.Buffer
 		cmd.Stdout = &out
 		err := cmd.Run()

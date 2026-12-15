@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -354,10 +355,6 @@ func (s *Server) startQuickScan(
 	if sourcePath != "" {
 		profileCopy.SourcePath = sourcePath
 	}
-	gateTimeout := 65 * time.Second
-	if isSAST {
-		gateTimeout = 90 * time.Second
-	}
 	go func() {
 		defer func() {
 			s.quickMu.Lock()
@@ -368,15 +365,17 @@ func (s *Server) startQuickScan(
 			cancel()
 		}()
 
-		log.Printf("[quickscan] task #%d starting %s (%d gate(s), template=%s, model=%s, target=%s)",
+		log.Printf("[quickscan] task #%d starting %s (%d gate(s), template=%s, model=%s, target=%s, timeout=unlimited+ai-watchdog)",
 			taskID, opts.Operation, len(plan), tplID, modelName, targetURL)
 
 		// Anchor Gate 1 to the Task Start (OriginFact) node and chain sequential gates
 		// cleanly via RelSpawns so the Exploration Graph never shows disconnected floating nodes.
 		parentNodeID, _ := t.Store.OriginFactID()
+		var profileMu sync.Mutex
 
 		cb := quickscan.Callbacks{
-			PerGateTimeout: gateTimeout,
+			PerGateTimeout:   0, // Unlimited gate duration; supervised by AI Watchdog every 30s
+			WatchdogInterval: 30 * time.Second,
 			CreateGateIntent: func(_ context.Context, spec quickscan.GateSpec) (int64, error) {
 				payload := map[string]any{
 					"direction":      fmt.Sprintf("[QuickScan %s] %s — %s", spec.ID, spec.Name, spec.Description),
@@ -473,6 +472,8 @@ func (s *Server) startQuickScan(
 				if s.m == nil || s.m.pg == nil {
 					return nil
 				}
+				profileMu.Lock()
+				defer profileMu.Unlock()
 				// Merge retry_failed results into existing scorecard if applicable.
 				merged := mergeGateScorecards(profileCopy.GateResults, results, opts.Operation == "retry_failed")
 				profileCopy.GateResults = merged
@@ -486,6 +487,8 @@ func (s *Server) startQuickScan(
 				if s.m == nil || s.m.pg == nil {
 					return nil
 				}
+				profileMu.Lock()
+				defer profileMu.Unlock()
 				tCopy := tel
 				profileCopy.Telemetry = &tCopy
 				return s.m.pg.UpsertTaskScanProfile(profileCopy)
@@ -506,6 +509,9 @@ func (s *Server) startQuickScan(
 			},
 			RunAI: func(aiCtx context.Context, spec quickscan.GateSpec, stage string, logicOut quickscan.LogicOutput, intentID int64) (string, int, string, bool, error) {
 				return s.invokeQuickScanSingleModel(aiCtx, taskID, t, prof.QuickModelProfileID, runState, spec, stage, logicOut, intentID)
+			},
+			CheckWatchdog: func(wCtx context.Context, snap quickscan.WatchdogSnapshot) (quickscan.WatchdogDecision, error) {
+				return s.invokeQuickScanWatchdog(wCtx, prof.QuickModelProfileID, snap)
 			},
 		}
 
@@ -724,6 +730,62 @@ func (s *Server) invokeQuickScanSingleModel(
 		return strings.TrimSpace(parsed.Summary), added, modelName, false, nil
 	}
 	return strings.TrimSpace(parsed.Summary), added, modelName, true, nil
+}
+
+// invokeQuickScanWatchdog asks the single Quick Scan model (e.g. Qwen3.5-9B) to inspect
+// live progress telemetry of an actively running gate and decide whether it is making healthy
+// progress ("continue") or stuck in a loop/stall and should move to the next gate ("advance").
+func (s *Server) invokeQuickScanWatchdog(
+	ctx context.Context,
+	overrideProfileID int64,
+	snap quickscan.WatchdogSnapshot,
+) (quickscan.WatchdogDecision, error) {
+	prov, cfg, slot, modelName, err := s.resolveQuickScanProvider(overrideProfileID)
+	if err != nil || prov == nil {
+		return quickscan.WatchdogDecision{Decision: "continue", Reason: "watchdog provider unavailable", ModelUsed: modelName}, err
+	}
+	if slot != nil && cfg.IsLocalEndpoint() {
+		ctx = agent.WithLLMSlot(ctx, *slot)
+	}
+	snapJSON, _ := json.Marshal(snap)
+	prompt := fmt.Sprintf(
+		"You are the AI Watchdog Supervisor for an unlimited-duration Quick Scan gate.\n"+
+			"Live gate telemetry JSON:\n%s\n\n"+
+			"Decide whether this gate should CONTINUE running or ADVANCE to the next gate (preserving all work done so far).\n"+
+			"Rules:\n"+
+			"- Choose \"continue\" if the gate is actively discovering distinct new URLs/findings or running a normal batch tool (nuclei/opengrep/trivy/playwright) with stall_checks <= 1.\n"+
+			"- Choose \"advance\" ONLY if: (a) recent_samples clearly shows an infinite loop (e.g. endless pagination / duplicate URLs / identical errors repeating), OR (b) stall_checks >= 2 (zero new progress for >= 55s indicating a hung process/target), OR (c) elapsed_sec >= 240 with diminishing returns.\n"+
+			"Respond ONLY with one compact JSON object: {\"decision\":\"continue\"|\"advance\",\"reason\":\"<= 100 chars factual reason\"}",
+		string(snapJSON),
+	)
+	msg, _, _, cerr := prov.Complete(ctx, llm.CompletionRequest{
+		System:    []string{"You are a strict Quick Scan Watchdog supervisor. Output compact JSON only."},
+		Messages:  []llm.Message{llm.UserText(prompt)},
+		MaxTokens: 160,
+		Thinking:  "disabled",
+	})
+	if cerr != nil {
+		return quickscan.WatchdogDecision{Decision: "continue", ModelUsed: modelName}, cerr
+	}
+	raw := strings.TrimSpace(msg.Text())
+	if idx := strings.Index(raw, "{"); idx >= 0 {
+		if end := strings.LastIndex(raw, "}"); end > idx {
+			raw = raw[idx : end+1]
+		}
+	}
+	var dec quickscan.WatchdogDecision
+	if uerr := json.Unmarshal([]byte(raw), &dec); uerr != nil {
+		return quickscan.WatchdogDecision{Decision: "continue", Reason: "watchdog parse fallback", ModelUsed: modelName}, nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(dec.Decision), "advance") {
+		dec.Decision = "continue"
+	} else {
+		dec.Decision = "advance"
+	}
+	dec.ModelUsed = modelName
+	log.Printf("[quickscan-watchdog] gate=%s elapsed=%ds idle=%ds delta_prog=%d stall=%d => %s (%s)",
+		snap.GateID, snap.ElapsedSec, snap.IdleSec, snap.DeltaProgress, snap.StallChecks, dec.Decision, dec.Reason)
+	return dec, nil
 }
 
 // taskHasSimilarFinding prevents duplicate finding rows when Quick Scan is re-run on the same task.

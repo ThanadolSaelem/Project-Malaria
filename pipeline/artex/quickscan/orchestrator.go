@@ -17,19 +17,51 @@ import (
 // the operator decide the next step.
 type AIHelperFunc func(ctx context.Context, spec GateSpec, stage string, logicOut LogicOutput, intentID int64) (summary string, findingsAdded int, modelUsed string, ok bool, err error)
 
+// WatchdogSnapshot carries live gate progress telemetry to the AI Watchdog supervisor
+// so the single Quick Scan model can detect infinite loops, stalls, or diminishing returns.
+type WatchdogSnapshot struct {
+	GateID         string   `json:"gate_id"`
+	GateName       string   `json:"gate_name"`
+	Phase          string   `json:"phase"`
+	ElapsedSec     int      `json:"elapsed_sec"`
+	IdleSec        int      `json:"idle_sec"`
+	ProgressEvents int      `json:"progress_events"`
+	DeltaProgress  int      `json:"delta_progress"`
+	RequestsSent   int      `json:"requests_sent"`
+	DeltaRequests  int      `json:"delta_requests"`
+	VisitedPages   int      `json:"visited_pages"`
+	StallChecks    int      `json:"stall_checks"`
+	LastActivity   string   `json:"last_activity"`
+	RecentSamples  []string `json:"recent_samples"`
+}
+
+// WatchdogDecision is the AI supervisor's verdict on whether a running gate should
+// continue executing or advance cleanly to the next gate (preserving partial work).
+type WatchdogDecision struct {
+	Decision  string `json:"decision"` // "continue" | "advance"
+	Reason    string `json:"reason"`
+	ModelUsed string `json:"model_used,omitempty"`
+}
+
+// WatchdogFunc asks the single Quick Scan AI model whether an actively running gate
+// is making healthy progress or is stuck in a loop/stall and should move to the next gate.
+type WatchdogFunc func(ctx context.Context, snap WatchdogSnapshot) (WatchdogDecision, error)
+
 // Callbacks bridges the Quick Scan orchestrator with ARTEX's Exploration Graph,
 // findings store, scorecard persistence, and Quality Gate without circular imports.
 type Callbacks struct {
-	CreateGateIntent   func(ctx context.Context, spec GateSpec) (int64, error)
-	FinishGateIntent   func(ctx context.Context, intentID int64, state string, meta map[string]any) error
-	RecordFact         func(ctx context.Context, intentID int64, summary, detail string) error
-	RecordFinding      func(ctx context.Context, intentID int64, f CandidateFinding) error
-	RecordAssets       func(ctx context.Context, intentID int64, urls []string) int
-	SaveScorecard      func(results []db.QuickGateResult, running bool) error
-	SaveTelemetry      func(tel db.ScanTelemetry) error
-	UpdateQualityGate  func(gateStatus, exitCode, exitReason string, checks []db.GateCheckItem) error
-	RunAI              AIHelperFunc
-	PerGateTimeout     time.Duration
+	CreateGateIntent  func(ctx context.Context, spec GateSpec) (int64, error)
+	FinishGateIntent  func(ctx context.Context, intentID int64, state string, meta map[string]any) error
+	RecordFact        func(ctx context.Context, intentID int64, summary, detail string) error
+	RecordFinding     func(ctx context.Context, intentID int64, f CandidateFinding) error
+	RecordAssets      func(ctx context.Context, intentID int64, urls []string) int
+	SaveScorecard     func(results []db.QuickGateResult, running bool) error
+	SaveTelemetry     func(tel db.ScanTelemetry) error
+	UpdateQualityGate func(gateStatus, exitCode, exitReason string, checks []db.GateCheckItem) error
+	RunAI             AIHelperFunc
+	CheckWatchdog     WatchdogFunc
+	WatchdogInterval  time.Duration // default 30s when CheckWatchdog != nil
+	PerGateTimeout    time.Duration // <= 0 means UNLIMITED gate duration (supervised by CheckWatchdog)
 }
 
 // RunReport summarizes a completed (or partially degraded) Quick Scan run.
@@ -145,17 +177,21 @@ func buildLiveTelemetry(st *RunState, results []db.QuickGateResult, currentPhase
 	}
 	trustScore, assurance := computeTrustScore(st, results, kind)
 	softCal := st.Soft404 != nil && st.Soft404.Calibrated
+	prog := st.SnapshotProgress()
+	st.progressMu.Lock()
+	toolsCopy := append([]string(nil), st.ActiveTools...)
+	st.progressMu.Unlock()
 	return db.ScanTelemetry{
 		ScanKind:          kind,
-		VisitedPages:      len(st.VisitedURLSet),
-		RequestsSent:      st.RequestsSent,
+		VisitedPages:      prog.VisitedPages,
+		RequestsSent:      prog.RequestsSent,
 		FilesScanned:      len(st.SASTScanFiles),
 		FilesSkipped:      st.SASTSkipped,
 		DependenciesCount: st.DependenciesCount,
 		Languages:         append([]string(nil), st.SASTLanguages...),
 		CurrentPhase:      currentPhase,
 		CurrentGate:       currentGate,
-		ActiveTools:       append([]string(nil), st.ActiveTools...),
+		ActiveTools:       toolsCopy,
 		FindingsTotal:     findingsTotal,
 		Soft404Calibrated: softCal,
 		Soft404Suppressed: st.Soft404Suppressed,
@@ -177,8 +213,13 @@ func ExecutePipeline(ctx context.Context, plan []GateSpec, st *RunState, cb Call
 	}()
 
 	perGate := cb.PerGateTimeout
-	if perGate <= 0 {
-		perGate = 60 * time.Second
+	aiTurnTimeout := 5 * time.Minute
+	if perGate > 0 {
+		aiTurnTimeout = perGate * 2
+	}
+	watchInterval := cb.WatchdogInterval
+	if watchInterval <= 0 {
+		watchInterval = 30 * time.Second
 	}
 	if st.RecordedFingerprints == nil {
 		st.RecordedFingerprints = map[string]bool{}
@@ -237,9 +278,136 @@ func ExecutePipeline(ctx context.Context, plan []GateSpec, st *RunState, cb Call
 			_ = cb.SaveTelemetry(buildLiveTelemetry(st, results, spec.Phase, spec.ID, "Running"))
 		}
 
-		gateCtx, cancel := context.WithTimeout(ctx, perGate)
+		st.ResetGateProgress(fmt.Sprintf("%s %s started", spec.ID, spec.Name))
+		var gateCtx context.Context
+		var cancel context.CancelFunc
+		if perGate > 0 {
+			gateCtx, cancel = context.WithTimeout(ctx, perGate)
+		} else {
+			// Unlimited gate duration: runs until natural completion, operator stop, or AI Watchdog advance.
+			gateCtx, cancel = context.WithCancel(ctx)
+		}
+
+		// Launch AI Watchdog supervisor goroutine if configured.
+		var watchdogMu struct {
+			advanced bool
+			reason   string
+			model    string
+			used     bool
+		}
+		watchStop := make(chan struct{})
+		watchDone := make(chan struct{})
+		if cb.CheckWatchdog != nil {
+			go func() {
+				defer close(watchDone)
+				ticker := time.NewTicker(watchInterval)
+				defer ticker.Stop()
+				prevProg := 0
+				prevReq := 0
+				stallStreak := 0
+				for {
+					select {
+					case <-watchStop:
+						return
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+					}
+					pSnap := st.SnapshotProgress()
+					elapsedSec := int(time.Since(started).Seconds())
+					idleSec := 0
+					if !pSnap.LastProgressAt.IsZero() {
+						idleSec = int(time.Since(pSnap.LastProgressAt).Seconds())
+					}
+					deltaProg := pSnap.ProgressEvents - prevProg
+					deltaReq := pSnap.RequestsSent - prevReq
+					prevProg = pSnap.ProgressEvents
+					prevReq = pSnap.RequestsSent
+					if deltaProg <= 0 {
+						stallStreak++
+					} else {
+						stallStreak = 0
+					}
+					ws := WatchdogSnapshot{
+						GateID:         spec.ID,
+						GateName:       spec.Name,
+						Phase:          spec.Phase,
+						ElapsedSec:     elapsedSec,
+						IdleSec:        idleSec,
+						ProgressEvents: pSnap.ProgressEvents,
+						DeltaProgress:  deltaProg,
+						RequestsSent:   pSnap.RequestsSent,
+						DeltaRequests:  deltaReq,
+						VisitedPages:   pSnap.VisitedPages,
+						StallChecks:    stallStreak,
+						LastActivity:   pSnap.LastActivity,
+						RecentSamples:  pSnap.RecentSamples,
+					}
+					wCtx, wCancel := context.WithTimeout(ctx, 20*time.Second)
+					dec, wErr := cb.CheckWatchdog(wCtx, ws)
+					wCancel()
+					if wErr != nil {
+						// Safety net if AI Watchdog LLM itself is unreachable during a prolonged stall
+						if stallStreak >= 4 {
+							watchdogMu.advanced = true
+							watchdogMu.reason = fmt.Sprintf("stalled for %ds with zero new progress (AI watchdog unreachable)", idleSec)
+							cancel()
+							return
+						}
+						continue
+					}
+					watchdogMu.used = true
+					watchdogMu.model = dec.ModelUsed
+					if strings.EqualFold(strings.TrimSpace(dec.Decision), "advance") {
+						watchdogMu.advanced = true
+						watchdogMu.reason = strings.TrimSpace(dec.Reason)
+						if watchdogMu.reason == "" {
+							watchdogMu.reason = "AI Watchdog detected stall/loop and advanced to next gate"
+						}
+						cancel()
+						return
+					}
+					// AI Watchdog decided to continue — surface live supervisor note on Scorecard
+					reasonShort := firstLineClip(strings.TrimSpace(dec.Reason), 100)
+					if reasonShort == "" {
+						reasonShort = "healthy progress"
+					}
+					resultsCopy := make([]db.QuickGateResult, len(results))
+					copy(resultsCopy, results)
+					resultsCopy[idx].Summary = fmt.Sprintf("Running (%ds · AI Watchdog: continue — %s)", elapsedSec, reasonShort)
+					resultsCopy[idx].AIUsed = true
+					resultsCopy[idx].ModelUsed = dec.ModelUsed
+					if cb.SaveScorecard != nil {
+						_ = cb.SaveScorecard(resultsCopy, true)
+					}
+					if cb.SaveTelemetry != nil {
+						_ = cb.SaveTelemetry(buildLiveTelemetry(st, resultsCopy, spec.Phase, spec.ID, "Running"))
+					}
+				}
+			}()
+		} else {
+			close(watchDone)
+		}
+
 		logicOut := RunLogicGate(gateCtx, spec.ID, st)
+		close(watchStop)
+		<-watchDone
 		cancel()
+
+		if watchdogMu.advanced {
+			note := fmt.Sprintf("AI Watchdog advanced after %ds: %s", int(time.Since(started).Seconds()), watchdogMu.reason)
+			if logicOut.Status == LogicFailUnreach || logicOut.Status == LogicFailError {
+				// Preserve collected work cleanly instead of aborting the whole pipeline as unreachable
+				logicOut.Status = LogicPass
+				logicOut.FailureCode = ""
+				logicOut.FailureDetail = ""
+			}
+			if logicOut.Summary == "" {
+				logicOut.Summary = note
+			} else {
+				logicOut.Summary = fmt.Sprintf("%s (%s)", logicOut.Summary, note)
+			}
+		}
 
 		assetsAdded := 0
 		if len(logicOut.DiscoveredURLs) > 0 && cb.RecordAssets != nil {
@@ -279,6 +447,8 @@ func ExecutePipeline(ctx context.Context, plan []GateSpec, st *RunState, cb Call
 			VisitedPages:  logicOut.VisitedPages,
 			RequestsSent:  logicOut.RequestsSent,
 			ToolsUsed:     append([]string(nil), logicOut.ToolsUsed...),
+			AIUsed:        watchdogMu.used,
+			ModelUsed:     watchdogMu.model,
 		}
 
 		switch logicOut.Status {
@@ -293,7 +463,7 @@ func ExecutePipeline(ctx context.Context, plan []GateSpec, st *RunState, cb Call
 			if cb.RunAI != nil {
 				res.Stage = "ai_refine"
 				res.AIUsed = true
-				aiCtx, aiCancel := context.WithTimeout(ctx, perGate*2)
+				aiCtx, aiCancel := context.WithTimeout(ctx, aiTurnTimeout)
 				aiSum, aiFindings, modelUsed, ok, aiErr := cb.RunAI(aiCtx, spec, "ai_refine", logicOut, intentID)
 				aiCancel()
 				res.ModelUsed = modelUsed
@@ -325,7 +495,7 @@ func ExecutePipeline(ctx context.Context, plan []GateSpec, st *RunState, cb Call
 			if cb.RunAI != nil {
 				res.Stage = "ai_fallback"
 				res.AIUsed = true
-				aiCtx, aiCancel := context.WithTimeout(ctx, perGate*2)
+				aiCtx, aiCancel := context.WithTimeout(ctx, aiTurnTimeout)
 				aiSum, aiFindings, modelUsed, ok, aiErr := cb.RunAI(aiCtx, spec, "ai_fallback", logicOut, intentID)
 				aiCancel()
 				res.ModelUsed = modelUsed

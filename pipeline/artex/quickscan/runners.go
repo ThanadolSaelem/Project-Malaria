@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -115,6 +116,75 @@ type RunState struct {
 	ActiveTools          []string
 	RecordedFingerprints map[string]bool
 	DependenciesCount    int
+
+	// Thread-safe live progress tracker read by the AI Watchdog supervisor
+	progressMu     sync.Mutex
+	progressEvents int
+	lastProgressAt time.Time
+	lastActivity   string
+	recentSamples  []string
+}
+
+// ProgressSnapshot is a race-free summary of live gate progress for the AI Watchdog.
+type ProgressSnapshot struct {
+	ProgressEvents int
+	RequestsSent   int
+	VisitedPages   int
+	LastProgressAt time.Time
+	LastActivity   string
+	RecentSamples  []string
+}
+
+// ResetGateProgress initializes live progress counters at the start of a gate.
+func (st *RunState) ResetGateProgress(activity string) {
+	if st == nil {
+		return
+	}
+	st.progressMu.Lock()
+	st.progressEvents = 0
+	st.lastProgressAt = time.Now()
+	st.lastActivity = strings.TrimSpace(activity)
+	st.recentSamples = nil
+	st.progressMu.Unlock()
+}
+
+// TouchProgress records one live unit of progress (URL crawled, HTTP probe, finding, file scanned)
+// so the AI Watchdog can distinguish active progress from stalls or repetitive loops.
+func (st *RunState) TouchProgress(activity string) {
+	if st == nil {
+		return
+	}
+	act := strings.TrimSpace(activity)
+	st.progressMu.Lock()
+	st.progressEvents++
+	st.lastProgressAt = time.Now()
+	if act != "" {
+		st.lastActivity = act
+		st.recentSamples = append(st.recentSamples, firstLineClip(act, 110))
+		if len(st.recentSamples) > 10 {
+			st.recentSamples = st.recentSamples[len(st.recentSamples)-10:]
+		}
+	}
+	st.progressMu.Unlock()
+}
+
+// SnapshotProgress returns a consistent copy of current gate progress counters.
+func (st *RunState) SnapshotProgress() ProgressSnapshot {
+	if st == nil {
+		return ProgressSnapshot{}
+	}
+	st.progressMu.Lock()
+	defer st.progressMu.Unlock()
+	samples := make([]string, len(st.recentSamples))
+	copy(samples, st.recentSamples)
+	return ProgressSnapshot{
+		ProgressEvents: st.progressEvents,
+		RequestsSent:   st.RequestsSent,
+		VisitedPages:   len(st.VisitedURLSet),
+		LastProgressAt: st.lastProgressAt,
+		LastActivity:   st.lastActivity,
+		RecentSamples:  samples,
+	}
 }
 
 var (
@@ -188,17 +258,29 @@ func (st *RunState) recordTool(name string) {
 	if strings.TrimSpace(name) == "" {
 		return
 	}
+	st.progressMu.Lock()
 	st.ActiveTools = appendUnique(st.ActiveTools, name)
+	st.progressMu.Unlock()
 }
 
 func (st *RunState) trackRequest(targetURL string) {
+	st.progressMu.Lock()
 	st.RequestsSent++
 	if st.VisitedURLSet == nil {
 		st.VisitedURLSet = map[string]bool{}
 	}
 	if u := strings.TrimSpace(targetURL); u != "" {
 		st.VisitedURLSet[u] = true
+		st.progressEvents++
+		st.lastProgressAt = time.Now()
+		act := "HTTP " + firstLineClip(u, 96)
+		st.lastActivity = act
+		st.recentSamples = append(st.recentSamples, act)
+		if len(st.recentSamples) > 10 {
+			st.recentSamples = st.recentSamples[len(st.recentSamples)-10:]
+		}
 	}
+	st.progressMu.Unlock()
 }
 
 // InspectReadOnlyGET performs a bounded, read-only HTTP GET for Quick Scan AI verification,
@@ -385,7 +467,7 @@ func runGate1Reachability(ctx context.Context, st *RunState) LogicOutput {
 
 	// Enrich stack fingerprint with installed `httpx` binary when available.
 	if !st.DisableExternalTools {
-		if hres, ran := runHTTPX(ctx, st.NormalizedBase+"/", st.AuthHeaders, st.ProxyURL); ran {
+		if hres, ran := runHTTPX(ctx, st, st.NormalizedBase+"/", st.AuthHeaders, st.ProxyURL); ran {
 			toolsUsed = appendUnique(toolsUsed, "httpx")
 			st.recordTool("httpx")
 			st.RequestsSent++
@@ -543,7 +625,7 @@ func runGate2Discovery(ctx context.Context, st *RunState) LogicOutput {
 		st.IsSPA = true
 	}
 	if st.IsSPA && !st.DisableExternalTools {
-		if spaRes, ran := runSPADiscover(ctx, st.NormalizedBase+"/", st.AuthHeaders, st.ProxyURL); ran {
+		if spaRes, ran := runSPADiscover(ctx, st, st.NormalizedBase+"/", st.AuthHeaders, st.ProxyURL); ran {
 			toolsUsed = appendUnique(toolsUsed, "playwright-spa")
 			st.recordTool("playwright-spa")
 			st.RequestsSent += 2
@@ -573,9 +655,9 @@ func runGate2Discovery(ctx context.Context, st *RunState) LogicOutput {
 		}
 	}
 
-	// Run bounded JS-aware same-origin crawl via `katana` when installed.
+	// Run JS-aware same-origin crawl via `katana` when installed (streams live progress for AI Watchdog).
 	if !st.DisableExternalTools {
-		if kurls, ran := runKatana(ctx, st.NormalizedBase+"/", st.AuthHeaders, st.ExcludePaths, st.RateLimitRPS, st.ProxyURL); ran {
+		if kurls, ran := runKatana(ctx, st, st.NormalizedBase+"/", st.AuthHeaders, st.ExcludePaths, st.RateLimitRPS, st.ProxyURL); ran {
 			toolsUsed = appendUnique(toolsUsed, "katana")
 			st.recordTool("katana")
 			st.RequestsSent += len(kurls)
@@ -828,9 +910,9 @@ func runGate4ConfigHygiene(ctx context.Context, st *RunState) LogicOutput {
 		findings = append(findings, dirFindings...)
 	}
 
-	// Also run policy-mapped defensive nuclei templates when binary & local templates exist.
+	// Also run policy-mapped defensive nuclei templates when binary & local templates exist (streams live progress).
 	if !st.DisableExternalTools {
-		if nFindings, ran := runNucleiDefensive(ctx, st.NormalizedBase+"/", st.TemplateID, st.Bundle.TestPolicy, st.AuthHeaders, st.RateLimitRPS, st.ProxyURL, st.StackHints); ran {
+		if nFindings, ran := runNucleiDefensive(ctx, st, st.NormalizedBase+"/", st.TemplateID, st.Bundle.TestPolicy, st.AuthHeaders, st.RateLimitRPS, st.ProxyURL, st.StackHints); ran {
 			toolsUsed = appendUnique(toolsUsed, "nuclei")
 			st.recordTool("nuclei")
 			findings = append(findings, nFindings...)
