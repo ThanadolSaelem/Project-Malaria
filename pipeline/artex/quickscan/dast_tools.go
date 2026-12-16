@@ -78,8 +78,16 @@ func runHTTPX(ctx context.Context, st *RunState, targetURL string, authHeaders m
 	return &parsed[0], true
 }
 
-// ParseKatanaJSONL extracts unique same-origin URLs from `katana -jsonl` or plain line output.
+// ParseKatanaJSONL extracts unique same-origin URLs from `katana -jsonl` or plain line output (default cap 250).
 func ParseKatanaJSONL(raw []byte, baseHost string, excludePaths []string) []string {
+	return ParseKatanaJSONLLimit(raw, baseHost, excludePaths, 250)
+}
+
+// ParseKatanaJSONLLimit extracts unique same-origin URLs up to maxURLs.
+func ParseKatanaJSONLLimit(raw []byte, baseHost string, excludePaths []string, maxURLs int) []string {
+	if maxURLs <= 0 {
+		maxURLs = 250
+	}
 	var urls []string
 	seen := map[string]bool{}
 	sc := bufio.NewScanner(bytes.NewReader(raw))
@@ -116,7 +124,7 @@ func ParseKatanaJSONL(raw []byte, baseHost string, excludePaths []string) []stri
 		}
 		seen[u] = true
 		urls = append(urls, u)
-		if len(urls) >= 250 {
+		if len(urls) >= maxURLs {
 			break
 		}
 	}
@@ -131,14 +139,23 @@ func runKatana(ctx context.Context, st *RunState, targetURL string, authHeaders 
 	if err != nil {
 		return nil, false
 	}
-	st.TouchProgress("katana starting depth-3 JS crawl on " + targetURL)
+	instr := st.EffectiveInstruction()
+	depth := instr.KatanaDepth
+	if depth <= 0 {
+		depth = 3
+	}
+	maxURLs := instr.KatanaMaxURLs
+	if maxURLs <= 0 {
+		maxURLs = 250
+	}
+	st.TouchProgress(fmt.Sprintf("katana starting depth-%d JS crawl (intensity=%s) on %s", depth, instr.SummaryTag(), targetURL))
 
 	if rps <= 0 || rps > 25 {
 		rps = 12
 	}
 	args := []string{
 		"-u", targetURL,
-		"-d", "3",
+		"-d", fmt.Sprintf("%d", depth),
 		"-jc",
 		"-silent", "-no-color", "-duc", "-jsonl",
 		"-c", "6",
@@ -171,7 +188,7 @@ func runKatana(ctx context.Context, st *RunState, targetURL string, authHeaders 
 		collected.Write(line)
 		collected.WriteByte('\n')
 		lineCount++
-		if lineCount <= 250 {
+		if lineCount <= maxURLs {
 			var obj struct {
 				Request struct {
 					Endpoint string `json:"endpoint"`
@@ -196,7 +213,7 @@ func runKatana(ctx context.Context, st *RunState, targetURL string, authHeaders 
 	if pu, err := url.Parse(targetURL); err == nil {
 		baseHost = pu.Host
 	}
-	return ParseKatanaJSONL(collected.Bytes(), baseHost, excludePaths), true
+	return ParseKatanaJSONLLimit(collected.Bytes(), baseHost, excludePaths, maxURLs), true
 }
 
 // NucleiPolicyTags maps Malaria Assessment Policy TemplateID to safe, high-coverage nuclei tags.
@@ -382,6 +399,8 @@ func runNucleiDefensive(ctx context.Context, st *RunState, targetURL, templateID
 	}
 
 	// Build targeted high-signal template paths so nuclei stays fast and high-precision.
+	// Expand template coverage when the operator requests thorough mode or specific focus areas.
+	instr := st.EffectiveInstruction()
 	low := strings.ToLower(strings.TrimSpace(templateID + " " + testPolicy))
 	candidateSubpaths := []string{
 		filepath.Join(tplDir, "http", "exposures", "configs"),
@@ -389,12 +408,25 @@ func runNucleiDefensive(ctx context.Context, st *RunState, targetURL, templateID
 		filepath.Join(tplDir, "http", "misconfiguration", "http-missing-security-headers.yaml"),
 		filepath.Join(tplDir, "ssl"),
 	}
-	if strings.Contains(low, "api") {
+	if strings.Contains(low, "api") || instr.HasFocus("api") || instr.Thorough {
 		candidateSubpaths = append(candidateSubpaths,
 			filepath.Join(tplDir, "http", "exposures", "apis"),
 			filepath.Join(tplDir, "http", "exposures", "tokens"),
 		)
-	} else if strings.Contains(low, "passive") {
+	}
+	if instr.Thorough || instr.HasFocus("config") || instr.HasFocus("upload") {
+		candidateSubpaths = append(candidateSubpaths,
+			filepath.Join(tplDir, "http", "exposures", "logs"),
+			filepath.Join(tplDir, "http", "exposures", "backups"),
+		)
+	}
+	if instr.Thorough || instr.HasFocus("auth") || instr.HasFocus("idor") {
+		candidateSubpaths = append(candidateSubpaths,
+			filepath.Join(tplDir, "http", "exposed-panels"),
+			filepath.Join(tplDir, "http", "default-logins"),
+		)
+	}
+	if strings.Contains(low, "passive") && !instr.Thorough {
 		candidateSubpaths = []string{
 			filepath.Join(tplDir, "http", "misconfiguration", "http-missing-security-headers.yaml"),
 			filepath.Join(tplDir, "ssl"),

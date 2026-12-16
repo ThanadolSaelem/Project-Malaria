@@ -1119,6 +1119,7 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 						TargetURL:           assigned.TargetURL,
 						ExtraURLs:           assigned.ExtraURLs,
 						SourcePath:          assigned.SourcePath,
+						UserInstruction:     userMsg,
 						BundleID:            scNow.BundleID,
 						TemplateID:          assigned.TemplateID,
 						QuickModelProfileID: quickPID,

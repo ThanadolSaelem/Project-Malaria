@@ -76,6 +76,8 @@ type RunState struct {
 	TargetURL            string
 	NormalizedBase       string
 	TemplateID           string
+	UserInstruction      string
+	Instruction          InstructionProfile
 	AuthHeaders          map[string]string
 	ProxyURL             string
 	Bundle               BundleInputs
@@ -679,6 +681,12 @@ func runGate2Discovery(ctx context.Context, st *RunState) LogicOutput {
 		}
 	}
 
+	// Seed any explicit same-origin paths mentioned in the operator's prompt (e.g. "เน้นตรวจ /api/upload").
+	instr := st.EffectiveInstruction()
+	for _, fp := range instr.FocusPaths {
+		addURL(st.NormalizedBase + fp)
+	}
+
 	// Run JS-aware same-origin crawl via `katana` when installed (streams live progress for AI Watchdog).
 	if !st.DisableExternalTools {
 		if kurls, ran := runKatana(ctx, st, st.NormalizedBase+"/", st.AuthHeaders, st.ExcludePaths, st.RateLimitRPS, st.ProxyURL); ran {
@@ -943,6 +951,18 @@ func runGate4ConfigHygiene(ctx context.Context, st *RunState) LogicOutput {
 		}
 	}
 
+	instr := st.EffectiveInstruction()
+	if instr.Thorough && (len(findings) > 0 || len(instr.FocusAreas) > 0 || len(instr.FocusPaths) > 0) {
+		return LogicOutput{
+			Status:    LogicNeedsAI,
+			Summary:   fmt.Sprintf("Security configuration & signed exposure audit completed (%d finding(s), %d missing header(s), %d soft-404 suppressed, intensity=%s, tools=%s); queued for thorough Quick AI verification", len(findings), len(missingHdrs), st.Soft404Suppressed, instr.SummaryTag(), strings.Join(toolsUsed, "+")),
+			Detail:    fmt.Sprintf("missing_headers=%v focus=%v", missingHdrs, instr.FocusAreas),
+			Findings:  findings,
+			ToolsUsed: toolsUsed,
+			SuggestedPrompt: fmt.Sprintf("Thorough mode active for Gate G4 on %s. Inspect exposed configuration/API/upload/backup endpoints aligned with the operator's directive using bounded read-only HTTP GET checks and confirm only concrete verified vulnerabilities.", st.NormalizedBase),
+		}
+	}
+
 	return LogicOutput{
 		Status:    LogicPass,
 		Summary:   fmt.Sprintf("Security configuration & signed exposure audit completed (%d finding(s), %d missing header(s), %d soft-404 suppressed, tools=%s)", len(findings), len(missingHdrs), st.Soft404Suppressed, strings.Join(toolsUsed, "+")),
@@ -1012,11 +1032,17 @@ func runGate5InputSurface(ctx context.Context, st *RunState) LogicOutput {
 		})
 	}
 
-	// Non-destructive API response & error-handling hygiene check across up to 6 discovered API endpoints.
+	// Non-destructive API response & error-handling hygiene check (6 standard -> 18 thorough, focus-prioritized).
+	instr := st.EffectiveInstruction()
+	apiCap := instr.G5APICap
+	if apiCap <= 0 {
+		apiCap = 6
+	}
+	prioritizedAPIs := PrioritizeURLsForFocus(st.DiscoveredAPIs, instr)
 	apiChecked := 0
 	apiResponded200 := 0
-	for _, u := range st.DiscoveredAPIs {
-		if apiChecked >= 6 {
+	for _, u := range prioritizedAPIs {
+		if apiChecked >= apiCap {
 			break
 		}
 		if MatchesExcludedPath(u, st.ExcludePaths) {
@@ -1067,7 +1093,11 @@ func runGate5InputSurface(ctx context.Context, st *RunState) LogicOutput {
 }
 
 func runGate6AccessControl(ctx context.Context, st *RunState) LogicOutput {
+	instr := st.EffectiveInstruction()
 	var candidates []string
+	for _, fp := range instr.FocusPaths {
+		candidates = appendUnique(candidates, st.NormalizedBase+fp)
+	}
 	for _, u := range st.ProtectedURLs {
 		candidates = appendUnique(candidates, u)
 	}
@@ -1077,8 +1107,13 @@ func runGate6AccessControl(ctx context.Context, st *RunState) LogicOutput {
 	if len(candidates) == 0 {
 		candidates = []string{st.NormalizedBase + "/admin", st.NormalizedBase + "/api/me", st.NormalizedBase + "/api/admin"}
 	}
-	if len(candidates) > 12 {
-		candidates = candidates[:12]
+	candidates = PrioritizeURLsForFocus(candidates, instr)
+	routeCap := instr.G6RouteCap
+	if routeCap <= 0 {
+		routeCap = 12
+	}
+	if len(candidates) > routeCap {
+		candidates = candidates[:routeCap]
 	}
 
 	toolsUsed := []string{"access-control-audit"}

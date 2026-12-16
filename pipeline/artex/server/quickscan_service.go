@@ -36,6 +36,7 @@ type ScanOperationOptions struct {
 	QuickModelProfileID int64             `json:"quick_model_profile_id"`
 	QuickGates          []string          `json:"quick_gates"`
 	SourcePath          string            `json:"source_path"`
+	UserInstruction     string            `json:"user_instruction,omitempty"`
 	ExcludePaths        []string          `json:"exclude_paths,omitempty"`
 	AuthHeaders         map[string]string `json:"auth_headers,omitempty"`
 	ProxyURL            string            `json:"proxy_url,omitempty"`
@@ -335,20 +336,27 @@ func (s *Server) startQuickScan(
 	if isSAST {
 		scanKind = "sast"
 	}
+	userInstr := strings.TrimSpace(opts.UserInstruction)
+	if userInstr == "" && t != nil {
+		userInstr = strings.TrimSpace(t.Goal)
+	}
+	instrProf := quickscan.ParseUserInstruction(userInstr)
 	runState := &quickscan.RunState{
-		TaskID:       taskID,
-		ScanKind:     scanKind,
-		TargetURL:    targetURL,
-		SourcePath:   sourcePath,
-		TemplateID:   tplID,
-		AuthHeaders:  authHeaders,
-		ProxyURL:     activeProxy,
-		Bundle:       bundleInputs,
-		ExcludePaths: excludePaths,
-		RateLimitRPS: rateLimit,
-		KnownURLs:    knownURLs,
-		OpenFindings: openFindings,
-		HTTPClient:   quickscan.NewHTTPClientWithProxy(12*time.Second, activeProxy),
+		TaskID:          taskID,
+		ScanKind:        scanKind,
+		TargetURL:       targetURL,
+		SourcePath:      sourcePath,
+		TemplateID:      tplID,
+		UserInstruction: userInstr,
+		Instruction:     instrProf,
+		AuthHeaders:     authHeaders,
+		ProxyURL:        activeProxy,
+		Bundle:          bundleInputs,
+		ExcludePaths:    excludePaths,
+		RateLimitRPS:    rateLimit,
+		KnownURLs:       knownURLs,
+		OpenFindings:    openFindings,
+		HTTPClient:      quickscan.NewHTTPClientWithProxy(12*time.Second, activeProxy),
 	}
 
 	profileCopy := *prof
@@ -365,8 +373,8 @@ func (s *Server) startQuickScan(
 			cancel()
 		}()
 
-		log.Printf("[quickscan] task #%d starting %s (%d gate(s), template=%s, model=%s, target=%s, timeout=unlimited+ai-watchdog)",
-			taskID, opts.Operation, len(plan), tplID, modelName, targetURL)
+		log.Printf("[quickscan] task #%d starting %s (%d gate(s), template=%s, intensity=%s, model=%s, target=%s, timeout=unlimited+ai-watchdog)",
+			taskID, opts.Operation, len(plan), tplID, instrProf.SummaryTag(), modelName, targetURL)
 
 		// Anchor Gate 1 to the Task Start (OriginFact) node and chain sequential gates
 		// cleanly via RelSpawns so the Exploration Graph never shows disconnected floating nodes.
@@ -533,7 +541,9 @@ func (s *Server) startQuickScan(
 		"planned_gates":      gateIDs,
 		"quick_model":        modelName,
 		"quick_running":      true,
-		"message":            fmt.Sprintf("เริ่ม Quick Scan (%s · %d Gates: %s) ด้วยโมเดล %s แล้ว", opts.Operation, len(gateIDs), strings.Join(gateIDs, " → "), modelName),
+		"intensity":          instrProf.Intensity,
+		"focus_areas":        instrProf.FocusAreas,
+		"message":            fmt.Sprintf("เริ่ม Quick Scan (%s · intensity=%s · %d Gates: %s) ด้วยโมเดล %s แล้ว", opts.Operation, instrProf.SummaryTag(), len(gateIDs), strings.Join(gateIDs, " → "), modelName),
 	}, nil
 }
 
@@ -587,15 +597,25 @@ func (s *Server) invokeQuickScanSingleModel(
 	}
 
 	canProbe := runState != nil && runState.NormalizedBase != "" && !strings.HasPrefix(spec.ID, "S")
+	instr := runState.EffectiveInstruction()
+	probeBudget := instr.AIProbeBudget
+	if probeBudget <= 0 {
+		probeBudget = 3
+	}
 	candJSON, _ := json.Marshal(logicOut.Findings)
 	probeInstr := ""
 	if canProbe {
-		probeInstr = "\nYou may perform up to 3 bounded, read-only, same-origin HTTP GET inspections before your final verdict by outputting:\n" +
+		probeInstr = fmt.Sprintf("\nYou may perform up to %d bounded, read-only, same-origin HTTP GET inspections before your final verdict by outputting:\n", probeBudget) +
 			`{"action":"http_get","path":"/example/path"}` + "\n" +
 			"Only request paths starting with '/' on the authorized target. Once you have enough evidence, output your final verdict JSON.\n"
 	}
+	instrBlock := instr.PromptBlock()
+	if instrBlock != "" {
+		instrBlock = "\n" + instrBlock
+	}
 	prompt := fmt.Sprintf(
 		"You are the single-model Quick Scan Gate Orchestrator for Gate %s (%s) in stage=%s.\n"+
+			"%s"+
 			"Deterministic logic summary: %s\n"+
 			"Logic detail: %s\n"+
 			"Failure code/detail: %s / %s\n"+
@@ -604,14 +624,14 @@ func (s *Server) invokeQuickScanSingleModel(
 			"Final verdict format — respond ONLY with one compact JSON object (no markdown fences):\n"+
 			`{"resolved": true|false, "summary": "concise factual assessment", "confirmed_findings": [{"vulnclass":"...","name":"...","severity":"low|medium|high","summary":"...","evidence":"...","url":"..."}]}`+"\n"+
 			"Rules: Confirm ONLY vulnerabilities backed by concrete observed HTTP responses or deterministic evidence. Keep summary <= 180 chars, each finding evidence <= 200 chars, and at most 4 highest-signal confirmed_findings so the JSON never truncates. Set resolved=false when blocked by WAF/403/429 or missing credentials and keep confirmed_findings empty. Never fabricate vulnerabilities.",
-		spec.ID, spec.Name, stage, logicOut.Summary, logicOut.Detail,
+		spec.ID, spec.Name, stage, instrBlock, logicOut.Summary, logicOut.Detail,
 		logicOut.FailureCode, logicOut.FailureDetail, string(candJSON), logicOut.SuggestedPrompt, probeInstr,
 	)
 
 	messages := []llm.Message{llm.UserText(prompt)}
 	maxSteps := 1
 	if canProbe {
-		maxSteps = 4 // up to 3 read-only GET probes + 1 final verdict
+		maxSteps = probeBudget + 1 // up to probeBudget read-only GET probes + 1 final verdict
 	}
 	var lastRaw string
 	var lastText string
