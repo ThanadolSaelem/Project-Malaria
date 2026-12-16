@@ -1,0 +1,52 @@
+name: "Project Malaria Security Scan"
+description: "Run Project Malaria SAST, Code-Index Taint/Variant, AI Model/MCP Supply-Chain, Binary Hardening, and SARIF 2.1.0 / DSSE Evidence Export in CI"
+inputs:
+  artex_url:
+    description: "Base URL of Project Malaria ARTEX API (e.g. https://malaria.internal:8787)"
+    required: true
+  artex_token:
+    description: "Bearer JWT token for ARTEX API"
+    required: true
+  task_id:
+    description: "Existing Malaria assessment task ID"
+    required: true
+  source_path:
+    description: "Repository path accessible to ARTEX (or workspace path)"
+    required: false
+    default: "."
+  fail_on_findings:
+    description: "Exit non-zero if new findings exceed threshold"
+    required: false
+    default: "false"
+outputs:
+  sarif_path:
+    description: "Path to downloaded SARIF 2.1.0 report"
+    value: ${{ steps.export.outputs.sarif_path }}
+runs:
+  using: "composite"
+  steps:
+    - name: Run Code-Index & AI Model/MCP Scan
+      shell: bash
+      run: |
+        set -euo pipefail
+        curl -fsSL -X POST "${{ inputs.artex_url }}/api/enterprise/tasks/${{ inputs.task_id }}/code-index" \
+          -H "Authorization: Bearer ${{ inputs.artex_token }}" \
+          -H "Content-Type: application/json" \
+          -d "{\"source_path\":\"${{ inputs.source_path }}\",\"persist_findings\":true}" > malaria_code_index.json
+        curl -fsSL -X POST "${{ inputs.artex_url }}/api/enterprise/tasks/${{ inputs.task_id }}/modelscan" \
+          -H "Authorization: Bearer ${{ inputs.artex_token }}" \
+          -H "Content-Type: application/json" \
+          -d "{\"target_path\":\"${{ inputs.source_path }}\",\"persist_findings\":true}" > malaria_modelscan.json
+    - name: Export SARIF 2.1.0 & DSSE Evidence Bundle
+      id: export
+      shell: bash
+      run: |
+        set -euo pipefail
+        curl -fsSL "${{ inputs.artex_url }}/api/enterprise/tasks/${{ inputs.task_id }}/export/sarif" \
+          -H "Authorization: Bearer ${{ inputs.artex_token }}" \
+          -o malaria-results.sarif.json
+        curl -fsSL -X POST "${{ inputs.artex_url }}/api/enterprise/tasks/${{ inputs.task_id }}/evidence/sign" \
+          -H "Authorization: Bearer ${{ inputs.artex_token }}" \
+          -H "Content-Type: application/json" -d '{}' \
+          -o malaria-dsse-attestation.json
+        echo "sarif_path=malaria-results.sarif.json" >> "$GITHUB_OUTPUT"

@@ -41,7 +41,9 @@ RUN ARTEX_SKIP_FRONTEND=1 \
     ARTEX_COMPRESS=0 \
     ARTEX_OUTPUT=/out/artex \
     ARTEX_BUILD_VERSION="${ARTEX_VERSION}" \
-    bash ./build.sh --target "${TARGETOS:-linux}/${TARGETARCH:-amd64}"
+    bash ./build.sh --target "${TARGETOS:-linux}/${TARGETARCH:-amd64}" && \
+    CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" \
+    go build -trimpath -ldflags="-s -w" -o /out/malaria-verify ./cmd/malaria-verify
 
 # ------------------------------------------------------- third-party tools ---
 # Web-recon toolbox (drost-community take 1, #100): pinned release binaries, staged
@@ -208,6 +210,7 @@ ENV NUCLEI_TEMPLATES_DIR=/opt/nuclei-templates \
 WORKDIR /app
 # Binary compiled from source in the build stage above.
 COPY --from=build /out/artex /app/artex
+COPY --from=build /out/malaria-verify /usr/local/bin/malaria-verify
 # Daemon startup script: relaunches the process after a crash and forwards SIGTERM
 # to artex — docker stop only signals PID 1; without forwarding, artex never receives it,
 # cannot shut down gracefully, and is hard-killed by SIGKILL after 10 seconds.

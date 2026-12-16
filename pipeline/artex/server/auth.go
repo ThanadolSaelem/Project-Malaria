@@ -225,7 +225,14 @@ func extractToken(r *http.Request) string {
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if strings.HasPrefix(p, "/api/auth/") || p == "/api/health" {
+		// /api/auth/* (includes SAML SP metadata/login/acs), /api/health,
+		// /api/scim/v2/* (enforces dedicated constant-time SCIM Bearer token), and
+		// /api/enterprise/sentinels/webhook (enforces per-sentinel HMAC-SHA256 signature)
+		// handle their own cryptographic authentication.
+		if strings.HasPrefix(p, "/api/auth/") ||
+			p == "/api/health" ||
+			strings.HasPrefix(p, "/api/scim/v2/") ||
+			p == "/api/enterprise/sentinels/webhook" {
 			h.ServeHTTP(w, r)
 			return
 		}

@@ -1495,6 +1495,286 @@ export const api = {
       test_exit: number;
       test_output: string;
     }>(`/enterprise/tasks/${encodeURIComponent(String(taskId))}/verify-fix`, body),
+
+  // ---- Groups 1–4 Full Enterprise Parity APIs ----
+  enterpriseTaskComplianceReport: (taskId: string | number, packId?: string, sign = false) => {
+    const sp = new URLSearchParams();
+    if (packId) sp.set("pack_id", packId);
+    if (sign) sp.set("sign", "true");
+    return get<{
+      ok: boolean;
+      task_id: number;
+      active_findings: number;
+      evaluated_at: string;
+      framework_matrix: {
+        pack_id: string;
+        name: string;
+        version: string;
+        jurisdiction: string;
+        signed_by: string;
+        total_controls: number;
+        passed_controls: number;
+        failed_controls: number;
+        warn_controls: number;
+        score_pct: number;
+        controls: {
+          control_id: string;
+          title: string;
+          description: string;
+          status: "pass" | "fail" | "warn";
+          severity_min: string;
+          matched_findings: number[];
+          matched_titles: string[];
+        }[];
+      }[];
+      dsse_envelope?: Record<string, unknown>;
+      pubkey_hex?: string;
+    }>(`/enterprise/tasks/${encodeURIComponent(String(taskId))}/compliance-report?${sp.toString()}`);
+  },
+  enterpriseImportTaskSARIF: (taskId: string | number, sarifDoc: Record<string, unknown>) =>
+    post<{ ok: boolean; parsed_results: number; findings_recorded: number }>(
+      `/enterprise/tasks/${encodeURIComponent(String(taskId))}/import/sarif`,
+      sarifDoc,
+    ),
+  enterpriseImportTaskSBOM: (taskId: string | number, sbomDoc: Record<string, unknown>) =>
+    post<{ ok: boolean; format: string; components_count: number; findings_recorded: number }>(
+      `/enterprise/tasks/${encodeURIComponent(String(taskId))}/import/sbom`,
+      sbomDoc,
+    ),
+  enterpriseDownloadTaskSPDX: async (taskId: string | number, sourcePath?: string) => {
+    const token = getToken();
+    const qs = sourcePath ? `?source_path=${encodeURIComponent(sourcePath)}` : "";
+    const r = await fetch(artexPath(`/enterprise/tasks/${encodeURIComponent(String(taskId))}/export/spdx${qs}`), {
+      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    });
+    if (!r.ok) throw new Error(`SPDX export failed (${r.status}): ${await r.text()}`);
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `malaria_task_${taskId}.spdx.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  },
+  enterpriseListSIEMSinks: () =>
+    get<{
+      sinks: {
+        id: number;
+        name: string;
+        provider: string;
+        url: string;
+        token?: string;
+        index_name: string;
+        categories: string[];
+        verify_tls: boolean;
+        enabled: boolean;
+        last_acked_seq: number;
+        last_status: string;
+        last_error: string;
+      }[];
+      total: number;
+    }>("/enterprise/siem/sinks"),
+  enterpriseSaveSIEMSink: (sink: {
+    id?: number;
+    name: string;
+    provider: string;
+    url: string;
+    token?: string;
+    index_name?: string;
+    categories?: string[];
+    verify_tls?: boolean;
+    enabled: boolean;
+  }) => post<{ ok: boolean; sink: Record<string, unknown> }>("/enterprise/siem/sinks", sink),
+  enterpriseDeleteSIEMSink: (id: number) => del<{ ok: boolean }>(`/enterprise/siem/sinks/${id}`),
+  enterpriseBackfillSIEM: (body?: { sink_id?: number; from_seq?: number; limit?: number }) =>
+    post<{ ok: boolean; enqueued_batches: number; events_scanned: number; chain_head: string }>(
+      "/enterprise/siem/backfill",
+      body ?? {},
+    ),
+  enterpriseSIEMHealth: () =>
+    get<{
+      ok: boolean;
+      ha_leader: boolean;
+      worker_last_tick: string;
+      ledger_head_seq: number;
+      ledger_chain_valid: boolean;
+      queue: { pending: number; delivered: number; dead_letter: number };
+      sinks: {
+        id: number;
+        name: string;
+        provider: string;
+        enabled: boolean;
+        last_status: string;
+        last_error: string;
+        last_acked_seq: number;
+        lag_events: number;
+      }[];
+    }>("/enterprise/siem/health"),
+  enterpriseHAStatus: () =>
+    get<{
+      ok: boolean;
+      this_node_id: string;
+      is_leader: boolean;
+      leader_node: string;
+      replica_count: number;
+      nodes: { node_id: string; hostname: string; is_leader: boolean; lease_until: string; last_heartbeat: string }[];
+    }>("/enterprise/ha/status"),
+  enterpriseGetCentralPolicy: () =>
+    get<{
+      ok: boolean;
+      signature_valid: boolean;
+      policy: {
+        policy_id: string;
+        name: string;
+        version: string;
+        fail_on_severity: string;
+        blocked_cwes: string[];
+        required_gates: string[];
+        max_suppressed: number;
+        enforce_signed: boolean;
+        signed_by: string;
+      };
+    }>("/enterprise/central-policy"),
+  enterpriseSaveCentralPolicy: (policy: {
+    policy_id?: string;
+    name: string;
+    version?: string;
+    fail_on_severity: string;
+    blocked_cwes: string[];
+    required_gates?: string[];
+    max_suppressed?: number;
+    enforce_signed?: boolean;
+  }) => post<{ ok: boolean; signature_valid: boolean; policy: Record<string, unknown> }>("/enterprise/central-policy", policy),
+  enterpriseListTaskSuppressions: (taskId: string | number) =>
+    get<{
+      suppressions: {
+        id: number;
+        repo_path: string;
+        fingerprint: string;
+        rule_id: string;
+        cwe: string;
+        reason: string;
+        approved_by: string;
+        expires_at?: string;
+        status: string;
+      }[];
+      total: number;
+    }>(`/enterprise/tasks/${encodeURIComponent(String(taskId))}/suppressions`),
+  enterpriseSyncTaskSuppressions: (
+    taskId: string | number,
+    body: {
+      repo_path?: string;
+      entries?: { fingerprint?: string; rule_id?: string; cwe?: string; reason: string; approved_by: string; expires_at?: string }[];
+    },
+  ) =>
+    post<{ ok: boolean; source: string; active: number; expired: number; rejected: number }>(
+      `/enterprise/tasks/${encodeURIComponent(String(taskId))}/suppressions/sync`,
+      body,
+    ),
+  enterpriseListSentinels: () =>
+    get<{
+      sentinels: {
+        id: number;
+        name: string;
+        provider: string;
+        repo_url: string;
+        local_path: string;
+        branch: string;
+        auto_fix_pr: boolean;
+        enabled: boolean;
+      }[];
+      events: {
+        id: number;
+        sentinel_id: number;
+        event_type: string;
+        pr_number: string;
+        commit_sha: string;
+        findings_count: number;
+        verdict: string;
+        summary: string;
+        created_at: string;
+      }[];
+    }>("/enterprise/sentinels"),
+  enterpriseSaveSentinel: (body: {
+    id?: number;
+    name: string;
+    provider: string;
+    repo_url?: string;
+    local_path?: string;
+    branch?: string;
+    webhook_secret?: string;
+    auto_fix_pr?: boolean;
+    enabled: boolean;
+  }) => post<{ ok: boolean; sentinel: Record<string, unknown> }>("/enterprise/sentinels", body),
+  enterpriseDeleteSentinel: (id: number) => del<{ ok: boolean }>(`/enterprise/sentinels/${id}`),
+  enterpriseTriggerSentinel: (id: number, body?: { pr_number?: string; commit_sha?: string; changed_files?: string[] }) =>
+    post<{ ok: boolean; event: { id: number; verdict: string; findings_count: number; summary: string } }>(
+      `/enterprise/sentinels/${id}/trigger`,
+      body ?? {},
+    ),
+  enterpriseGetTicketConfig: () =>
+    get<{
+      config: {
+        enabled: boolean;
+        provider: string;
+        base_url: string;
+        project_key: string;
+        email?: string;
+        token?: string;
+        min_severity: string;
+      };
+    }>("/enterprise/tickets/config"),
+  enterpriseSaveTicketConfig: (cfg: {
+    enabled: boolean;
+    provider: string;
+    base_url: string;
+    project_key: string;
+    email?: string;
+    token?: string;
+    min_severity: string;
+  }) => post<{ ok: boolean }>("/enterprise/tickets/config", cfg),
+  enterpriseSyncTaskTickets: (taskId: string | number, dryRun = false) =>
+    post<{ ok: boolean; dry_run: boolean; provider: string; synced: number; records: Record<string, unknown>[] }>(
+      `/enterprise/tasks/${encodeURIComponent(String(taskId))}/tickets/sync`,
+      { dry_run: dryRun },
+    ),
+  enterpriseGetSAMLConfig: () =>
+    get<{
+      config: {
+        enabled: boolean;
+        sp_entity_id: string;
+        acs_url: string;
+        idp_entity_id: string;
+        idp_sso_url: string;
+        idp_cert_pem: string;
+        default_role: string;
+        allow_jit_provisioning: boolean;
+      };
+      metadata_url: string;
+      login_url: string;
+    }>("/enterprise/saml/config"),
+  enterpriseSaveSAMLConfig: (cfg: {
+    enabled: boolean;
+    sp_entity_id: string;
+    acs_url: string;
+    idp_entity_id: string;
+    idp_sso_url: string;
+    idp_cert_pem: string;
+    default_role: string;
+    allow_jit_provisioning: boolean;
+  }) => post<{ ok: boolean }>("/enterprise/saml/config", cfg),
+  enterpriseGetSCIMConfig: () =>
+    get<{ enabled: boolean; has_token: boolean; base_url: string; updated_at: string }>("/enterprise/scim/config"),
+  enterpriseSaveSCIMConfig: (body: { enabled: boolean; rotate_token?: boolean }) =>
+    post<{ ok: boolean; enabled: boolean; has_token: boolean; base_url: string; bearer_token_once?: string }>(
+      "/enterprise/scim/config",
+      body,
+    ),
   enterpriseListPlaybooks: (params?: { q?: string; task_id?: string | number; limit?: number }) => {
     const sp = new URLSearchParams();
     if (params?.q) sp.set("q", params.q);

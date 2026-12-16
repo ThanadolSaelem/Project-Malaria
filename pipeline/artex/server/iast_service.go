@@ -115,7 +115,14 @@ func (s *Server) detectEngineCapabilities() []EngineCapabilityItem {
 			Name:     "Hash-Chained Ledger · DSSE · RFC 3161",
 			Category: "auth",
 			Ready:    true,
-			Detail:   "SHA-256 chain + Ed25519 DSSE + RFC3161 + SIEM + SARIF/SBOM",
+			Detail:   "SHA-256 chain + Ed25519 DSSE + RFC3161 + Durable SIEM + SARIF/SPDX/CDX",
+		},
+		{
+			ID:       "enterprise_identity_ha",
+			Name:     "SAML 2.0 · SCIM 2.0 · PR Sentinels · HA",
+			Category: "auth",
+			Ready:    true,
+			Detail:   "SAML SP + SCIM v2 + Central Policy + PR Sentinels + Jira/GH Sync + HA Lease",
 		},
 	}
 }

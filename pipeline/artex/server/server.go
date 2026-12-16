@@ -173,6 +173,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	}
 	s.initSetupToken()
 	s.initSideQuestions()
+	s.StartEnterpriseBackgroundWorkers()
 	// Circuit-breaker thresholds/cooldowns are hot parameters on the failure path; push the global retry policy to the Registry once at startup,
 	// and again on every policy save (saveLLMRetryPolicy).
 	s.applyRetryPolicy()
@@ -1030,6 +1031,51 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/enterprise/tasks/{id}/modelscan", s.enterpriseRunModelScan)
 	mux.HandleFunc("POST /api/enterprise/tasks/{id}/binary-audit", s.enterpriseRunBinaryAudit)
 	mux.HandleFunc("POST /api/enterprise/tasks/{id}/verify-fix", s.enterpriseVerifyFixInSandbox)
+
+	// Group 1: Compliance Control Matrix, SARIF/SBOM Import & SPDX 2.3 Export
+	mux.HandleFunc("GET /api/enterprise/tasks/{id}/compliance-report", s.enterpriseTaskComplianceReport)
+	mux.HandleFunc("POST /api/enterprise/tasks/{id}/import/sarif", s.enterpriseImportTaskSARIF)
+	mux.HandleFunc("POST /api/enterprise/tasks/{id}/import/sbom", s.enterpriseImportTaskSBOM)
+	mux.HandleFunc("GET /api/enterprise/tasks/{id}/export/spdx", s.enterpriseExportTaskSPDX)
+
+	// Group 2: Durable Multi-Sink SIEM Queue, Backfill, Health & HA Leader Status
+	mux.HandleFunc("GET /api/enterprise/siem/sinks", s.enterpriseListSIEMSinks)
+	mux.HandleFunc("POST /api/enterprise/siem/sinks", s.enterpriseSaveSIEMSink)
+	mux.HandleFunc("DELETE /api/enterprise/siem/sinks/{id}", s.enterpriseDeleteSIEMSink)
+	mux.HandleFunc("POST /api/enterprise/siem/backfill", s.enterpriseBackfillSIEM)
+	mux.HandleFunc("GET /api/enterprise/siem/health", s.enterpriseSIEMHealth)
+	mux.HandleFunc("GET /api/enterprise/ha/status", s.enterpriseHAStatus)
+
+	// Group 3: Central Signed Policy, Committed Suppressions, Git PR Sentinels & Ticket Sync
+	mux.HandleFunc("GET /api/enterprise/central-policy", s.enterpriseGetCentralPolicy)
+	mux.HandleFunc("POST /api/enterprise/central-policy", s.enterpriseSaveCentralPolicy)
+	mux.HandleFunc("GET /api/enterprise/tasks/{id}/suppressions", s.enterpriseListTaskSuppressions)
+	mux.HandleFunc("POST /api/enterprise/tasks/{id}/suppressions/sync", s.enterpriseSyncTaskSuppressions)
+	mux.HandleFunc("GET /api/enterprise/sentinels", s.enterpriseListSentinels)
+	mux.HandleFunc("POST /api/enterprise/sentinels", s.enterpriseSaveSentinel)
+	mux.HandleFunc("DELETE /api/enterprise/sentinels/{id}", s.enterpriseDeleteSentinel)
+	mux.HandleFunc("POST /api/enterprise/sentinels/webhook", s.enterpriseSentinelWebhook)
+	mux.HandleFunc("POST /api/enterprise/sentinels/{id}/trigger", s.enterpriseTriggerSentinel)
+	mux.HandleFunc("GET /api/enterprise/tickets/config", s.enterpriseGetTicketConfig)
+	mux.HandleFunc("POST /api/enterprise/tickets/config", s.enterpriseSaveTicketConfig)
+	mux.HandleFunc("POST /api/enterprise/tasks/{id}/tickets/sync", s.enterpriseSyncTaskTickets)
+
+	// Group 4: Enterprise Identity (SAML 2.0 SSO + SCIM 2.0 Provisioning)
+	mux.HandleFunc("GET /api/enterprise/saml/config", s.enterpriseGetSAMLConfig)
+	mux.HandleFunc("POST /api/enterprise/saml/config", s.enterpriseSaveSAMLConfig)
+	mux.HandleFunc("GET /api/auth/saml/metadata", s.samlMetadata)
+	mux.HandleFunc("GET /api/auth/saml/login", s.samlLogin)
+	mux.HandleFunc("POST /api/auth/saml/acs", s.samlACS)
+	mux.HandleFunc("GET /api/enterprise/scim/config", s.enterpriseGetSCIMConfig)
+	mux.HandleFunc("POST /api/enterprise/scim/config", s.enterpriseSaveSCIMConfig)
+	mux.HandleFunc("GET /api/scim/v2/ServiceProviderConfig", s.scimServiceProviderConfig)
+	mux.HandleFunc("GET /api/scim/v2/Users", s.scimListUsers)
+	mux.HandleFunc("POST /api/scim/v2/Users", s.scimCreateUser)
+	mux.HandleFunc("PATCH /api/scim/v2/Users/{id}", s.scimPatchUser)
+	mux.HandleFunc("DELETE /api/scim/v2/Users/{id}", s.scimDeleteUser)
+	mux.HandleFunc("GET /api/scim/v2/Groups", s.scimListGroups)
+	mux.HandleFunc("POST /api/scim/v2/Groups", s.scimCreateGroup)
+	mux.HandleFunc("DELETE /api/scim/v2/Groups/{id}", s.scimDeleteGroup)
 	// Skill CRUD (filesystem)
 	mux.HandleFunc("GET /api/skills", s.fsListSkills)
 	mux.HandleFunc("POST /api/skills", s.fsCreateSkill)
