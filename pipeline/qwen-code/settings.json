@@ -106,7 +106,7 @@
         "baseUrl": "http://litellm:4000/v1",
         "envKey": "OPENAI_API_KEY",
         "generationConfig": {
-          "contextWindowSize": 131072
+          "contextWindowSize": 65536
         }
       }
     ]

@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "updated_at": "2026-12-16T02:53:24.435983+07:00",
+  "updated_at": "2026-12-16T13:33:23.916999+07:00",
   "harnesses": {
     "qwen-code": {
       "enabled": true,
