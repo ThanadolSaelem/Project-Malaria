@@ -55,3 +55,31 @@ func TestParseUserInstructionStandardAndPrioritization(t *testing.T) {
 		t.Fatalf("expected upload and admin/users prioritized first, got %v", ordered)
 	}
 }
+
+func TestParseUserInstructionNegationAndWordBoundaries(t *testing.T) {
+	// Negated thorough requests MUST NOT trigger thorough mode!
+	for _, neg := range []string{
+		"ไม่ต้องเจาะลึก ตรวจเร็วๆ https://example.com",
+		"ไม่เจาะลึก https://example.com",
+		"please do not do a thorough scan, just quick https://example.com",
+		"skip deep scan on https://example.com",
+	} {
+		p := ParseUserInstruction(neg)
+		if p.Thorough || p.Intensity != "standard" {
+			t.Errorf("negated prompt %q falsely triggered thorough: %+v", neg, p)
+		}
+	}
+
+	// Ordinary words containing substrings ("platform", "performance", "rapid", "restaurant",
+	// "environment", "profile", "associate") MUST NOT trigger unrelated focus areas!
+	for _, benign := range []string{
+		"check the platform information and performance of https://example.com",
+		"scan https://example.com, it is a rapid prototype for a restaurant, prevent leaks in the environment",
+		"check the user profile page and the associate lessons on https://example.com",
+	} {
+		p := ParseUserInstruction(benign)
+		if len(p.FocusAreas) != 0 {
+			t.Errorf("benign prompt %q falsely matched focus areas %v", benign, p.FocusAreas)
+		}
+	}
+}

@@ -417,15 +417,18 @@ func runSASTGate4IFA(_ context.Context, st *RunState) LogicOutput {
 			ToolsUsed: toolsUsed,
 		}
 	}
-	if len(ambiguous) > 15 {
-		ambiguous = ambiguous[:15]
+	totalAmbiguous := len(ambiguous)
+	truncated := 0
+	if len(ambiguous) > 40 {
+		truncated = len(ambiguous) - 40
+		ambiguous = ambiguous[:40]
 	}
 
 	var promptBuf strings.Builder
-	fmt.Fprintf(&promptBuf, "SAST IFA Triage on %d candidate(s) across %s. For EACH candidate, inspect the file path and snippet: "+
+	fmt.Fprintf(&promptBuf, "SAST IFA Triage on %d of %d candidate(s) across %s. For EACH candidate, inspect the file path and snippet: "+
 		"reject test fixtures, mock credentials, parameterized SQL, or properly sanitized sinks. "+
 		"Include ONLY genuinely vulnerable findings in confirmed_findings with exact file:line evidence.",
-		len(ambiguous), strings.Join(st.SASTLanguages, ", "))
+		len(ambiguous), totalAmbiguous, strings.Join(st.SASTLanguages, ", "))
 
 	var detailBuf strings.Builder
 	for idx, c := range ambiguous {
@@ -433,9 +436,13 @@ func runSASTGate4IFA(_ context.Context, st *RunState) LogicOutput {
 			idx+1, c.FilePath, c.Line, c.RuleID, c.CWE, c.Severity, c.Snippet)
 	}
 
+	summary := fmt.Sprintf("Queued %d ambiguous SAST candidate(s) for Single-Model AI IFA false-positive & sanitizer verification", len(ambiguous))
+	if truncated > 0 {
+		summary += fmt.Sprintf(" (%d lower-priority candidate(s) deferred beyond 40-item cap)", truncated)
+	}
 	return LogicOutput{
 		Status:          LogicNeedsAI,
-		Summary:         fmt.Sprintf("Queued %d ambiguous SAST candidate(s) for Single-Model AI IFA false-positive & sanitizer verification", len(ambiguous)),
+		Summary:         summary,
 		Detail:          detailBuf.String(),
 		Findings:        ambiguous,
 		SuggestedPrompt: promptBuf.String(),

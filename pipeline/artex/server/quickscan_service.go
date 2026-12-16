@@ -1,10 +1,14 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -221,7 +225,12 @@ func (s *Server) startQuickScan(
 		tplID = "adaptive_hunter"
 	}
 
-	// Check existing baseline assets & open findings for test_only / retest.
+	// Check existing baseline assets & open findings for test_only / retest — strictly filtered to same-origin host
+	// so assets from unrelated targets (e.g. shared PaaS domains) NEVER contaminate another task!
+	targetHost := ""
+	if pu, perr := url.Parse(targetURL); perr == nil {
+		targetHost = strings.ToLower(pu.Host)
+	}
 	var knownURLs []string
 	if s.m != nil && s.m.pg != nil {
 		rows, err := s.m.pg.Query(`
@@ -233,7 +242,13 @@ func (s *Server) startQuickScan(
 			for rows.Next() {
 				var u string
 				if rows.Scan(&u) == nil && strings.TrimSpace(u) != "" {
-					knownURLs = append(knownURLs, strings.TrimSpace(u))
+					u = strings.TrimSpace(u)
+					if targetHost != "" {
+						if pu, perr := url.Parse(u); perr != nil || !strings.EqualFold(pu.Host, targetHost) {
+							continue
+						}
+					}
+					knownURLs = append(knownURLs, u)
 				}
 			}
 			rows.Close()
@@ -646,12 +661,9 @@ func (s *Server) invokeQuickScanSingleModel(
 
 	parsedFinal := false
 	for step := 0; step < maxSteps; step++ {
-		msg, _, _, cerr := prov.Complete(ctx, llm.CompletionRequest{
-			System:    []string{"You are a concise, factual defensive security gate validator. Output strict JSON only."},
-			Messages:  messages,
-			MaxTokens: 1800,
-			Thinking:  "disabled",
-		})
+		msg, cerr := completeQuickScanJSON(ctx, prov, cfg, slot,
+			"You are a concise, factual defensive security gate validator. Output strict JSON only.",
+			messages, 1800)
 		if cerr != nil {
 			return "", 0, modelName, false, cerr
 		}
@@ -778,12 +790,9 @@ func (s *Server) invokeQuickScanWatchdog(
 			"Respond ONLY with one compact JSON object: {\"decision\":\"continue\"|\"advance\",\"reason\":\"<= 100 chars factual reason\"}",
 		string(snapJSON),
 	)
-	msg, _, _, cerr := prov.Complete(ctx, llm.CompletionRequest{
-		System:    []string{"You are a strict Quick Scan Watchdog supervisor. Output compact JSON only."},
-		Messages:  []llm.Message{llm.UserText(prompt)},
-		MaxTokens: 160,
-		Thinking:  "disabled",
-	})
+	msg, cerr := completeQuickScanJSON(ctx, prov, cfg, slot,
+		"You are a strict Quick Scan Watchdog supervisor. Output compact JSON only.",
+		[]llm.Message{llm.UserText(prompt)}, 160)
 	if cerr != nil {
 		return quickscan.WatchdogDecision{Decision: "continue", ModelUsed: modelName}, cerr
 	}
@@ -806,6 +815,83 @@ func (s *Server) invokeQuickScanWatchdog(
 	log.Printf("[quickscan-watchdog] gate=%s elapsed=%ds idle=%ds delta_prog=%d stall=%d => %s (%s)",
 		snap.GateID, snap.ElapsedSec, snap.IdleSec, snap.DeltaProgress, snap.StallChecks, dec.Decision, dec.Reason)
 	return dec, nil
+}
+
+// completeQuickScanJSON sends a compact JSON completion request, explicitly passing
+// `chat_template_kwargs: {"enable_thinking": false}` to local llama-server endpoints
+// (Qwen3/3.5 Jinja templates ignore OpenAI's `thinking` field and otherwise waste
+// their token budget inside `reasoning_content` and return empty `content`).
+func completeQuickScanJSON(
+	ctx context.Context,
+	prov llm.Provider,
+	cfg agent.Config,
+	slot *int,
+	systemPrompt string,
+	messages []llm.Message,
+	maxTokens int,
+) (llm.Message, error) {
+	if cfg.IsLocalEndpoint() && strings.TrimSpace(cfg.BaseURL) != "" {
+		oaiMsgs := make([]map[string]string, 0, len(messages)+1)
+		if strings.TrimSpace(systemPrompt) != "" {
+			oaiMsgs = append(oaiMsgs, map[string]string{"role": "system", "content": systemPrompt})
+		}
+		for _, m := range messages {
+			role := string(m.Role)
+			if role == "" {
+				role = "user"
+			}
+			oaiMsgs = append(oaiMsgs, map[string]string{"role": role, "content": m.Text()})
+		}
+		payload := map[string]any{
+			"model":       cfg.Model,
+			"messages":    oaiMsgs,
+			"max_tokens":  maxTokens,
+			"temperature": 0,
+			"chat_template_kwargs": map[string]any{
+				"enable_thinking": false,
+			},
+		}
+		if slot != nil {
+			payload["id_slot"] = *slot
+		}
+		rawBody, _ := json.Marshal(payload)
+		endpoint := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/") + "/chat/completions"
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
+		if err == nil {
+			req.Header.Set("Content-Type", "application/json")
+			if strings.TrimSpace(cfg.APIKey) != "" {
+				req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(cfg.APIKey))
+			}
+			client := &http.Client{Timeout: 60 * time.Second}
+			resp, derr := client.Do(req)
+			if derr == nil {
+				defer resp.Body.Close()
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					var parsed struct {
+						Choices []struct {
+							Message struct {
+								Content string `json:"content"`
+							} `json:"message"`
+						} `json:"choices"`
+					}
+					if json.Unmarshal(body, &parsed) == nil && len(parsed.Choices) > 0 {
+						return llm.Message{
+							Role:    llm.RoleAssistant,
+							Content: []llm.ContentBlock{{Type: llm.BlockText, Text: parsed.Choices[0].Message.Content}},
+						}, nil
+					}
+				}
+			}
+		}
+	}
+	msg, _, _, err := prov.Complete(ctx, llm.CompletionRequest{
+		System:    []string{systemPrompt},
+		Messages:  messages,
+		MaxTokens: maxTokens,
+		Thinking:  "disabled",
+	})
+	return msg, err
 }
 
 // taskHasSimilarFinding prevents duplicate finding rows when Quick Scan is re-run on the same task.

@@ -269,7 +269,7 @@ func (d *DB) VerifyAuditChain() (LedgerVerifyResult, error) {
 	_ = d.QueryRow(`SELECT COUNT(*) FROM audit_logs WHERE seq_no = 0`).Scan(&res.LegacyUnchainedCount)
 
 	rows, err := d.Query(`
-SELECT id, seq_no, actor, actor_type, category, action, result, ip, message, payload_sha256, prev_hash, entry_hash
+SELECT id, seq_no, actor, actor_type, category, action, result, ip, message, detail::text, payload_sha256, prev_hash, entry_hash
 FROM audit_logs
 WHERE seq_no > 0
 ORDER BY seq_no ASC`)
@@ -285,9 +285,9 @@ ORDER BY seq_no ASC`)
 		var (
 			id, seqNo                                                   int64
 			actor, actorType, category, action, result, ip, message     string
-			payloadSHA, prevHash, entryHash                             string
+			detailText, payloadSHA, prevHash, entryHash                 string
 		)
-		if err := rows.Scan(&id, &seqNo, &actor, &actorType, &category, &action, &result, &ip, &message, &payloadSHA, &prevHash, &entryHash); err != nil {
+		if err := rows.Scan(&id, &seqNo, &actor, &actorType, &category, &action, &result, &ip, &message, &detailText, &payloadSHA, &prevHash, &entryHash); err != nil {
 			return res, err
 		}
 		res.TotalChained++
@@ -304,6 +304,22 @@ ORDER BY seq_no ASC`)
 			res.BrokenID = id
 			res.BrokenReason = fmt.Sprintf("broken prev_hash link at seq %d", seqNo)
 			return res, nil
+		}
+		// Recompute canonical SHA-256 of the stored detail JSON so tampering with detail is always detected!
+		var detailObj map[string]any
+		if uerr := json.Unmarshal([]byte(detailText), &detailObj); uerr == nil {
+			if detailObj == nil {
+				detailObj = map[string]any{}
+			}
+			canonDetail, _ := json.Marshal(detailObj)
+			dSum := sha256.Sum256(canonDetail)
+			if hex.EncodeToString(dSum[:]) != payloadSHA {
+				res.Valid = false
+				res.BrokenSeq = seqNo
+				res.BrokenID = id
+				res.BrokenReason = fmt.Sprintf("detail payload_sha256 mismatch at seq %d (tampered detail JSON detected)", seqNo)
+				return res, nil
+			}
 		}
 		recomputed := ComputeLedgerEntryHash(seqNo, prevHash, actor, actorType, category, action, result, ip, message, payloadSHA)
 		if recomputed != entryHash {
@@ -501,20 +517,40 @@ func (d *DB) ApplyRetentionPolicy(auditDays, serverLogDays, noiseFindingDays int
 		ExecutedAt:                time.Now().UTC().Format(time.RFC3339),
 	}
 
-	_ = d.QueryRow(`SELECT COUNT(*) FROM audit_logs WHERE seq_no > 0`).Scan(&rep.ChainedAuditProtectedCount)
-	_ = d.QueryRow(`SELECT COUNT(*) FROM audit_logs WHERE seq_no = 0 AND created_at < now() - ($1 || ' days')::interval`, fmt.Sprintf("%d", auditDays)).Scan(&rep.ExpiredLegacyAuditCount)
-	_ = d.QueryRow(`SELECT COUNT(*) FROM server_logs WHERE created_at < now() - ($1 || ' days')::interval`, fmt.Sprintf("%d", serverLogDays)).Scan(&rep.ExpiredServerLogsCount)
-	_ = d.QueryRow(`SELECT COUNT(*) FROM notification_deliveries WHERE created_at < now() - ($1 || ' days')::interval`, fmt.Sprintf("%d", serverLogDays)).Scan(&rep.ExpiredNotificationCount)
-	_ = d.QueryRow(`SELECT COUNT(*) FROM finding_enrichments WHERE triage_status = 'noise' AND updated_at < now() - ($1 || ' days')::interval`, fmt.Sprintf("%d", noiseFindingDays)).Scan(&rep.ExpiredNoiseFindingsCount)
+	if err := d.QueryRow(`SELECT COUNT(*) FROM audit_logs WHERE seq_no > 0`).Scan(&rep.ChainedAuditProtectedCount); err != nil {
+		return rep, fmt.Errorf("count chained audit: %w", err)
+	}
+	if err := d.QueryRow(`SELECT COUNT(*) FROM audit_logs WHERE seq_no = 0 AND created_at < now() - ($1 || ' days')::interval`, fmt.Sprintf("%d", auditDays)).Scan(&rep.ExpiredLegacyAuditCount); err != nil {
+		return rep, fmt.Errorf("count legacy audit: %w", err)
+	}
+	if err := d.QueryRow(`SELECT COUNT(*) FROM server_logs WHERE created_at < now() - ($1 || ' days')::interval`, fmt.Sprintf("%d", serverLogDays)).Scan(&rep.ExpiredServerLogsCount); err != nil {
+		return rep, fmt.Errorf("count server logs: %w", err)
+	}
+	if err := d.QueryRow(`SELECT COUNT(*) FROM notification_deliveries WHERE created_at < now() - ($1 || ' days')::interval`, fmt.Sprintf("%d", serverLogDays)).Scan(&rep.ExpiredNotificationCount); err != nil {
+		return rep, fmt.Errorf("count notifications: %w", err)
+	}
+	// triage_status lives on `findings` (not finding_enrichments!).
+	if err := d.QueryRow(`SELECT COUNT(*) FROM findings WHERE triage_status = 'noise' AND created_at < now() - ($1 || ' days')::interval`, fmt.Sprintf("%d", noiseFindingDays)).Scan(&rep.ExpiredNoiseFindingsCount); err != nil {
+		return rep, fmt.Errorf("count noise findings: %w", err)
+	}
 
 	if dryRun {
 		return rep, nil
 	}
 
-	// Only prune legacy unchained audit rows & operational telemetry; chained ledger entries stay intact to preserve unbroken SHA-256 verification.
-	_, _ = d.Exec(`DELETE FROM audit_logs WHERE seq_no = 0 AND created_at < now() - ($1 || ' days')::interval`, fmt.Sprintf("%d", auditDays))
-	_, _ = d.Exec(`DELETE FROM server_logs WHERE created_at < now() - ($1 || ' days')::interval`, fmt.Sprintf("%d", serverLogDays))
-	_, _ = d.Exec(`DELETE FROM notification_deliveries WHERE created_at < now() - ($1 || ' days')::interval`, fmt.Sprintf("%d", serverLogDays))
+	// Only prune legacy unchained audit rows, operational telemetry, and expired noise findings; chained ledger rows stay intact.
+	if _, err := d.Exec(`DELETE FROM audit_logs WHERE seq_no = 0 AND created_at < now() - ($1 || ' days')::interval`, fmt.Sprintf("%d", auditDays)); err != nil {
+		return rep, err
+	}
+	if _, err := d.Exec(`DELETE FROM server_logs WHERE created_at < now() - ($1 || ' days')::interval`, fmt.Sprintf("%d", serverLogDays)); err != nil {
+		return rep, err
+	}
+	if _, err := d.Exec(`DELETE FROM notification_deliveries WHERE created_at < now() - ($1 || ' days')::interval`, fmt.Sprintf("%d", serverLogDays)); err != nil {
+		return rep, err
+	}
+	if _, err := d.Exec(`DELETE FROM findings WHERE triage_status = 'noise' AND created_at < now() - ($1 || ' days')::interval`, fmt.Sprintf("%d", noiseFindingDays)); err != nil {
+		return rep, err
+	}
 
 	_, _ = d.AppendLedgerEntry("retention-policy", "system", "governance", "retention.apply", "success", "127.0.0.1",
 		fmt.Sprintf("Retention applied (audit=%dd server_logs=%dd noise=%dd)", auditDays, serverLogDays, noiseFindingDays),

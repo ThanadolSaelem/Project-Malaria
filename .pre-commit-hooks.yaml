@@ -1,7 +1,7 @@
 - id: malaria-security-precommit
-  name: Project Malaria Pre-Commit Security Audit (Code-Index + AI Model/MCP + Secrets)
-  description: Runs offline Project Malaria static security checks and cryptographic ledger/DSSE verification before commit.
-  entry: bash -c 'cd pipeline/artex && go test -run "TestCodeIndex|TestModelScan|TestBinaryAudit" ./quickscan/...'
+  name: Project Malaria Local Security Audit (Code-Index + AI Model/MCP + Binary Hardening)
+  description: Scans the checked-out repository locally using malaria-verify (or go run ./cmd/malaria-verify) and blocks commits with High/Critical findings.
+  entry: bash -c 'if command -v malaria-verify >/dev/null 2>&1; then malaria-verify scan --fail-on high .; else (cd pipeline/artex && go run ./cmd/malaria-verify scan --fail-on high ../..); fi'
   language: system
   pass_filenames: false
   stages: [pre-commit]

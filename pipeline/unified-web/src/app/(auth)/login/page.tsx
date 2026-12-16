@@ -23,6 +23,7 @@ export default function LoginPage() {
   const [agreed, setAgreed] = useState(false);
   const [termsOpen, setTermsOpen] = useState(false);
   const [readToEnd, setReadToEnd] = useState(false);
+  const [samlSSO, setSamlSSO] = useState<{ enabled: boolean; login_url: string } | null>(null);
   const termsBodyRef = useRef<HTMLDivElement>(null);
 
   // Scroll to the bottom of the terms (including when everything fits without scrolling) to unlock "Agree".
@@ -41,6 +42,19 @@ export default function LoginPage() {
   }, [termsOpen]);
 
   useEffect(() => {
+    // Handle SAML 2.0 ACS browser redirect handoff (#saml_token=...)
+    if (typeof window !== "undefined" && window.location.hash.includes("saml_token=")) {
+      const params = new URLSearchParams(window.location.hash.slice(1));
+      const samlTok = params.get("saml_token");
+      const nextPath = params.get("next");
+      if (samlTok) {
+        auth.setToken(samlTok);
+        window.history.replaceState(null, "", "/login");
+        router.replace(nextPath && nextPath.startsWith("/") ? nextPath : "/function/tasks");
+        router.refresh();
+        return;
+      }
+    }
     // Already signed in — go straight to the main UI (static export has no middleware to do this redirect).
     const token = auth.getToken();
     if (token) {
@@ -51,6 +65,12 @@ export default function LoginPage() {
       router.refresh();
       return;
     }
+    fetch("/artex-api/api/auth/saml/status")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && d.enabled) setSamlSSO(d);
+      })
+      .catch(() => {});
     api
       .authStatus()
       .then(({ initialized }) => {
@@ -148,6 +168,19 @@ export default function LoginPage() {
             <Button type="submit" className="w-full" disabled={loading || !password || !agreed}>
               {loading ? "Signing in..." : "Sign in"}
             </Button>
+            {samlSSO?.enabled && (
+              <Button
+                type="button"
+                variant="outline"
+                className="w-full"
+                disabled={!agreed}
+                onClick={() => {
+                  window.location.href = samlSSO.login_url;
+                }}
+              >
+                Sign in with Enterprise SSO (SAML 2.0)
+              </Button>
+            )}
           </form>
         </div>
       </div>

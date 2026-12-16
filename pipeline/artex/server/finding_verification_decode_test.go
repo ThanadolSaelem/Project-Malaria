@@ -60,8 +60,8 @@ func decodeSnapshot(t *testing.T, respHead string, raw []byte) (*evidence.Store,
 
 func TestDecodeEvidenceBodyGzipQuoteFound(t *testing.T) {
 	raw := gzipBody(t, []byte(decodeHTML))
-	if strings.Contains(string(raw), "admin") {
-		t.Fatal("fixture is not compressed")
+	if len(raw) < 2 || raw[0] != 0x1f || raw[1] != 0x8b {
+		t.Fatal("fixture is not gzip-compressed")
 	}
 	out, truncated, err := decodeEvidenceBody(decodeGzipHead, raw, verificationReadCap)
 	if err != nil || truncated {

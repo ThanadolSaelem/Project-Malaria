@@ -476,10 +476,19 @@ func AuditDirectoryListings(ctx context.Context, st *RunState) []CandidateFindin
 	var findings []CandidateFinding
 	seen := map[string]bool{}
 	var candidates []string
+	baseHost := ""
+	if bu, berr := url.Parse(st.NormalizedBase); berr == nil {
+		baseHost = strings.ToLower(bu.Host)
+	}
 	addCand := func(u string) {
 		u = strings.TrimRight(strings.TrimSpace(u), "/")
 		if u == "" || seen[u] || MatchesExcludedPath(u, st.ExcludePaths) {
 			return
+		}
+		if baseHost != "" {
+			if pu, perr := url.Parse(u); perr != nil || !strings.EqualFold(pu.Host, baseHost) {
+				return
+			}
 		}
 		seen[u] = true
 		candidates = append(candidates, u)

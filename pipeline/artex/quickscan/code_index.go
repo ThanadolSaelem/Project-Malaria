@@ -11,14 +11,15 @@ import (
 
 // CodeSymbol represents a discovered function/method/handler in a source repository.
 type CodeSymbol struct {
-	Name      string   `json:"name"`
-	File      string   `json:"file"`
-	Line      int      `json:"line"`
-	EndLine   int      `json:"end_line"`
-	Language  string   `json:"language"`
-	Calls     []string `json:"calls,omitempty"`
-	Sinks     []string `json:"sinks,omitempty"`
-	Sanitized bool     `json:"sanitized"`
+	Name      string         `json:"name"`
+	File      string         `json:"file"`
+	Line      int            `json:"line"`
+	EndLine   int            `json:"end_line"`
+	Language  string         `json:"language"`
+	Calls     []string       `json:"calls,omitempty"`
+	Sinks     []string       `json:"sinks,omitempty"`
+	SinkLines map[string]int `json:"sink_lines,omitempty"`
+	Sanitized bool           `json:"sanitized"`
 }
 
 // CodeRoute represents an HTTP/API route handler mapped to its implementing symbol.
@@ -82,10 +83,10 @@ var (
 		Kind string
 		Re   *regexp.Regexp
 	}{
-		{"sql-injection", regexp.MustCompile(`(?i)\b(?:execute|executemany|raw|rawquery|queryraw|cursor\.execute|db\.query|db\.exec|sequelize\.query)\s*\(`)},
+		{"sql-injection", regexp.MustCompile(`(?i)\b(?:cursor\.execute|db\.query|db\.exec|sequelize\.query|queryraw|rawquery)\s*\(`)},
 		{"command-injection", regexp.MustCompile(`(?i)\b(?:os\.system|subprocess\.(?:popen|call|run|check_output)|exec\.command|child_process\.(?:exec|execsync|spawn|spawnsync)|(?:cp|proc|shell)\.(?:exec|execsync)|execsync|runtime\.getruntime\(\)\.exec|shell_exec|passthru)\s*\(`)},
-		{"path-traversal", regexp.MustCompile(`(?i)\b(?:os\.readfile|fs\.readfilesync|fs\.readfile|sendfile|open|file_get_contents)\s*\(`)},
-		{"ssrf", regexp.MustCompile(`(?i)\b(?:requests\.(?:get|post)|urllib\.request\.urlopen|http\.get|fetch|axios\.(?:get|post)|curl_exec)\s*\(`)},
+		{"path-traversal", regexp.MustCompile(`(?i)\b(?:os\.readfile|os\.open|fs\.readfilesync|fs\.readfile|sendfile|file_get_contents)\s*\(`)},
+		{"ssrf", regexp.MustCompile(`(?i)\b(?:requests\.(?:get|post)|urllib\.request\.urlopen|http\.get|axios\.(?:get|post)|curl_exec)\s*\(`)},
 		{"xss", regexp.MustCompile(`(?i)(?:innerhtml\s*=|dangerouslysetinnerhtml|document\.write\s*\(|res\.send\s*\(\s*["']<)`)},
 		{"unsafe-deserialization", regexp.MustCompile(`(?i)\b(?:pickle\.loads?|yaml\.load|unserialize|marshal\.loads|objectinputstream)\b`)},
 	}
@@ -259,12 +260,23 @@ func extractFileSymbols(rel, lang string, lines []string) []CodeSymbol {
 		if cur == nil {
 			continue
 		}
+		// Skip single-line comments so comment prose never triggers false sink matches.
+		trimLine := strings.TrimSpace(line)
+		if strings.HasPrefix(trimLine, "//") || strings.HasPrefix(trimLine, "#") || strings.HasPrefix(trimLine, "/*") || strings.HasPrefix(trimLine, "*") {
+			continue
+		}
 		if reIndexSanitizer.MatchString(line) {
 			cur.Sanitized = true
 		}
 		for _, sm := range indexSinkMatchers {
 			if sm.Re.MatchString(line) {
 				cur.Sinks = appendUnique(cur.Sinks, sm.Kind)
+				if cur.SinkLines == nil {
+					cur.SinkLines = map[string]int{}
+				}
+				if _, exists := cur.SinkLines[sm.Kind]; !exists {
+					cur.SinkLines[sm.Kind] = ln
+				}
 			}
 		}
 		for _, cm := range reCallIdent.FindAllStringSubmatch(line, 12) {
@@ -397,12 +409,16 @@ func (idx *CodeIndex) TraceRoutesToSinks(maxDepth, maxTraces int) []SinkTrace {
 						if sym.Sanitized {
 							conf = 45
 						}
+						sinkLn := sym.Line
+						if sl, ok := sym.SinkLines[sk]; ok && sl > 0 {
+							sinkLn = sl
+						}
 						traces = append(traces, SinkTrace{
 							Route:      fmt.Sprintf("%s %s", rt.Method, rt.Path),
 							CallChain:  append([]string(nil), cur.chain...),
 							SinkKind:   sk,
 							SinkFile:   sym.File,
-							SinkLine:   sym.Line,
+							SinkLine:   sinkLn,
 							Sanitized:  sym.Sanitized,
 							Confidence: conf,
 						})

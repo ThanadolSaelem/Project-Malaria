@@ -574,7 +574,11 @@ export function SecuritySuiteCard({
                   <div className="flex flex-wrap items-center justify-between gap-2 font-medium">
                     <span>{fw.name} <span className="font-mono text-[10px] text-muted-foreground">({fw.jurisdiction} · v{fw.version})</span></span>
                     <div className="flex items-center gap-1.5 font-mono text-[10px]">
-                      <Badge variant={fw.failed_controls === 0 ? "default" : "destructive"} className="text-[10px]">{fw.score_pct}% PASS</Badge>
+                      {fw.assessed === false ? (
+                        <Badge variant="outline" className="text-[10px]">NOT ASSESSED</Badge>
+                      ) : (
+                        <Badge variant={fw.failed_controls === 0 ? "default" : "destructive"} className="text-[10px]">{fw.score_pct}% PASS</Badge>
+                      )}
                       <span>pass={fw.passed_controls}</span>
                       <span>fail={fw.failed_controls}</span>
                       <span>warn={fw.warn_controls}</span>
@@ -584,8 +588,8 @@ export function SecuritySuiteCard({
                     {fw.controls.map((c) => (
                       <div key={c.control_id} className="flex items-center justify-between gap-2 rounded bg-background px-2 py-1 text-[11px]">
                         <span className="truncate font-mono">{c.control_id} · {c.title}</span>
-                        <Badge variant={c.status === "pass" ? "outline" : c.status === "warn" ? "secondary" : "destructive"} className="font-mono text-[9px] uppercase">
-                          {c.status}
+                        <Badge variant={c.status === "pass" ? "outline" : c.status === "fail" ? "destructive" : "secondary"} className="font-mono text-[9px] uppercase">
+                          {c.status.replace("_", " ")}
                         </Badge>
                       </div>
                     ))}
@@ -1032,7 +1036,7 @@ export function SecuritySuiteCard({
 
               <div className="grid gap-1.5 rounded-md border p-2.5">
                 <div className="flex items-center justify-between font-medium">
-                  <span className="flex items-center gap-1.5"><ServerIcon className="size-3.5" /> HA Multi-Replica Postgres Lease</span>
+                  <span className="flex items-center gap-1.5"><ServerIcon className="size-3.5" /> SIEM Worker Leader Lease (Postgres)</span>
                   {haStatus && (
                     <Badge variant={haStatus.is_leader ? "default" : "secondary"} className="font-mono text-[10px]">
                       {haStatus.is_leader ? "ACTIVE LEADER" : "REPLICA"} · {haStatus.replica_count} node(s)
@@ -1042,6 +1046,7 @@ export function SecuritySuiteCard({
                 {haStatus && (
                   <div className="grid gap-1 font-mono text-[10px] text-muted-foreground">
                     <div>this_node={haStatus.this_node_id}</div>
+                    {haStatus.single_instance_note && <div className="font-sans text-[10px]">{haStatus.single_instance_note}</div>}
                     {haStatus.nodes.slice(0, 3).map((n) => (
                       <div key={n.node_id} className="flex items-center gap-1.5">
                         {n.is_leader ? <CheckCircle2Icon className="size-3 text-foreground" /> : <CircleAlertIcon className="size-3" />}

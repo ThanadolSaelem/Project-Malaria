@@ -1,44 +1,45 @@
 name: "Project Malaria Security Scan"
-description: "Run Project Malaria SAST, Code-Index Taint/Variant, AI Model/MCP Supply-Chain, Binary Hardening, and SARIF 2.1.0 / DSSE Evidence Export in CI"
+description: "Run Project Malaria local offline scanner (Code-Index Taint, AI Model/MCP Supply-Chain, Binary/Firmware Hardening) on the runner workspace and optionally upload/export SARIF 2.1.0 & DSSE via ARTEX"
 inputs:
-  artex_url:
-    description: "Base URL of Project Malaria ARTEX API (e.g. https://malaria.internal:8787)"
-    required: true
-  artex_token:
-    description: "Bearer JWT token for ARTEX API"
-    required: true
-  task_id:
-    description: "Existing Malaria assessment task ID"
-    required: true
-  source_path:
-    description: "Repository path accessible to ARTEX (or workspace path)"
+  target_dir:
+    description: "Directory inside the GitHub runner workspace to scan locally"
     required: false
     default: "."
-  fail_on_findings:
-    description: "Exit non-zero if new findings exceed threshold"
+  fail_on_severity:
+    description: "Fail the CI job if findings >= severity (critical|high|medium|low|none)"
     required: false
-    default: "false"
+    default: "high"
+  artex_url:
+    description: "Optional Project Malaria ARTEX API base URL for SARIF/DSSE export"
+    required: false
+    default: ""
+  artex_token:
+    description: "Optional Bearer JWT token for ARTEX API"
+    required: false
+    default: ""
+  task_id:
+    description: "Optional ARTEX task ID for remote SARIF/DSSE export"
+    required: false
+    default: ""
 outputs:
   sarif_path:
-    description: "Path to downloaded SARIF 2.1.0 report"
+    description: "Path to exported SARIF 2.1.0 report (when ARTEX API inputs are configured)"
     value: ${{ steps.export.outputs.sarif_path }}
 runs:
   using: "composite"
   steps:
-    - name: Run Code-Index & AI Model/MCP Scan
+    - name: Run Project Malaria Local Workspace Scan
       shell: bash
       run: |
         set -euo pipefail
-        curl -fsSL -X POST "${{ inputs.artex_url }}/api/enterprise/tasks/${{ inputs.task_id }}/code-index" \
-          -H "Authorization: Bearer ${{ inputs.artex_token }}" \
-          -H "Content-Type: application/json" \
-          -d "{\"source_path\":\"${{ inputs.source_path }}\",\"persist_findings\":true}" > malaria_code_index.json
-        curl -fsSL -X POST "${{ inputs.artex_url }}/api/enterprise/tasks/${{ inputs.task_id }}/modelscan" \
-          -H "Authorization: Bearer ${{ inputs.artex_token }}" \
-          -H "Content-Type: application/json" \
-          -d "{\"target_path\":\"${{ inputs.source_path }}\",\"persist_findings\":true}" > malaria_modelscan.json
-    - name: Export SARIF 2.1.0 & DSSE Evidence Bundle
+        if command -v malaria-verify >/dev/null 2>&1; then
+          malaria-verify scan --fail-on "${{ inputs.fail_on_severity }}" "${{ inputs.target_dir }}"
+        else
+          (cd "${{ github.action_path }}/../../../pipeline/artex" && go run ./cmd/malaria-verify scan --fail-on "${{ inputs.fail_on_severity }}" "${{ github.workspace }}/${{ inputs.target_dir }}")
+        fi
+    - name: Optional ARTEX SARIF 2.1.0 & DSSE Attestation Export
       id: export
+      if: ${{ inputs.artex_url != '' && inputs.artex_token != '' && inputs.task_id != '' }}
       shell: bash
       run: |
         set -euo pipefail

@@ -37,13 +37,22 @@ func severityRank(s string) int {
 // Evaluates active task findings against every control in the chosen Ed25519-signed Framework Pack(s)
 // to produce a concrete Control Pass/Fail Compliance Matrix.
 func (s *Server) enterpriseTaskComplianceReport(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "report:read") {
 		return
 	}
 	tid := parsePathTaskID(r)
 	if tid <= 0 {
 		writeErr(w, 400, "invalid task id")
 		return
+	}
+
+	// Determine whether this task has actually been assessed (prevents false 100% PASS on unscanned tasks).
+	assessed := false
+	var assetCnt, gateCompletedCnt int
+	_ = s.m.pg.QueryRow(`SELECT COUNT(*) FROM task_asset_links WHERE task_id=$1`, tid).Scan(&assetCnt)
+	_ = s.m.pg.QueryRow(`SELECT COALESCE(jsonb_array_length(gate_results_json), 0) FROM task_scan_profiles WHERE task_id=$1`, tid).Scan(&gateCompletedCnt)
+	if assetCnt > 0 || gateCompletedCnt > 0 {
+		assessed = true
 	}
 	packs, err := s.m.pg.ListFrameworkPacks()
 	if err != nil {
@@ -60,6 +69,9 @@ func (s *Server) enterpriseTaskComplianceReport(w http.ResponseWriter, r *http.R
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
+	}
+	if len(findings) > 0 {
+		assessed = true
 	}
 	suppressions, _ := s.m.pg.ListTaskSuppressions(tid)
 	activeSupRules := map[string]bool{}
@@ -125,17 +137,19 @@ func (s *Server) enterpriseTaskComplianceReport(w http.ResponseWriter, r *http.R
 		MatchedTitles   []string `json:"matched_titles"`
 	}
 	type packReport struct {
-		PackID         string        `json:"pack_id"`
-		Name           string        `json:"name"`
-		Version        string        `json:"version"`
-		Jurisdiction   string        `json:"jurisdiction"`
-		SignedBy       string        `json:"signed_by"`
-		TotalControls  int           `json:"total_controls"`
-		PassedControls int           `json:"passed_controls"`
-		FailedControls int           `json:"failed_controls"`
-		WarnControls   int           `json:"warn_controls"`
-		ScorePct       int           `json:"score_pct"`
-		Controls       []controlEval `json:"controls"`
+		PackID              string        `json:"pack_id"`
+		Name                string        `json:"name"`
+		Version             string        `json:"version"`
+		Jurisdiction        string        `json:"jurisdiction"`
+		SignedBy            string        `json:"signed_by"`
+		Assessed            bool          `json:"assessed"`
+		TotalControls       int           `json:"total_controls"`
+		PassedControls      int           `json:"passed_controls"`
+		FailedControls      int           `json:"failed_controls"`
+		WarnControls        int           `json:"warn_controls"`
+		NotAssessedControls int           `json:"not_assessed_controls"`
+		ScorePct            int           `json:"score_pct"`
+		Controls            []controlEval `json:"controls"`
 	}
 
 	reports := []packReport{}
@@ -149,9 +163,23 @@ func (s *Server) enterpriseTaskComplianceReport(w http.ResponseWriter, r *http.R
 			Version:       p.Version,
 			Jurisdiction:  p.Jurisdiction,
 			SignedBy:      p.SignedBy,
+			Assessed:      assessed,
 			TotalControls: len(p.Controls),
 		}
 		for _, c := range p.Controls {
+			if !assessed {
+				pr.NotAssessedControls++
+				pr.Controls = append(pr.Controls, controlEval{
+					ControlID:       c.ControlID,
+					Title:           c.Title,
+					Description:     c.Description,
+					Status:          "not_assessed",
+					SeverityMin:     c.SeverityMin,
+					MatchedFindings: []int64{},
+					MatchedTitles:   []string{},
+				})
+				continue
+			}
 			minRank := severityRank(c.SeverityMin)
 			if minRank == 0 {
 				minRank = 2 // default medium
@@ -208,7 +236,9 @@ func (s *Server) enterpriseTaskComplianceReport(w http.ResponseWriter, r *http.R
 				MatchedTitles:   matchedTitles,
 			})
 		}
-		if pr.TotalControls > 0 {
+		if !assessed {
+			pr.ScorePct = 0
+		} else if pr.TotalControls > 0 {
 			pr.ScorePct = (pr.PassedControls * 100) / pr.TotalControls
 		} else {
 			pr.ScorePct = 100
@@ -219,6 +249,7 @@ func (s *Server) enterpriseTaskComplianceReport(w http.ResponseWriter, r *http.R
 	resp := map[string]any{
 		"ok":               true,
 		"task_id":          tid,
+		"assessed":         assessed,
 		"active_findings":  len(active),
 		"evaluated_at":     time.Now().UTC().Format(time.RFC3339),
 		"framework_matrix": reports,
@@ -236,7 +267,7 @@ func (s *Server) enterpriseTaskComplianceReport(w http.ResponseWriter, r *http.R
 // POST /api/enterprise/tasks/{id}/import/sarif
 // Imports external SARIF 2.1.0 scan results (CodeQL, Semgrep, Trivy, Bandit, Grype, etc.) into the task.
 func (s *Server) enterpriseImportTaskSARIF(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "finding:write") {
 		return
 	}
 	tid := parsePathTaskID(r)
@@ -358,7 +389,7 @@ func (s *Server) enterpriseImportTaskSARIF(w http.ResponseWriter, r *http.Reques
 // POST /api/enterprise/tasks/{id}/import/sbom
 // Imports CycloneDX (1.4/1.5) or SPDX (2.3) JSON SBOMs, recording component counts and embedded vulnerabilities.
 func (s *Server) enterpriseImportTaskSBOM(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "finding:write") {
 		return
 	}
 	tid := parsePathTaskID(r)
@@ -448,7 +479,7 @@ func (s *Server) enterpriseImportTaskSBOM(w http.ResponseWriter, r *http.Request
 // GET /api/enterprise/tasks/{id}/export/spdx?source_path=...
 // Exports a valid SPDX 2.3 JSON SBOM document.
 func (s *Server) enterpriseExportTaskSPDX(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "report:read") {
 		return
 	}
 	tid := parsePathTaskID(r)
@@ -457,6 +488,14 @@ func (s *Server) enterpriseExportTaskSPDX(w http.ResponseWriter, r *http.Request
 		return
 	}
 	sourcePath := strings.TrimSpace(r.URL.Query().Get("source_path"))
+	if sourcePath != "" {
+		confined, cerr := confineEnterprisePath(sourcePath)
+		if cerr != nil {
+			writeErr(w, 403, cerr.Error())
+			return
+		}
+		sourcePath = confined
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	packages := []map[string]any{{

@@ -201,7 +201,7 @@ func BuildRFC3161TimeStampReq(imprint [32]byte) ([]byte, error) {
 
 // GET /api/enterprise/audit-ledger/verify
 func (s *Server) enterpriseVerifyAuditLedger(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "audit:read") {
 		return
 	}
 	res, err := s.m.pg.VerifyAuditChain()
@@ -223,7 +223,7 @@ func (s *Server) enterpriseVerifyAuditLedger(w http.ResponseWriter, r *http.Requ
 
 // POST /api/enterprise/audit-ledger/anchor
 func (s *Server) enterpriseAnchorAuditLedger(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "config:write") {
 		return
 	}
 	var req struct {
@@ -315,7 +315,7 @@ func (s *Server) enterpriseAnchorAuditLedger(w http.ResponseWriter, r *http.Requ
 
 // GET /api/enterprise/audit-ledger/export?format=ndjson|cef|syslog&limit=500
 func (s *Server) enterpriseExportAuditLedger(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "audit:read") {
 		return
 	}
 	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
@@ -353,7 +353,7 @@ func (s *Server) enterpriseExportAuditLedger(w http.ResponseWriter, r *http.Requ
 
 // POST /api/enterprise/retention/apply
 func (s *Server) enterpriseApplyRetention(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "config:write") {
 		return
 	}
 	var req struct {
@@ -378,7 +378,7 @@ func (s *Server) enterpriseApplyRetention(w http.ResponseWriter, r *http.Request
 
 // POST /api/enterprise/tasks/{id}/evidence/sign
 func (s *Server) enterpriseSignTaskEvidence(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "report:write") {
 		return
 	}
 	tid := parsePathTaskID(r)
@@ -450,6 +450,9 @@ func (s *Server) enterpriseSignTaskEvidence(w http.ResponseWriter, r *http.Reque
 
 // POST /api/enterprise/evidence/verify
 func (s *Server) enterpriseVerifyDSSE(w http.ResponseWriter, r *http.Request) {
+	if !s.requirePerm(w, r, "audit:read") {
+		return
+	}
 	var req struct {
 		Envelope  DSSEEnvelope `json:"envelope"`
 		PubKeyHex string       `json:"pubkey_hex"`
@@ -483,7 +486,7 @@ const siemSettingKey = "enterprise_siem_config_v1"
 
 // GET /api/enterprise/siem/config
 func (s *Server) enterpriseGetSIEMConfig(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "config:read") {
 		return
 	}
 	var cfg SIEMConfig
@@ -503,7 +506,7 @@ func (s *Server) enterpriseGetSIEMConfig(w http.ResponseWriter, r *http.Request)
 
 // POST /api/enterprise/siem/config
 func (s *Server) enterpriseSaveSIEMConfig(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "config:write") {
 		return
 	}
 	var req SIEMConfig
@@ -536,7 +539,7 @@ func (s *Server) enterpriseSaveSIEMConfig(w http.ResponseWriter, r *http.Request
 
 // POST /api/enterprise/siem/push
 func (s *Server) enterprisePushSIEM(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "config:write") {
 		return
 	}
 	var req struct {
@@ -656,7 +659,7 @@ func (s *Server) enterprisePushSIEM(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/enterprise/tasks/{id}/export/sarif
 func (s *Server) enterpriseExportTaskSARIF(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "report:read") {
 		return
 	}
 	tid := parsePathTaskID(r)
@@ -784,7 +787,7 @@ func extractLocationFromEvidence(ev string) string {
 
 // GET /api/enterprise/tasks/{id}/export/sbom?source_path=...
 func (s *Server) enterpriseExportTaskSBOM(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "report:read") {
 		return
 	}
 	tid := parsePathTaskID(r)
@@ -793,6 +796,14 @@ func (s *Server) enterpriseExportTaskSBOM(w http.ResponseWriter, r *http.Request
 		return
 	}
 	sourcePath := strings.TrimSpace(r.URL.Query().Get("source_path"))
+	if sourcePath != "" {
+		confined, cerr := confineEnterprisePath(sourcePath)
+		if cerr != nil {
+			writeErr(w, 403, cerr.Error())
+			return
+		}
+		sourcePath = confined
+	}
 	findings, _, err := s.m.pg.ListFindingsPage(db.FindingFilter{TaskID: strconv.FormatInt(tid, 10)}, 1, 500)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -881,7 +892,7 @@ func (s *Server) enterpriseExportTaskSBOM(w http.ResponseWriter, r *http.Request
 
 // GET /api/enterprise/framework-packs
 func (s *Server) enterpriseListFrameworkPacks(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "report:read") {
 		return
 	}
 	packs, err := s.m.pg.ListFrameworkPacks()
@@ -953,7 +964,7 @@ func (s *Server) seedBuiltinFrameworkPacks() {
 
 // POST /api/enterprise/framework-packs
 func (s *Server) enterpriseSaveFrameworkPack(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "config:write") {
 		return
 	}
 	var req db.CustomFrameworkPack
@@ -1009,7 +1020,7 @@ func (s *Server) enterpriseSaveFrameworkPack(w http.ResponseWriter, r *http.Requ
 
 // POST /api/enterprise/tasks/{id}/code-index
 func (s *Server) enterpriseRunCodeIndex(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "task:write") {
 		return
 	}
 	tid := parsePathTaskID(r)
@@ -1028,9 +1039,9 @@ func (s *Server) enterpriseRunCodeIndex(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 400, err.Error())
 		return
 	}
-	src := strings.TrimSpace(req.SourcePath)
-	if src == "" {
-		writeErr(w, 400, "source_path is required")
+	src, cerr := confineEnterprisePath(req.SourcePath)
+	if cerr != nil {
+		writeErr(w, 403, cerr.Error())
 		return
 	}
 	idx := quickscan.BuildCodeIndex(src, nil)
@@ -1062,7 +1073,7 @@ func (s *Server) enterpriseRunCodeIndex(w http.ResponseWriter, r *http.Request) 
 
 // POST /api/enterprise/tasks/{id}/modelscan
 func (s *Server) enterpriseRunModelScan(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "task:write") {
 		return
 	}
 	tid := parsePathTaskID(r)
@@ -1078,9 +1089,9 @@ func (s *Server) enterpriseRunModelScan(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 400, err.Error())
 		return
 	}
-	target := strings.TrimSpace(req.TargetPath)
-	if target == "" {
-		writeErr(w, 400, "target_path is required")
+	target, cerr := confineEnterprisePath(req.TargetPath)
+	if cerr != nil {
+		writeErr(w, 403, cerr.Error())
 		return
 	}
 	rep := quickscan.ScanAIModelAndAgentSupplyChain(target)
@@ -1100,7 +1111,7 @@ func (s *Server) enterpriseRunModelScan(w http.ResponseWriter, r *http.Request) 
 
 // POST /api/enterprise/tasks/{id}/binary-audit
 func (s *Server) enterpriseRunBinaryAudit(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "task:write") {
 		return
 	}
 	tid := parsePathTaskID(r)
@@ -1116,9 +1127,9 @@ func (s *Server) enterpriseRunBinaryAudit(w http.ResponseWriter, r *http.Request
 		writeErr(w, 400, err.Error())
 		return
 	}
-	target := strings.TrimSpace(req.TargetPath)
-	if target == "" {
-		writeErr(w, 400, "target_path is required")
+	target, cerr := confineEnterprisePath(req.TargetPath)
+	if cerr != nil {
+		writeErr(w, 403, cerr.Error())
 		return
 	}
 	rep := quickscan.AuditBinaryOrFirmware(target)
@@ -1176,25 +1187,14 @@ func (s *Server) persistCandidateFindings(tid int64, cands []quickscan.Candidate
 // --- Pillar 6: Safe Sandbox Fix Verification Runner ---
 
 var (
-	reRedactOutputSecrets = regexp.MustCompile(`(?i)(?:(Bearer\s+)[A-Za-z0-9._-]{16,}|(sk-[A-Za-z0-9_-]{20,})|(ghp_[A-Za-z0-9]{30,})|(AKIA[0-9A-Z]{16})|((?:password|secret|token|api_key)\s*[:=]\s*["']?)[^\s"']{6,})`)
-	allowedVerifyCommands = map[string]bool{
-		"go":      true,
-		"pytest":  true,
-		"python3": true,
-		"npm":     true,
-		"npx":     true,
-		"cargo":   true,
-		"mvn":     true,
-		"gradle":  true,
-	}
+	reRedactOutputSecrets = regexp.MustCompile(`(?is)(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|Bearer\s+[A-Za-z0-9._-]{16,}|sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16}|(?:password|secret|token|api_key)\s*[:=]\s*["']?[^\s"']{6,}|[0-9a-f]{64,128})`)
 )
 
 // POST /api/enterprise/tasks/{id}/verify-fix
-// Copies source_path into an isolated temp sandbox (never mutating the original workspace or git branch),
-// optionally applies patch_diff, runs an allowlisted test command with scrubbed env & secret redaction,
-// and optionally compares before/after static findings.
+// Copies confined source_path into an isolated temp sandbox (never mutating the original workspace),
+// optionally applies patch_diff, and runs ONLY a strictly validated test subcommand (no python3 -c/eval).
 func (s *Server) enterpriseVerifyFixInSandbox(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "sandbox:exec") {
 		return
 	}
 	tid := parsePathTaskID(r)
@@ -1211,9 +1211,9 @@ func (s *Server) enterpriseVerifyFixInSandbox(w http.ResponseWriter, r *http.Req
 		writeErr(w, 400, err.Error())
 		return
 	}
-	src := strings.TrimSpace(req.SourcePath)
-	if src == "" {
-		writeErr(w, 400, "source_path is required")
+	src, cerr := confineEnterprisePath(req.SourcePath)
+	if cerr != nil {
+		writeErr(w, 403, cerr.Error())
 		return
 	}
 	info, err := os.Stat(src)
@@ -1288,20 +1288,14 @@ func (s *Server) enterpriseVerifyFixInSandbox(w http.ResponseWriter, r *http.Req
 	testOutput := ""
 	testExit := 0
 	if len(req.TestCommand) > 0 {
-		binName := filepath.Base(strings.TrimSpace(req.TestCommand[0]))
-		if !allowedVerifyCommands[binName] {
-			writeErr(w, 400, fmt.Sprintf("test command %q is not in the safe verifier allowlist (allowed: go, pytest, python3, npm, npx, cargo, mvn, gradle)", binName))
+		binName, safeArgs, verr := validateSafeVerifyCommand(req.TestCommand)
+		if verr != nil {
+			writeErr(w, 400, verr.Error())
 			return
-		}
-		for _, arg := range req.TestCommand[1:] {
-			if strings.ContainsAny(arg, ";|&`$><") {
-				writeErr(w, 400, "shell metacharacters are forbidden in test_command arguments")
-				return
-			}
 		}
 		tctx, tcancel := context.WithTimeout(r.Context(), 60*time.Second)
 		defer tcancel()
-		tcmd := exec.CommandContext(tctx, binName, req.TestCommand[1:]...)
+		tcmd := exec.CommandContext(tctx, binName, safeArgs...)
 		tcmd.Dir = sandboxDir
 		// Scrubbed minimal environment so container secrets/DB creds cannot leak into tests.
 		tcmd.Env = []string{

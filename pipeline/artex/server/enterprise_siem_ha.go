@@ -84,6 +84,9 @@ func (s *Server) drainDurableSIEMQueue() {
 	if s.m == nil || s.m.pg == nil {
 		return
 	}
+	// Auto-prune delivered queue rows older than 7 days so the table never grows unbounded.
+	_, _ = s.m.pg.Exec(`DELETE FROM siem_delivery_queue WHERE status = 'delivered' AND updated_at < now() - interval '7 days'`)
+
 	sinks, err := s.m.pg.ListSIEMSinks(false)
 	if err != nil || len(sinks) == 0 {
 		return
@@ -91,29 +94,33 @@ func (s *Server) drainDurableSIEMQueue() {
 	sinkByID := map[int64]db.SIEMSink{}
 	proof, _ := s.m.pg.VerifyAuditChain()
 
-	// 1) Auto-enqueue new chained audit entries for each enabled sink
+	// 1) Auto-enqueue new chained audit entries beyond the highest queued/acked sequence (prevents infinite re-enqueue when a sink is dead).
 	for _, sk := range sinks {
 		sinkByID[sk.ID] = sk
 		if !sk.Enabled || strings.TrimSpace(sk.URL) == "" {
 			continue
 		}
-		// Only enqueue if no pending batch already exists for this sink
-		entries, lerr := s.m.pg.ListLedgerEntriesAfterSeq(sk.LastAckedSeq, 100)
+		var pendingCnt int
+		var maxQueuedSeq int64
+		_ = s.m.pg.QueryRow(`SELECT COUNT(*) FILTER (WHERE status='pending'), COALESCE(MAX(batch_to_seq), 0) FROM siem_delivery_queue WHERE sink_id=$1`, sk.ID).Scan(&pendingCnt, &maxQueuedSeq)
+		if pendingCnt > 0 {
+			continue
+		}
+		cursor := sk.LastAckedSeq
+		if maxQueuedSeq > cursor {
+			cursor = maxQueuedSeq
+		}
+		entries, lerr := s.m.pg.ListLedgerEntriesAfterSeq(cursor, 100)
 		if lerr != nil || len(entries) == 0 {
 			continue
 		}
 		filtered := filterEntriesByCategories(entries, sk.Categories)
 		if len(filtered) == 0 {
-			// Advance ack cursor past skipped categories so we don't re-scan forever
 			_, _ = s.m.pg.Exec(`UPDATE siem_sinks SET last_acked_seq = GREATEST(last_acked_seq, $1), updated_at=now() WHERE id=$2`,
 				entries[len(entries)-1].SeqNo, sk.ID)
 			continue
 		}
-		var pendingCnt int
-		_ = s.m.pg.QueryRow(`SELECT COUNT(*) FROM siem_delivery_queue WHERE sink_id=$1 AND status='pending'`, sk.ID).Scan(&pendingCnt)
-		if pendingCnt == 0 {
-			_, _ = s.m.pg.EnqueueSIEMBatch(sk.ID, filtered[0].SeqNo, filtered[len(filtered)-1].SeqNo, proof.HeadHash, filtered)
-		}
+		_, _ = s.m.pg.EnqueueSIEMBatch(sk.ID, filtered[0].SeqNo, filtered[len(filtered)-1].SeqNo, proof.HeadHash, filtered)
 	}
 
 	// 2) Deliver due batches from persistent queue
@@ -259,7 +266,7 @@ func deliverSIEMBatch(ctx context.Context, sk db.SIEMSink, entries []db.LedgerEn
 
 // GET /api/enterprise/siem/sinks
 func (s *Server) enterpriseListSIEMSinks(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "config:read") {
 		return
 	}
 	sinks, err := s.m.pg.ListSIEMSinks(true)
@@ -272,7 +279,7 @@ func (s *Server) enterpriseListSIEMSinks(w http.ResponseWriter, r *http.Request)
 
 // POST /api/enterprise/siem/sinks
 func (s *Server) enterpriseSaveSIEMSink(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "config:write") {
 		return
 	}
 	var req db.SIEMSink
@@ -299,7 +306,7 @@ func (s *Server) enterpriseSaveSIEMSink(w http.ResponseWriter, r *http.Request) 
 
 // DELETE /api/enterprise/siem/sinks/{id}
 func (s *Server) enterpriseDeleteSIEMSink(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "config:write") {
 		return
 	}
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
@@ -316,7 +323,7 @@ func (s *Server) enterpriseDeleteSIEMSink(w http.ResponseWriter, r *http.Request
 
 // POST /api/enterprise/siem/backfill
 func (s *Server) enterpriseBackfillSIEM(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "config:write") {
 		return
 	}
 	var req struct {
@@ -366,7 +373,7 @@ func (s *Server) enterpriseBackfillSIEM(w http.ResponseWriter, r *http.Request) 
 
 // GET /api/enterprise/siem/health
 func (s *Server) enterpriseSIEMHealth(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "audit:read") {
 		return
 	}
 	sinks, _ := s.m.pg.ListSIEMSinks(true)
@@ -419,7 +426,7 @@ func (s *Server) enterpriseSIEMHealth(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/enterprise/ha/status
 func (s *Server) enterpriseHAStatus(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "config:read") {
 		return
 	}
 	nodeID, host := initHANodeIdentity()
@@ -440,11 +447,13 @@ func (s *Server) enterpriseHAStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, map[string]any{
-		"ok":           true,
-		"this_node_id": nodeID,
-		"is_leader":    isLeader,
-		"leader_node":  leaderNode,
-		"replica_count": len(nodes),
-		"nodes":        nodes,
+		"ok":                   true,
+		"this_node_id":         nodeID,
+		"is_leader":            isLeader,
+		"leader_node":          leaderNode,
+		"replica_count":        len(nodes),
+		"coordination_scope":   "siem_background_worker_only",
+		"single_instance_note": "Postgres leader lease coordinates background SIEM delivery; active task engine and quick-scan runtime remain single-instance.",
+		"nodes":                nodes,
 	})
 }

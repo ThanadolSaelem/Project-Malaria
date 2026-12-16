@@ -41,6 +41,12 @@ var noTargetTools = toolSet(
 	"ask_operator",
 	// recorded traffic
 	"traffic_search", "traffic_get", "traffic_blob",
+	// Project Malaria platform & reporting tools (read/write platform state)
+	"assign_quick_scan_pipeline", "list_report_templates", "generate_task_report",
+	"search_playbook_memory", "save_playbook_memory", "sandbox_exec", "sandbox_manage",
+	"web_dedup_and_mine_js", "skeptical_judge_finding", "get_task_auth_context",
+	"search_project_knowledge", "capture_evidence_screenshot", "search_exploits_and_web",
+	"get_compliance_checklist", "update_checklist_item",
 )
 
 func toolSet(names ...string) map[string]bool {

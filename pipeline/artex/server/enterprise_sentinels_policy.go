@@ -25,7 +25,7 @@ import (
 
 // GET /api/enterprise/central-policy
 func (s *Server) enterpriseGetCentralPolicy(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "config:read") {
 		return
 	}
 	p, err := s.m.pg.GetActiveCentralPolicy()
@@ -85,7 +85,7 @@ func (s *Server) signAndSaveCentralPolicy(p db.CentralPolicy) (db.CentralPolicy,
 
 // POST /api/enterprise/central-policy
 func (s *Server) enterpriseSaveCentralPolicy(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "config:write") {
 		return
 	}
 	var req db.CentralPolicy
@@ -120,7 +120,7 @@ func (s *Server) enterpriseSaveCentralPolicy(w http.ResponseWriter, r *http.Requ
 
 // GET /api/enterprise/tasks/{id}/suppressions
 func (s *Server) enterpriseListTaskSuppressions(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "finding:read") {
 		return
 	}
 	tid := parsePathTaskID(r)
@@ -138,7 +138,7 @@ func (s *Server) enterpriseListTaskSuppressions(w http.ResponseWriter, r *http.R
 
 // POST /api/enterprise/tasks/{id}/suppressions/sync
 func (s *Server) enterpriseSyncTaskSuppressions(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "finding:write") {
 		return
 	}
 	tid := parsePathTaskID(r)
@@ -166,10 +166,15 @@ func (s *Server) enterpriseSyncTaskSuppressions(w http.ResponseWriter, r *http.R
 	entries := req.Entries
 	sourceLabel := "inline"
 	if len(entries) == 0 && strings.TrimSpace(req.RepoPath) != "" {
+		confinedRepo, cerr := confineEnterprisePath(req.RepoPath)
+		if cerr != nil {
+			writeErr(w, 403, cerr.Error())
+			return
+		}
 		candidates := []string{
-			filepath.Join(req.RepoPath, ".malaria-suppressions.json"),
-			filepath.Join(req.RepoPath, ".0security-suppressions.json"),
-			req.RepoPath,
+			filepath.Join(confinedRepo, ".malaria-suppressions.json"),
+			filepath.Join(confinedRepo, ".0security-suppressions.json"),
+			confinedRepo,
 		}
 		var raw []byte
 		for _, p := range candidates {
@@ -264,7 +269,7 @@ func (s *Server) enterpriseSyncTaskSuppressions(w http.ResponseWriter, r *http.R
 
 // GET /api/enterprise/sentinels
 func (s *Server) enterpriseListSentinels(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "config:read") {
 		return
 	}
 	repos, err := s.m.pg.ListSentinelRepos(true)
@@ -278,7 +283,7 @@ func (s *Server) enterpriseListSentinels(w http.ResponseWriter, r *http.Request)
 
 // POST /api/enterprise/sentinels
 func (s *Server) enterpriseSaveSentinel(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "config:write") {
 		return
 	}
 	var req db.SentinelRepo
@@ -290,6 +295,16 @@ func (s *Server) enterpriseSaveSentinel(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 400, "sentinel name is required")
 		return
 	}
+	if strings.TrimSpace(req.LocalPath) != "" {
+		confined, cerr := confineEnterprisePath(req.LocalPath)
+		if cerr != nil {
+			writeErr(w, 403, cerr.Error())
+			return
+		}
+		req.LocalPath = confined
+	}
+	// Auto-fix PR opening is not implemented; force false so stored config stays honest.
+	req.AutoFixPR = false
 	saved, err := s.m.pg.SaveSentinelRepo(req)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -306,7 +321,7 @@ func (s *Server) enterpriseSaveSentinel(w http.ResponseWriter, r *http.Request) 
 
 // DELETE /api/enterprise/sentinels/{id}
 func (s *Server) enterpriseDeleteSentinel(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "config:write") {
 		return
 	}
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
@@ -389,6 +404,10 @@ func (s *Server) enterpriseSentinelWebhook(w http.ResponseWriter, r *http.Reques
 		Number      any      `json:"number"`
 		After       string   `json:"after"`
 		Changed     []string `json:"changed_files"`
+		Commits     []struct {
+			Added    []string `json:"added"`
+			Modified []string `json:"modified"`
+		} `json:"commits"`
 		PullRequest struct {
 			Number int `json:"number"`
 			Head   struct {
@@ -397,6 +416,20 @@ func (s *Server) enterpriseSentinelWebhook(w http.ResponseWriter, r *http.Reques
 		} `json:"pull_request"`
 	}
 	_ = json.Unmarshal(body, &payload)
+
+	changed := append([]string(nil), payload.Changed...)
+	seenCh := map[string]bool{}
+	for _, f := range changed {
+		seenCh[f] = true
+	}
+	for _, cm := range payload.Commits {
+		for _, f := range append(cm.Added, cm.Modified...) {
+			if f != "" && !seenCh[f] {
+				seenCh[f] = true
+				changed = append(changed, f)
+			}
+		}
+	}
 
 	prNum := ""
 	if payload.PullRequest.Number > 0 {
@@ -409,7 +442,7 @@ func (s *Server) enterpriseSentinelWebhook(w http.ResponseWriter, r *http.Reques
 		sha = payload.After
 	}
 
-	ev, err := s.executeSentinelReview(*target, "pull_request", prNum, sha, payload.Changed, r.RemoteAddr)
+	ev, err := s.executeSentinelReview(*target, "pull_request", prNum, sha, changed, r.RemoteAddr)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -419,7 +452,7 @@ func (s *Server) enterpriseSentinelWebhook(w http.ResponseWriter, r *http.Reques
 
 // POST /api/enterprise/sentinels/{id}/trigger (JWT-authenticated manual trigger from UI)
 func (s *Server) enterpriseTriggerSentinel(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "task:write") {
 		return
 	}
 	sid, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
@@ -464,28 +497,42 @@ func (s *Server) executeSentinelReview(repo db.SentinelRepo, evType, prNum, sha 
 	var notes []string
 
 	if strings.TrimSpace(repo.LocalPath) != "" {
-		if fi, err := os.Stat(repo.LocalPath); err == nil && fi.IsDir() {
-			idx := quickscan.BuildCodeIndex(repo.LocalPath, changedFiles)
-			if idx != nil {
-				for _, tr := range idx.Traces {
-					if !tr.Sanitized {
+		if confined, cerr := confineEnterprisePath(repo.LocalPath); cerr == nil {
+			if fi, err := os.Stat(confined); err == nil && fi.IsDir() {
+				// Always index the FULL repository so cross-file call-graph traces remain intact,
+				// then scope reporting to changedFiles when provided by the webhook payload.
+				changedSet := map[string]bool{}
+				for _, cf := range changedFiles {
+					changedSet[filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(cf), "./"))] = true
+				}
+				idx := quickscan.BuildCodeIndex(confined, nil)
+				if idx != nil {
+					scopedTraces := 0
+					for _, tr := range idx.Traces {
+						if tr.Sanitized {
+							continue
+						}
+						if len(changedSet) > 0 && !changedSet[filepath.ToSlash(tr.SinkFile)] {
+							continue
+						}
+						scopedTraces++
 						findingsCnt++
 						if maxSev < 3 {
 							maxSev = 3
 						}
 					}
+					notes = append(notes, fmt.Sprintf("code-index: %d files, %d traces (%d matching scope)", idx.FilesIndexed, len(idx.Traces), scopedTraces))
 				}
-				notes = append(notes, fmt.Sprintf("code-index: %d files, %d traces", idx.FilesIndexed, len(idx.Traces)))
-			}
-			ms := quickscan.ScanAIModelAndAgentSupplyChain(repo.LocalPath)
-			findingsCnt += len(ms.Findings)
-			for _, f := range ms.Findings {
-				if r := severityRank(f.Severity); r > maxSev {
-					maxSev = r
+				ms := quickscan.ScanAIModelAndAgentSupplyChain(confined)
+				findingsCnt += len(ms.Findings)
+				for _, f := range ms.Findings {
+					if r := severityRank(f.Severity); r > maxSev {
+						maxSev = r
+					}
 				}
-			}
-			if ms.ModelFiles+ms.AgentConfigs > 0 {
-				notes = append(notes, fmt.Sprintf("modelscan: %d findings", len(ms.Findings)))
+				if ms.ModelFiles+ms.AgentConfigs > 0 {
+					notes = append(notes, fmt.Sprintf("modelscan: %d findings", len(ms.Findings)))
+				}
 			}
 		}
 	}
@@ -544,7 +591,7 @@ const ticketSettingKey = "enterprise_ticket_sync_config_v1"
 
 // GET /api/enterprise/tickets/config
 func (s *Server) enterpriseGetTicketConfig(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "config:read") {
 		return
 	}
 	var cfg TicketSyncConfig
@@ -566,7 +613,7 @@ func (s *Server) enterpriseGetTicketConfig(w http.ResponseWriter, r *http.Reques
 
 // POST /api/enterprise/tickets/config
 func (s *Server) enterpriseSaveTicketConfig(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "config:write") {
 		return
 	}
 	var req TicketSyncConfig
@@ -600,7 +647,7 @@ func (s *Server) enterpriseSaveTicketConfig(w http.ResponseWriter, r *http.Reque
 
 // POST /api/enterprise/tasks/{id}/tickets/sync
 func (s *Server) enterpriseSyncTaskTickets(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if !s.requirePerm(w, r, "finding:write") {
 		return
 	}
 	tid := parsePathTaskID(r)
@@ -727,6 +774,43 @@ func pushSingleTicket(ctx context.Context, cfg TicketSyncConfig, title, desc str
 		}
 		_ = json.Unmarshal(raw, &out)
 		return fmt.Sprintf("#%d", out.Number), out.HTMLURL, nil
+
+	case "bitbucket":
+		// Bitbucket Cloud REST API 2.0 Issues endpoint (project_key = workspace/repo_slug)
+		endpoint := fmt.Sprintf("%s/2.0/repositories/%s/issues", base, strings.Trim(cfg.ProjectKey, "/"))
+		body, _ := json.Marshal(map[string]any{
+			"title":    title,
+			"kind":     "bug",
+			"priority": "major",
+			"content":  map[string]string{"raw": desc},
+		})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if cfg.Email != "" {
+			basic := base64.StdEncoding.EncodeToString([]byte(cfg.Email + ":" + cfg.Token))
+			req.Header.Set("Authorization", "Basic "+basic)
+		} else if cfg.Token != "" {
+			req.Header.Set("Authorization", "Bearer "+cfg.Token)
+		}
+		resp, derr := client.Do(req)
+		if derr != nil {
+			return "", "", derr
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
+		if resp.StatusCode >= 300 {
+			return "", "", fmt.Errorf("Bitbucket HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		}
+		var out struct {
+			ID    int `json:"id"`
+			Links struct {
+				HTML struct {
+					Href string `json:"href"`
+				} `json:"html"`
+			} `json:"links"`
+		}
+		_ = json.Unmarshal(raw, &out)
+		return fmt.Sprintf("BB-%d", out.ID), out.Links.HTML.Href, nil
 
 	default: // Jira REST API v3
 		endpoint := fmt.Sprintf("%s/rest/api/3/issue", base)

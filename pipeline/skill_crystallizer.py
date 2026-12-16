@@ -413,7 +413,7 @@ def _render_skill_markdown(tech: dict[str, Any], wins: int, source_tasks: list[i
     lines = [
         "---",
         f"name: {skill_name}",
-        f"description: {desc}",
+        f"description: {json.dumps(desc, ensure_ascii=False)}",
         "---",
         "",
         f"# {tech['title']} (`{skill_name}`)",

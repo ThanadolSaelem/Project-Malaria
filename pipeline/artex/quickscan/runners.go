@@ -681,10 +681,15 @@ func runGate2Discovery(ctx context.Context, st *RunState) LogicOutput {
 		}
 	}
 
-	// Seed any explicit same-origin paths mentioned in the operator's prompt (e.g. "เน้นตรวจ /api/upload").
+	// Probe any explicit same-origin paths mentioned in the operator's prompt BEFORE adding to KnownURLs
+	// so nonexistent paths never pollute assets (they still remain candidates for G6 access-control checks).
 	instr := st.EffectiveInstruction()
+	canaryG2 := CalibrateSoft404Canary(ctx, st)
 	for _, fp := range instr.FocusPaths {
-		addURL(st.NormalizedBase + fp)
+		probeU := st.NormalizedBase + fp
+		if r, b, rerr := st.doGet(ctx, probeU, true); rerr == nil && r != nil && r.StatusCode != http.StatusNotFound && !canaryG2.IsSoft404(r.StatusCode, r.Header.Get("Content-Type"), b) {
+			addURL(probeU)
+		}
 	}
 
 	// Run JS-aware same-origin crawl via `katana` when installed (streams live progress for AI Watchdog).

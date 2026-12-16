@@ -1512,16 +1512,18 @@ export const api = {
         version: string;
         jurisdiction: string;
         signed_by: string;
+        assessed?: boolean;
         total_controls: number;
         passed_controls: number;
         failed_controls: number;
         warn_controls: number;
+        not_assessed_controls?: number;
         score_pct: number;
         controls: {
           control_id: string;
           title: string;
           description: string;
-          status: "pass" | "fail" | "warn";
+          status: "pass" | "fail" | "warn" | "not_assessed";
           severity_min: string;
           matched_findings: number[];
           matched_titles: string[];
@@ -1622,6 +1624,8 @@ export const api = {
       is_leader: boolean;
       leader_node: string;
       replica_count: number;
+      coordination_scope?: string;
+      single_instance_note?: string;
       nodes: { node_id: string; hostname: string; is_leader: boolean; lease_until: string; last_heartbeat: string }[];
     }>("/enterprise/ha/status"),
   enterpriseGetCentralPolicy: () =>

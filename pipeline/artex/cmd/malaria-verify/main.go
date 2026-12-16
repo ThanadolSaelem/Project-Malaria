@@ -15,12 +15,14 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/quickscan"
 )
 
-// malaria-verify is a standalone offline verification CLI for Project Malaria exports:
+// malaria-verify is a standalone offline verification & local CI security CLI for Project Malaria:
 //   malaria-verify ledger <audit_ledger.ndjson>
-//   malaria-verify dsse   <attestation.json> [--pubkey <64-hex-ed25519>]
+//   malaria-verify dsse   [--pubkey <64-hex>] <attestation.json>
 //   malaria-verify anchor <receipt.json>
+//   malaria-verify scan   [--fail-on critical|high|medium|low|none] <dir-or-file>
 func main() {
 	if len(os.Args) < 3 {
 		usage()
@@ -41,6 +43,15 @@ func main() {
 		verifyDSSEFile(fs.Arg(0), *pubFlag)
 	case "anchor":
 		verifyAnchorFile(os.Args[2])
+	case "scan":
+		fs := flag.NewFlagSet("scan", flag.ExitOnError)
+		failOn := fs.String("fail-on", "high", "Fail with exit code 1 on findings >= severity (critical|high|medium|low|none)")
+		_ = fs.Parse(os.Args[2:])
+		if fs.NArg() < 1 {
+			usage()
+			os.Exit(2)
+		}
+		runLocalScan(fs.Arg(0), *failOn)
 	default:
 		usage()
 		os.Exit(2)
@@ -48,11 +59,54 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `Project Malaria Offline Cryptographic Verifier (malaria-verify)
+	fmt.Fprintln(os.Stderr, `Project Malaria Offline Verifier & Local Security Scanner CLI (malaria-verify)
 Usage:
   malaria-verify ledger <audit_ledger.ndjson>
   malaria-verify dsse   [--pubkey <hex>] <dsse_bundle.json>
-  malaria-verify anchor <anchor_receipt.json>`)
+  malaria-verify anchor <anchor_receipt.json>
+  malaria-verify scan   [--fail-on critical|high|medium|low|none] <target-dir>`)
+}
+
+func sevRank(s string) int {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "critical":
+		return 4
+	case "high":
+		return 3
+	case "medium":
+		return 2
+	case "low":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func runLocalScan(target, failOn string) {
+	idx := quickscan.BuildCodeIndex(target, nil)
+	ms := quickscan.ScanAIModelAndAgentSupplyChain(target)
+	ba := quickscan.AuditBinaryOrFirmware(target)
+
+	var all []quickscan.CandidateFinding
+	if idx != nil {
+		all = append(all, idx.ToCandidateFindings()...)
+	}
+	all = append(all, ms.Findings...)
+	all = append(all, ba.Findings...)
+
+	threshold := sevRank(failOn)
+	blocking := 0
+	for _, f := range all {
+		if threshold > 0 && sevRank(f.Severity) >= threshold {
+			blocking++
+		}
+		fmt.Printf("[%s] %s (%s)\n", strings.ToUpper(f.Severity), f.Name, f.FilePath)
+	}
+	fmt.Printf("SUMMARY: files_indexed=%d model_files=%d agent_configs=%d binaries=%d total_findings=%d blocking(>=%s)=%d\n",
+		idx.FilesIndexed, ms.ModelFiles, ms.AgentConfigs, len(ba.Binaries), len(all), failOn, blocking)
+	if blocking > 0 {
+		os.Exit(1)
+	}
 }
 
 func verifyLedgerFile(path string) {
