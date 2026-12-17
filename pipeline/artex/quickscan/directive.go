@@ -10,8 +10,9 @@ import (
 // DirectiveAssignment is the structured Quick Scan pipeline configuration produced by
 // the Quick Scan LLM from a natural-language Thai/English operator chat message.
 type DirectiveAssignment struct {
-	ScanKind     string            `json:"scan_kind"`               // dast | sast
-	Operation    string            `json:"operation"`               // full | explore_only | test_only | retest | retry_failed | sast
+	ShouldStartScan *bool             `json:"should_start_scan,omitempty"` // false = chat/quick-check only, do NOT spawn task
+	ScanKind        string            `json:"scan_kind"`                   // dast | sast
+	Operation       string            `json:"operation"`                   // full | explore_only | test_only | retest | retry_failed | sast
 	TargetURL    string            `json:"target_url,omitempty"`    // primary DAST target URL/IP/domain
 	ExtraURLs    []string          `json:"extra_urls,omitempty"`    // extra seed URLs mentioned by operator
 	SourcePath   string            `json:"source_path,omitempty"`   // local folder or git repo URL for SAST
@@ -35,8 +36,9 @@ func BuildDirectiveParserPrompt(userMsg, workspacePath string, fallbackTargets [
 			"Pre-extracted candidate targets (if any): %v\n"+
 			"Default template: %q | Default operation: %q\n\n"+
 			"Respond ONLY with ONE compact JSON object (no markdown fences, no commentary):\n"+
-			`{"scan_kind":"dast|sast","operation":"full|explore_only|test_only|retest|retry_failed|sast","target_url":"","extra_urls":[],"source_path":"","template_id":"","quick_gates":[],"exclude_paths":[],"auth_headers":{},"proxy_url":"","rate_limit_rps":0,"notes":""}`+"\n\n"+
+			`{"should_start_scan":true|false,"scan_kind":"dast|sast","operation":"full|explore_only|test_only|retest|retry_failed|sast","target_url":"","extra_urls":[],"source_path":"","template_id":"","quick_gates":[],"exclude_paths":[],"auth_headers":{},"proxy_url":"","rate_limit_rps":0,"notes":""}`+"\n\n"+
 			"STRICT GROUNDING RULES:\n"+
+			"0. Set should_start_scan=false if the operator is ONLY chatting, asking a question, or requesting a quick lightweight read-only check (e.g. checking HTTP headers, SSL cert, DNS, robots.txt, or \"แปปเดียว\" / \"เช็ค header\") rather than launching a full security scan or creating a Mission Task.\n"+
 			"1. NEVER invent URLs, IPs, tokens, cookies, paths, or proxies that are NOT explicitly present in the operator message, attached workspace path, or candidate targets.\n"+
 			"2. Choose scan_kind=\"sast\" and operation=\"sast\" ONLY if the operator asks to audit source code/repo/folder (or attached workspace has code and no web URL is given).\n"+
 			"3. Extract exclude_paths ONLY if the operator explicitly says to skip/exclude paths (e.g. \"ห้ามแตะ /logout\", \"exclude /admin/delete\").\n"+
@@ -121,11 +123,12 @@ func GroundDirectiveAssignment(in DirectiveAssignment, userMsg, workspacePath st
 	}
 
 	out := DirectiveAssignment{
-		ScanKind:   strings.ToLower(strings.TrimSpace(in.ScanKind)),
-		Operation:  strings.ToLower(strings.TrimSpace(in.Operation)),
-		TemplateID: strings.ToLower(strings.TrimSpace(in.TemplateID)),
-		Notes:      strings.TrimSpace(in.Notes),
-		ModelUsed:  strings.TrimSpace(in.ModelUsed),
+		ShouldStartScan: in.ShouldStartScan,
+		ScanKind:        strings.ToLower(strings.TrimSpace(in.ScanKind)),
+		Operation:       strings.ToLower(strings.TrimSpace(in.Operation)),
+		TemplateID:      strings.ToLower(strings.TrimSpace(in.TemplateID)),
+		Notes:           strings.TrimSpace(in.Notes),
+		ModelUsed:       strings.TrimSpace(in.ModelUsed),
 	}
 
 	// Ground TargetURL & ExtraURLs

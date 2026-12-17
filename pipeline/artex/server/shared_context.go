@@ -21,7 +21,7 @@ type sharedWorkspaceContext struct {
 	WorkspacePath        string   `json:"workspace_path,omitempty"`
 	BundleID             int64    `json:"bundle_id,omitempty"`
 	ScanMode             string   `json:"scan_mode,omitempty"`
-	ScanEngine           string   `json:"scan_engine,omitempty"` // deep | quick
+	ScanEngine           string   `json:"scan_engine,omitempty"` // chat | quick | deep
 	QuickGates           []string `json:"quick_gates,omitempty"`
 	ComplianceTemplate   string   `json:"compliance_template,omitempty"`
 	ComplianceCategories []string `json:"compliance_categories,omitempty"`
@@ -105,7 +105,7 @@ func (s *Server) saveSharedContext(state sharedWorkspaceContext) error {
 			state.ScanEngine = "deep"
 		}
 	}
-	if state.ScanEngine != "quick" {
+	if state.ScanEngine != "quick" && state.ScanEngine != "chat" {
 		state.ScanEngine = "deep"
 	}
 	if len(state.QuickGates) == 0 && len(prev.QuickGates) > 0 && state.Source != "quick_gates_policy" {
@@ -347,7 +347,7 @@ func (s *Server) buildSharedContextResponse() sharedContextResponse {
 		tplName = "adaptive_hunter"
 	}
 	engName := strings.ToLower(strings.TrimSpace(state.ScanEngine))
-	if engName != "quick" {
+	if engName != "quick" && engName != "chat" {
 		engName = "deep"
 	}
 	resp := sharedContextResponse{

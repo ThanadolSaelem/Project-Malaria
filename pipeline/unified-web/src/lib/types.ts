@@ -861,7 +861,7 @@ export interface SharedContextResponse {
   workspace_path?: string;
   bundle_id?: number;
   scan_mode?: string;
-  scan_engine?: "deep" | "quick" | string;
+  scan_engine?: "chat" | "quick" | "deep" | string;
   quick_gates?: string[];
   compliance_template?: string;
   compliance_categories?: string[];

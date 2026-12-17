@@ -20,6 +20,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/mcphttp"
+	"github.com/Autumn-27/artex/quickscan"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -417,6 +418,7 @@ type targetAssessmentParams struct {
 	ConversationAgent  string
 	WorkspacePath      string
 	LLMProfileID       int64
+	ScanEngineOverride string
 }
 
 type targetAssessmentResult struct {
@@ -756,11 +758,15 @@ func (s *Server) runTargetAssessment(ctx context.Context, params targetAssessmen
 			}
 		}
 		scNow := s.loadSharedContext()
+		effectiveEngine := strings.ToLower(strings.TrimSpace(params.ScanEngineOverride))
+		if effectiveEngine == "" {
+			effectiveEngine = strings.ToLower(strings.TrimSpace(scNow.ScanEngine))
+		}
 		if params.PauseArtexTask {
 			s.seed(t, desc+" "+goal)
 			s.engine.Pause(t.ID, agent.AbortPausedByUser)
 			_ = s.m.ApplyTaskPause(t.ID)
-		} else if scNow.ScanEngine == "quick" && artexTaskID > 0 {
+		} else if effectiveEngine == "quick" && artexTaskID > 0 {
 			// Respect Quick Scan mode selected in /chat: keep Deep Scan workers paused
 			// and launch the deterministic Gate Pipeline + Single-Model Quick Scan orchestrator.
 			s.seed(t, desc+" "+goal)
@@ -892,6 +898,10 @@ func firstWorkspacePathFromAttachments(atts []chatAttachment) string {
 // attached files / shared /workspace folders — so the operator never has to manually
 // instruct the model to "create task".
 func (s *Server) ensureAutoPipeline(ctx context.Context, prompt, workspacePath string, convID int64, agentKey string, atts []chatAttachment, allowPromptOnly bool) (*autoPipelineResult, error) {
+	return s.ensureAutoPipelineWithEngine(ctx, prompt, workspacePath, convID, agentKey, atts, allowPromptOnly, "")
+}
+
+func (s *Server) ensureAutoPipelineWithEngine(ctx context.Context, prompt, workspacePath string, convID int64, agentKey string, atts []chatAttachment, allowPromptOnly bool, engineOverride string) (*autoPipelineResult, error) {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return nil, fmt.Errorf("server unavailable")
 	}
@@ -927,6 +937,7 @@ func (s *Server) ensureAutoPipeline(ctx context.Context, prompt, workspacePath s
 			ConversationID:     convID,
 			ConversationAgent:  agentKey,
 			WorkspacePath:      wsPath,
+			ScanEngineOverride: engineOverride,
 		})
 		if err != nil {
 			return nil, err
@@ -1046,12 +1057,31 @@ func (s *Server) ensureAutoPipeline(ctx context.Context, prompt, workspacePath s
 	}, nil
 }
 
+// chatOnlyIntentGuard returns a system prompt block injected when the fail-safe
+// intent gate decides a chat turn is conversational or a quick read-only check.
+func chatOnlyIntentGuard(intent quickscan.ChatScanIntent, activeMode string) string {
+	modeLabel := strings.TrimSpace(activeMode)
+	if modeLabel == "" {
+		modeLabel = "deep"
+	}
+	return fmt.Sprintf(
+		"[System Intent Guard — CHAT / QUICK-CHECK ONLY (NO MISSION TASK CREATED)]\n"+
+			"Intent gate decision: category=%s · reason=%s · active_chat_mode=%s.\n"+
+			"CRITICAL SAFETY RULES:\n"+
+			"1. Do NOT create any new Mission Task and do NOT call start_target_assessment, spawn_task, or assign_quick_scan_pipeline.\n"+
+			"2. Do NOT run active vulnerability scanning, directory brute-forcing, nuclei, sqlmap, exploitation, or multi-step TodoWrite pentest loops.\n"+
+			"3. Answer the user directly in Thai. You MAY run ONLY the minimal read-only single check they asked for (e.g., `curl -sI` for HTTP headers, `openssl s_client` for TLS cert, `dig` for DNS) or read-only platform lookups for existing tasks/findings/reports.\n"+
+			"4. If the user asked to scan while in `chat` (Chat Only) mode, politely remind them that Chat Only mode is locked ON and they can switch to Quick Scan / Deep Scan or type `/scan <target>` (or `/quickscan` / `/deepscan`) to launch a scan.\n"+
+			"5. If the user mentioned a target URL/IP for a quick check, briefly add one short note at the end that no Mission Task was created and they can say `เริ่มสแกน <target>` or `/scan <target>` when ready to run a full scan.\n\n",
+		intent.Category, intent.Reason, modeLabel,
+	)
+}
+
 // maybeAutoOnboardChatTurn deterministically registers targets/assets/tasks for
-// human /chat messages on auto/pentest (both URL/IP targets AND uploaded folders/files)
-// so pipeline data never depends on the LLM remembering to create a task first.
-// When Quick Scan mode is active, the single Quick Scan LLM translates the natural-language
-// request into a grounded DirectiveAssignment (DAST/SAST, targets, excludes, inline auth,
-// gates, proxy) and immediately assigns the Quick Scan pipeline without duplicating work.
+// human /chat messages on auto/pentest ONLY when explicit scan/assessment intent
+// is detected by the fail-safe intent gate (and confirmed by the Quick Scan LLM
+// when Quick Scan is active). Conversational messages and quick read-only checks
+// (e.g., checking HTTP headers) NEVER auto-create a Mission Task.
 func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversation, userMsg string, atts []chatAttachment) string {
 	if s == nil || s.m == nil || s.m.pg == nil || c == nil {
 		return ""
@@ -1061,15 +1091,38 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 	}
 
 	scNow := s.loadSharedContext()
-	if scNow.ScanEngine == "quick" {
+	intent := quickscan.ClassifyChatScanIntent(userMsg, scNow.ScanEngine, len(atts) > 0)
+	if !intent.ShouldCreateTask {
+		return chatOnlyIntentGuard(intent, scNow.ScanEngine)
+	}
+
+	effEngine := strings.ToLower(strings.TrimSpace(scNow.ScanEngine))
+	if intent.OverrideEngine != "" {
+		effEngine = intent.OverrideEngine
+	}
+	if effEngine == "" || effEngine == "chat" {
+		// Explicit /scan while in Chat-Only mode defaults to fast Quick Scan unless /deepscan or /pentest was used.
+		effEngine = "quick"
+	}
+
+	if effEngine == "quick" {
 		wsPath := firstWorkspacePathFromAttachments(atts)
 		if wsPath == "" {
 			wsPath = strings.TrimSpace(scNow.WorkspacePath)
 		}
 		fallbackTargets := s.extractUnlinkedChatTargets(c.ID, userMsg)
-		// Only run LLM Quick Scan dispatcher when there is a target, workspace, or explicit scan intent.
-		if len(fallbackTargets) > 0 || wsPath != "" || strings.Contains(strings.ToLower(userMsg), "sast") || strings.Contains(strings.ToLower(userMsg), "quick scan") {
+		// Run the single Quick Scan LLM dispatcher to classify intent + extract grounded targets/gates.
+		if len(fallbackTargets) > 0 || wsPath != "" || strings.Contains(strings.ToLower(userMsg), "sast") || strings.Contains(strings.ToLower(userMsg), "quick scan") || intent.OverrideEngine != "" {
 			assigned := s.parseQuickScanDirectiveWithLLM(ctx, userMsg, wsPath, fallbackTargets, scNow.ComplianceTemplate, scNow.ScanMode)
+			// Layer 2 LLM fail-safe veto: unless the user typed an explicit /scan slash command,
+			// respect should_start_scan=false from the Quick Scan model and keep the turn in chat.
+			if intent.OverrideEngine == "" && !strings.HasPrefix(strings.TrimSpace(userMsg), "/") && assigned.ShouldStartScan != nil && !*assigned.ShouldStartScan {
+				return chatOnlyIntentGuard(quickscan.ChatScanIntent{
+					ShouldCreateTask: false,
+					Category:         "llm_intent_veto",
+					Reason:           "Quick Scan dispatcher LLM classified this message as chat / quick read-only check",
+				}, effEngine)
+			}
 			if assigned.TargetURL != "" || assigned.SourcePath != "" {
 				// Ensure the task exists cleanly (paused for Deep Scan) before assigning Quick Scan.
 				var tid int64
@@ -1088,13 +1141,14 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 						ConversationID:     c.ID,
 						ConversationAgent:  c.AgentKey,
 						WorkspacePath:      wsPath,
+						ScanEngineOverride: "quick",
 					})
 					if rerr == nil && res != nil && res.TaskID > 0 {
 						tid = res.TaskID
 						taskObj, _ = s.m.Task(strconv.FormatInt(tid, 10))
 					}
 				} else {
-					res, rerr := s.ensureAutoPipeline(ctx, userMsg, assigned.SourcePath, c.ID, c.AgentKey, atts, true)
+					res, rerr := s.ensureAutoPipelineWithEngine(ctx, userMsg, assigned.SourcePath, c.ID, c.AgentKey, atts, true, "quick")
 					if rerr == nil && res != nil && res.TaskID > 0 {
 						tid = res.TaskID
 						taskObj, _ = s.m.Task(strconv.FormatInt(tid, 10))
@@ -1157,9 +1211,12 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 				}
 			}
 		}
+		// Quick Scan mode had explicit scan intent but no concrete target/source yet;
+		// do NOT silently fall through to Deep Scan — let chat ask the user for the target.
+		return ""
 	}
 
-	res, err := s.ensureAutoPipeline(ctx, userMsg, "", c.ID, c.AgentKey, atts, false)
+	res, err := s.ensureAutoPipelineWithEngine(ctx, userMsg, "", c.ID, c.AgentKey, atts, false, effEngine)
 	if err != nil {
 		log.Printf("[pipeline] auto-onboard chat conv=%d failed: %v", c.ID, err)
 		return ""
@@ -1178,8 +1235,7 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 		Summary: summary,
 		Detail:  string(detailRaw),
 	})
-	scNow = s.loadSharedContext()
-	if scNow.ScanEngine == "quick" {
+	if effEngine == "quick" {
 		return fmt.Sprintf(
 			"[System Auto-Onboard Pipeline — QUICK SCAN RUNNING] Mission Task #%d is ALREADY created and the Quick Scan Gate Pipeline (deterministic scanners + single-model Quick Scan orchestrator) is actively running in the background for %s:\n%s\n"+
 				"CRITICAL INSTRUCTIONS:\n"+

@@ -17,6 +17,7 @@ import {
   HelpCircleIcon,
   ListChecksIcon,
   Loader2Icon,
+  MessageSquareIcon,
   MoreHorizontalIcon,
   NetworkIcon,
   PaperclipIcon,
@@ -231,7 +232,7 @@ function Composer({
   >([]);
   const [policyOpen, setPolicyOpen] = React.useState(false);
   const [scanMode, setScanMode] = React.useState("full");
-  const [scanEngine, setScanEngine] = React.useState<"deep" | "quick">("deep");
+  const [scanEngine, setScanEngine] = React.useState<"chat" | "quick" | "deep">("deep");
   const [quickGates, setQuickGates] = React.useState<string[]>([]);
   const [bundleId, setBundleId] = React.useState<number>(0);
   const [bundles, setBundles] = React.useState<{ id: number; name: string; test_policy: string; auth_type: string }[]>([]);
@@ -268,7 +269,7 @@ function Composer({
           .catch(() => null),
       ]);
       if (ctx?.scan_mode) setScanMode(ctx.scan_mode);
-      if (ctx?.scan_engine === "quick" || ctx?.scan_engine === "deep") setScanEngine(ctx.scan_engine);
+      if (ctx?.scan_engine === "chat" || ctx?.scan_engine === "quick" || ctx?.scan_engine === "deep") setScanEngine(ctx.scan_engine);
       if (Array.isArray(ctx?.quick_gates)) setQuickGates(ctx.quick_gates);
       if (ctx?.bundle_id != null) setBundleId(Number(ctx.bundle_id) || 0);
       if (ctx?.task_id != null) setActiveTaskId(Number(ctx.task_id) || 0);
@@ -692,12 +693,14 @@ function Composer({
           <PopoverTrigger asChild>
             <Button
               size="sm"
-              variant={scanEngine === "quick" || complianceTemplate !== "adaptive_hunter" || scanMode !== "full" || bundleId > 0 ? "secondary" : "outline"}
+              variant={scanEngine === "chat" || scanEngine === "quick" || complianceTemplate !== "adaptive_hunter" || scanMode !== "full" || bundleId > 0 ? "secondary" : "outline"}
               disabled={disabled}
               className="h-9 shrink-0 gap-1.5 px-2.5 text-xs"
-              title="Scan Engine (Quick Scan / Deep Scan), Assessment Template & Context Bundle"
+              title="Chat Mode / Scan Engine (Chat Only · Quick Scan · Deep Scan), Assessment Template & Context Bundle"
             >
-              {scanEngine === "quick" ? (
+              {scanEngine === "chat" ? (
+                <MessageSquareIcon className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+              ) : scanEngine === "quick" ? (
                 <ZapIcon className="size-3.5 text-sky-500" />
               ) : complianceTemplate === "adaptive_hunter" ? (
                 <ZapIcon className="size-3.5 text-amber-500" />
@@ -705,27 +708,38 @@ function Composer({
                 <ShieldCheckIcon className="size-3.5 text-emerald-500" />
               )}
               <span className="hidden max-w-[165px] truncate sm:inline">
-                {scanEngine === "quick" ? "Quick Scan · " : ""}
-                {complianceTemplates.find((t) => t.id === complianceTemplate)?.name ||
-                  (complianceTemplate === "adaptive_hunter" ? "Adaptive Hunter" : complianceTemplate)}
+                {scanEngine === "chat"
+                  ? "Chat Only · ไม่สร้าง Task"
+                  : `${scanEngine === "quick" ? "Quick Scan · " : ""}${
+                      complianceTemplates.find((t) => t.id === complianceTemplate)?.name ||
+                      (complianceTemplate === "adaptive_hunter" ? "Adaptive Hunter" : complianceTemplate)
+                    }`}
               </span>
               <SlidersHorizontalIcon className="size-3 opacity-60" />
             </Button>
           </PopoverTrigger>
-          <PopoverContent align="start" className="w-84 space-y-3 p-3 text-xs">
+          <PopoverContent align="start" className="w-96 space-y-3 p-3 text-xs">
             <div className="flex items-center justify-between">
-              <div className="font-medium text-foreground">Scan Engine & Assessment Policy</div>
-              <Badge variant={scanEngine === "quick" ? "default" : complianceTemplate === "adaptive_hunter" ? "outline" : "secondary"} className="h-4 px-1.5 text-[10px]">
-                {scanEngine === "quick" ? "Quick Scan" : (complianceTemplates.find((t) => t.id === complianceTemplate)?.badge || "Deep Scan")}
+              <div className="font-medium text-foreground">Chat Mode & Scan Engine Policy</div>
+              <Badge
+                variant={scanEngine === "chat" ? "secondary" : scanEngine === "quick" ? "default" : complianceTemplate === "adaptive_hunter" ? "outline" : "secondary"}
+                className="h-4 px-1.5 text-[10px]"
+              >
+                {scanEngine === "chat"
+                  ? "Chat Only"
+                  : scanEngine === "quick"
+                    ? "Quick Scan"
+                    : (complianceTemplates.find((t) => t.id === complianceTemplate)?.badge || "Deep Scan")}
               </Badge>
             </div>
 
-            {/* 0. 2-Tier Scan Engine Selector: Quick Scan vs Deep Scan */}
+            {/* 0. 3-Mode Chat / Scan Engine Selector: Chat Only vs Quick Scan vs Deep Scan */}
             <div className="grid gap-1.5">
-              <span className="text-[11px] text-muted-foreground">Scan Engine (ระดับการตรวจสอบ)</span>
-              <div className="grid grid-cols-2 gap-1 rounded-lg border bg-muted/30 p-1">
+              <span className="text-[11px] text-muted-foreground">โหมดการทำงาน (Chat Only / Scan Engine)</span>
+              <div className="grid grid-cols-3 gap-1 rounded-lg border bg-muted/30 p-1">
                 {(
                   [
+                    { id: "chat", label: "Chat Only", sub: "แชท · ไม่สร้าง Task" },
                     { id: "quick", label: "Quick Scan", sub: "เร็ว · Gate Pipeline" },
                     { id: "deep", label: "Deep Scan", sub: "AI เชิงลึกเต็มรูปแบบ" },
                   ] as const
@@ -754,6 +768,21 @@ function Composer({
                   </button>
                 ))}
               </div>
+              {scanEngine === "chat" ? (
+                <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-2 text-[10px] text-muted-foreground">
+                  <div className="font-medium text-foreground">ล็อกโหมดคุย / เช็คเร็ว (ไม่สร้าง Task อัตโนมัติ)</div>
+                  <p className="mt-0.5 leading-relaxed">
+                    เหมาะสำหรับถามตอบหรือเช็คค่าเฉพาะจุด (เช่น HTTP Header, TLS, DNS แปปเดียว) โดยไม่เปิด Task และไม่ยิงสแกนเป้าหมาย
+                    หากต้องการสั่งสแกนทันที พิมพ์ <code className="rounded bg-background px-1">/scan &lt;url&gt;</code>,{" "}
+                    <code className="rounded bg-background px-1">/quickscan &lt;url&gt;</code> หรือ{" "}
+                    <code className="rounded bg-background px-1">/deepscan &lt;url&gt;</code>
+                  </p>
+                </div>
+              ) : (
+                <p className="text-[9.5px] text-muted-foreground">
+                  Fail-Safe Intent Gate เปิดอยู่: คำขอเช็คเร็ว (เช่น เช็ค header แปปเดียว) จะไม่สร้าง Task อัตโนมัติ จนกว่าคุณจะสั่งสแกนจริง (เช่น <code>เริ่มสแกน &lt;url&gt;</code> หรือ <code>/scan &lt;url&gt;</code>)
+                </p>
+              )}
               {scanEngine === "quick" && (
                 <div className="space-y-1 rounded-lg border bg-muted/20 p-2">
                   <div className="flex items-center justify-between text-[10px]">

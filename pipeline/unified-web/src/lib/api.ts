@@ -2687,7 +2687,7 @@ export const api = {
     target?: string;
     workspace_path?: string;
     scan_mode?: string;
-    scan_engine?: "deep" | "quick";
+    scan_engine?: "chat" | "quick" | "deep";
     quick_gates?: string[];
     bundle_id?: number;
     compliance_template?: string;

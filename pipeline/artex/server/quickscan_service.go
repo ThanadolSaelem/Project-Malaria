@@ -952,12 +952,15 @@ func (s *Server) parseQuickScanDirectiveWithLLM(
 		parseCtx = agent.WithLLMSlot(parseCtx, *slot)
 	}
 	prompt := quickscan.BuildDirectiveParserPrompt(userMsg, workspacePath, fallbackTargets, defaultTemplate, defaultOp)
-	msg, _, _, err := prov.Complete(parseCtx, llm.CompletionRequest{
-		System:    []string{"You are a strict Quick Scan pipeline dispatcher. Output one compact valid JSON object only. Never invent targets or credentials."},
-		Messages:  []llm.Message{llm.UserText(prompt)},
-		MaxTokens: 450,
-		Thinking:  "disabled",
-	})
+	msg, err := completeQuickScanJSON(
+		parseCtx,
+		prov,
+		cfg,
+		slot,
+		"You are a strict Quick Scan pipeline dispatcher. Output one compact valid JSON object only. Never invent targets or credentials.",
+		[]llm.Message{llm.UserText(prompt)},
+		450,
+	)
 	if err != nil {
 		log.Printf("[quickscan] directive LLM parse fallback (%s): %v", modelName, err)
 		return fallback
