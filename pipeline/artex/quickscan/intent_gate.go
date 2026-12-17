@@ -1,45 +1,50 @@
 package quickscan
 
 import (
+	"encoding/json"
+	"fmt"
 	"regexp"
 	"strings"
 )
 
+// MinScanLaunchConfidence is the minimum LLM confidence required to auto-create
+// an ARTEX Mission Task and launch active scanning from natural-language chat.
+// Any score below this threshold fails safe to Chat / Quick-Check mode.
+const MinScanLaunchConfidence = 0.75
+
 // ChatScanIntent describes whether a human chat message should stay in conversational /
 // lightweight read-only mode OR auto-create an ARTEX Mission Task and launch a scan pipeline.
-// Fail-safe rule: when in doubt, NEVER auto-create a task or launch active scanning.
+// Policy: LLM-first semantic classification with fail-safe default toward NOT creating a task.
 type ChatScanIntent struct {
-	ShouldCreateTask bool   `json:"should_create_task"`
-	OverrideEngine   string `json:"override_engine,omitempty"` // "" | "quick" | "deep" (from explicit /quickscan, /deepscan)
-	Category         string `json:"category"`                  // chat_only_mode | explicit_no_task | quick_check | chat_question | explicit_scan
-	Reason           string `json:"reason"`
+	ShouldCreateTask bool    `json:"should_create_task"`
+	OverrideEngine   string  `json:"override_engine,omitempty"` // "" | "quick" | "deep" (from explicit /quickscan, /deepscan)
+	Category         string  `json:"category"`                  // chat_only_mode | slash_command | chat_only | quick_check | start_scan | low_confidence_hold | llm_unavailable_failsafe
+	Confidence       float64 `json:"confidence"`
+	Reason           string  `json:"reason"`
+	ModelUsed        string  `json:"model_used,omitempty"`
 }
 
-var (
-	// Explicit slash commands always override Chat-Only mode and start a scan.
-	reSlashScan      = regexp.MustCompile(`(?i)^\s*/(scan|quickscan|quick-scan|deepscan|deep-scan|pentest|sast)\b`)
-	reExplicitNoTask = regexp.MustCompile(`(?i)(?:ไม่ต้อง(?:สร้าง|เปิด)\s*(?:task|ทาสก์|ภารกิจ)|อย่าเพิ่ง(?:สแกน|เจาะ|สร้าง\s*task|เปิด\s*task)|ไม่ต้อง(?:สแกน|เจาะ)|แค่(?:ถาม|แชท|คุย|ดูเฉยๆ)|(?:don't|do\s+not|dont|no)\s+(?:create\s+a?\s*task|start\s+a?\s*scan|scan|pentest|attack)|just\s+chat|chat\s+only)`)
+// reSlashScan matches only explicit operator slash commands at the start of the message.
+// Natural-language intent is NEVER decided by keyword/regex lists — it is classified by LLM prompt.
+var reSlashScan = regexp.MustCompile(`(?i)^\s*/(scan|quickscan|quick-scan|deepscan|deep-scan|pentest|sast)\b`)
 
-	// Lightweight single-item lookups / quick read-only checks that must NOT spawn a full Mission Task.
-	reQuickCheckCue = regexp.MustCompile(`(?i)(?:(?:เช็ค|ตรวจ|ดู|ดึง|ขอ)\s*(?:แค่\s*)?(?:header|headers|response\s*header|http\s*header|ssl|tls|cert|certificate|dns|whois|robots\.txt|sitemap|status|สถานะ|banner|tech|framework)|(?:check|inspect|show|get|fetch|view)\s+(?:the\s+)?(?:only\s+)?(?:headers?|response\s*headers?|http\s*headers?|ssl|tls|cert|certificate|dns|whois|robots\.txt|sitemap|status\s*code|server\s*header)|curl\s+-[a-z]*i\b|แปปเดียว|แป๊บเดียว|ดูเฉยๆ|เช็คเร็วๆ|เช็คแปป|เช็คแป๊บ|เข้าได้ไหม|ล่มไหม|ใช้\s*(?:tech|framework|server|ภาษา)\s*อะไร)`)
-
-	// Strong explicit scan / assessment launch verbs (Thai & English).
-	reExplicitScanLaunch = regexp.MustCompile(`(?i)(?:เริ่ม(?:สแกน|ตรวจ|เจาะ|ทดสอบ|ทำ\s*va|ทำ\s*pentest)|สร้าง\s*(?:task|ทาสก์|ภารกิจ)|เปิด\s*(?:task|ทาสก์|ภารกิจ)|(?:สแกน|ตรวจช่องโหว่|ตรวจเว็บ|ตรวจระบบ|ตรวจเจาะลึก|ทดสอบเจาะ|เจาะระบบ|ทำ\s*pentest|ทำ\s*va|สแกนโค้ด|ตรวจโค้ด)|\b(?:start\s+(?:a\s+)?(?:scan|pentest|audit|assessment)|run\s+(?:a\s+)?(?:quick\s*scan|deep\s*scan|full\s*scan|scan|sast|dast|pentest|audit|va)|launch\s+(?:a\s+)?(?:scan|task|assessment)|create\s+(?:a\s+)?task|quick\s*scan|deep\s*scan|full\s*scan|pentest|vulnerability\s+assessment|security\s+audit|sast\s+scan)\b)`)
-
-	// Purely informational / conversational questions without a scan launch directive.
-	reInfoQuestion = regexp.MustCompile(`(?i)(?:คืออะไร|หมายความว่า|อธิบาย|แปลว่า|ต่างกันยังไง|ช่วยสรุป|สรุป\s*finding|มี\s*bug\s*ตรงไหน|ทำไมถึง|ไหม\s*$|หรือเปล่า\s*$|\?\s*$|\b(?:what\s+is|explain|summarize|how\s+does|why\s+did|can\s+you\s+explain)\b)`)
-)
-
-// ClassifyChatScanIntent decides deterministically whether a chat turn should auto-create a Mission Task.
-// Policy: FAIL-SAFE TOWARD CHAT — only auto-create a task on explicit scan/assessment intent.
-func ClassifyChatScanIntent(userMsg, scanEngine string, hasAttachments bool) ChatScanIntent {
+// CheckHardIntentControls handles only explicit deterministic operator controls (0ms):
+// 1. Empty message -> no task.
+// 2. Explicit slash command (/scan, /quickscan, /deepscan, /pentest, /sast) -> create task immediately.
+// 3. Explicit Chat Only mode ("chat") -> never auto-create a task.
+// For all other natural-language messages, returns (zero, false) so the LLM semantic classifier decides.
+func CheckHardIntentControls(userMsg, scanEngine string) (ChatScanIntent, bool) {
 	msg := strings.TrimSpace(userMsg)
 	eng := strings.ToLower(strings.TrimSpace(scanEngine))
 	if msg == "" {
-		return ChatScanIntent{ShouldCreateTask: false, Category: "chat_question", Reason: "empty message"}
+		return ChatScanIntent{
+			ShouldCreateTask: false,
+			Category:         "chat_only",
+			Confidence:       1.0,
+			Reason:           "empty message",
+		}, true
 	}
 
-	// 1) Explicit slash commands (/scan, /quickscan, /deepscan, /pentest, /sast) always launch a scan.
 	if m := reSlashScan.FindStringSubmatch(msg); len(m) >= 2 {
 		cmd := strings.ToLower(m[1])
 		ov := ""
@@ -52,68 +57,157 @@ func ClassifyChatScanIntent(userMsg, scanEngine string, hasAttachments bool) Cha
 		return ChatScanIntent{
 			ShouldCreateTask: true,
 			OverrideEngine:   ov,
-			Category:         "explicit_scan",
+			Category:         "slash_command",
+			Confidence:       1.0,
 			Reason:           "explicit slash command /" + cmd,
-		}
+		}, true
 	}
 
-	// 2) Chat-Only mode: NEVER auto-create a task unless an explicit slash command was used above.
 	if eng == "chat" {
 		return ChatScanIntent{
 			ShouldCreateTask: false,
 			Category:         "chat_only_mode",
-			Reason:           "operator selected Chat-Only mode",
-		}
+			Confidence:       1.0,
+			Reason:           "operator selected Chat Only mode",
+		}, true
 	}
 
-	// 3) Hard negative / no-task cues always block auto-task creation.
-	if reExplicitNoTask.MatchString(msg) {
+	return ChatScanIntent{}, false
+}
+
+// ChatIntentClassifierSystemPrompt is the strict system prompt for the fast semantic intent router.
+const ChatIntentClassifierSystemPrompt = `You are a strict, safety-first intent router for a cybersecurity platform (Project Malaria).
+Decide whether the user's message is:
+1. "chat_only" — normal conversation, Q&A, explaining vulnerabilities/concepts, discussing or summarizing existing tasks/findings/reports, asking hypothetical/planning questions ("if I want to scan X, how should I start?"), or explicitly asking NOT to create a task / NOT to scan.
+2. "quick_check" — a lightweight, single read-only lookup on a target (e.g. checking HTTP response headers, SSL/TLS certificate, DNS/WHOIS, robots.txt, checking whether a site is reachable/up, or quick tech check) where creating a full Mission Task or active pentest would be unwanted/intrusive.
+3. "start_scan" — the user is clearly and directly instructing the platform RIGHT NOW to launch a formal security scan, vulnerability assessment, pentest, DAST, or SAST audit against a specific target (URL, IP, domain, repo, folder, or attached code/file).
+
+Safety bias (CRITICAL):
+- When the message is ambiguous, merely pastes a URL without an explicit scan command, asks a question about a URL, or asks for a brief/header/status check, you MUST choose "chat_only" or "quick_check" — NEVER "start_scan".
+- Only choose "start_scan" with confidence >= 0.80 when the operator unmistakably commands starting a security assessment/scan right now.
+
+Output ONLY one compact valid JSON object with keys:
+{"intent":"chat_only|quick_check|start_scan","confidence":0.0,"reason":"brief explanation"}`
+
+// BuildChatIntentClassifierPrompt builds the compact user prompt passed to the fast LLM classifier.
+func BuildChatIntentClassifierPrompt(userMsg, scanEngine string, detectedTargets []string, workspacePath string, hasAttachments bool) string {
+	var b strings.Builder
+	b.WriteString("Classify the operator's chat message into one intent: chat_only, quick_check, or start_scan.\n\n")
+	fmt.Fprintf(&b, "Active mode: %s\n", strings.TrimSpace(scanEngine))
+	if len(detectedTargets) > 0 {
+		fmt.Fprintf(&b, "Detected URL/IP targets in message: %s\n", strings.Join(detectedTargets, ", "))
+	} else {
+		b.WriteString("Detected URL/IP targets in message: none\n")
+	}
+	if strings.TrimSpace(workspacePath) != "" {
+		fmt.Fprintf(&b, "Attached/linked workspace path: %s\n", strings.TrimSpace(workspacePath))
+	}
+	fmt.Fprintf(&b, "Has file attachments: %v\n", hasAttachments)
+	b.WriteString("\nOperator message:\n")
+	b.WriteString(strings.TrimSpace(userMsg))
+	b.WriteString("\n\nRespond with JSON only.")
+	return b.String()
+}
+
+type rawIntentClassifierResponse struct {
+	Intent     string  `json:"intent"`
+	Confidence float64 `json:"confidence"`
+	Reason     string  `json:"reason"`
+}
+
+func extractJSONObject(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	start := strings.IndexByte(s, '{')
+	end := strings.LastIndexByte(s, '}')
+	if start < 0 || end < start {
+		return ""
+	}
+	return s[start : end+1]
+}
+
+// ParseChatIntentClassification parses the LLM JSON classification and applies
+// the strict fail-safe policy (only "start_scan" with confidence >= MinScanLaunchConfidence
+// is permitted to auto-create a Mission Task).
+func ParseChatIntentClassification(raw, modelName string) (ChatScanIntent, error) {
+	cleaned := extractJSONObject(raw)
+	if cleaned == "" {
 		return ChatScanIntent{
 			ShouldCreateTask: false,
-			Category:         "explicit_no_task",
-			Reason:           "operator explicitly requested chat/no-scan/no-task",
-		}
+			Category:         "llm_unavailable_failsafe",
+			Confidence:       0,
+			Reason:           "intent classifier returned non-JSON output (fail-safe to chat)",
+			ModelUsed:        modelName,
+		}, fmt.Errorf("no JSON object found in intent classifier output")
 	}
 
-	hasStrongScanVerb := reExplicitScanLaunch.MatchString(msg)
+	var parsed rawIntentClassifierResponse
+	if err := json.Unmarshal([]byte(cleaned), &parsed); err != nil {
+		return ChatScanIntent{
+			ShouldCreateTask: false,
+			Category:         "llm_unavailable_failsafe",
+			Confidence:       0,
+			Reason:           "intent classifier returned invalid JSON (fail-safe to chat)",
+			ModelUsed:        modelName,
+		}, err
+	}
 
-	// 4) Lightweight quick-check requests (headers, SSL/TLS, DNS, robots.txt, "แปปเดียว", "เข้าได้ไหม")
-	// NEVER spawn a pentest Mission Task unless paired with an unmistakable explicit scan/task command
-	// (e.g., "สร้าง task", "เริ่มสแกน", "quick scan", "deep scan", "pentest").
-	if reQuickCheckCue.MatchString(msg) {
-		strongOverride := regexp.MustCompile(`(?i)(?:สร้าง\s*(?:task|ทาสก์)|เปิด\s*(?:task|ทาสก์)|เริ่มสแกน|full\s*scan|quick\s*scan|deep\s*scan|pentest|ตรวจช่องโหว่|ตรวจเจาะลึก)`)
-		if !strongOverride.MatchString(msg) {
+	intent := strings.ToLower(strings.TrimSpace(parsed.Intent))
+	conf := parsed.Confidence
+	if conf < 0 {
+		conf = 0
+	}
+	if conf > 1 {
+		conf = 1
+	}
+	reason := strings.TrimSpace(parsed.Reason)
+	if reason == "" {
+		reason = "classified by LLM intent router"
+	}
+
+	switch intent {
+	case "start_scan":
+		if conf >= MinScanLaunchConfidence {
 			return ChatScanIntent{
-				ShouldCreateTask: false,
-				Category:         "quick_check",
-				Reason:           "lightweight inspection / header check requested — keep in chat without spawning a scan task",
-			}
+				ShouldCreateTask: true,
+				Category:         "start_scan",
+				Confidence:       conf,
+				Reason:           reason,
+				ModelUsed:        modelName,
+			}, nil
 		}
-	}
-
-	// 5) Require an explicit scan/assessment launch verb (do NOT auto-pentest just because a URL was pasted!).
-	if hasStrongScanVerb {
-		return ChatScanIntent{
-			ShouldCreateTask: true,
-			Category:         "explicit_scan",
-			Reason:           "explicit scan/assessment launch verb detected",
-		}
-	}
-
-	// 6) Pure questions or ambiguous mentions of URLs stay safely in chat!
-	if reInfoQuestion.MatchString(msg) {
 		return ChatScanIntent{
 			ShouldCreateTask: false,
-			Category:         "chat_question",
-			Reason:           "informational question without scan command",
-		}
-	}
-
-	// 7) Default fail-safe: even with attachments or pasted URLs, do NOT auto-launch a scan without an explicit scan directive.
-	_ = hasAttachments
-	return ChatScanIntent{
-		ShouldCreateTask: false,
-		Category:         "chat_question",
-		Reason:           "no explicit scan/task launch directive found (fail-safe chat default)",
+			Category:         "low_confidence_hold",
+			Confidence:       conf,
+			Reason:           fmt.Sprintf("confidence %.2f below fail-safe threshold %.2f (%s)", conf, MinScanLaunchConfidence, reason),
+			ModelUsed:        modelName,
+		}, nil
+	case "quick_check":
+		return ChatScanIntent{
+			ShouldCreateTask: false,
+			Category:         "quick_check",
+			Confidence:       conf,
+			Reason:           reason,
+			ModelUsed:        modelName,
+		}, nil
+	case "chat_only":
+		return ChatScanIntent{
+			ShouldCreateTask: false,
+			Category:         "chat_only",
+			Confidence:       conf,
+			Reason:           reason,
+			ModelUsed:        modelName,
+		}, nil
+	default:
+		return ChatScanIntent{
+			ShouldCreateTask: false,
+			Category:         "llm_unavailable_failsafe",
+			Confidence:       conf,
+			Reason:           fmt.Sprintf("unknown intent %q (fail-safe to chat)", intent),
+			ModelUsed:        modelName,
+		}, fmt.Errorf("unknown intent value %q", intent)
 	}
 }

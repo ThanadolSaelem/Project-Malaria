@@ -932,6 +932,71 @@ func extractPartialSummary(raw string) string {
 	return firstLine(s, 220)
 }
 
+// classifyChatScanIntentWithLLM runs the fast LLM-first semantic intent router
+// (using the configured Quick Scan Single Model such as Qwen3.5-9B with thinking disabled)
+// to decide whether a natural-language chat message is conversational/quick-check OR an
+// explicit command to launch a scan Mission Task. Only Chat-Only mode and explicit slash
+// commands (/scan, /quickscan, /deepscan, /pentest, /sast) are decided deterministically.
+func (s *Server) classifyChatScanIntentWithLLM(
+	ctx context.Context,
+	userMsg, scanEngine string,
+	detectedTargets []string,
+	workspacePath string,
+	hasAttachments bool,
+) quickscan.ChatScanIntent {
+	if hard, decided := quickscan.CheckHardIntentControls(userMsg, scanEngine); decided {
+		return hard
+	}
+
+	prov, cfg, slot, modelName, err := s.resolveQuickScanProvider(0)
+	if err != nil || prov == nil {
+		log.Printf("[intent-gate] no classifier LLM available (%v) -> fail-safe chat mode", err)
+		return quickscan.ChatScanIntent{
+			ShouldCreateTask: false,
+			Category:         "llm_unavailable_failsafe",
+			Confidence:       0,
+			Reason:           "intent classifier LLM unavailable (fail-safe to chat; use /scan <target> to launch explicitly)",
+		}
+	}
+
+	clsCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	if slot != nil && cfg.IsLocalEndpoint() {
+		clsCtx = agent.WithLLMSlot(clsCtx, *slot)
+	}
+
+	prompt := quickscan.BuildChatIntentClassifierPrompt(userMsg, scanEngine, detectedTargets, workspacePath, hasAttachments)
+	started := time.Now()
+	msg, cerr := completeQuickScanJSON(
+		clsCtx,
+		prov,
+		cfg,
+		slot,
+		quickscan.ChatIntentClassifierSystemPrompt,
+		[]llm.Message{llm.UserText(prompt)},
+		160,
+	)
+	if cerr != nil {
+		log.Printf("[intent-gate] LLM classify error (%s, %dms): %v -> fail-safe chat mode",
+			modelName, time.Since(started).Milliseconds(), cerr)
+		return quickscan.ChatScanIntent{
+			ShouldCreateTask: false,
+			Category:         "llm_unavailable_failsafe",
+			Confidence:       0,
+			Reason:           fmt.Sprintf("intent classifier request failed (%v) — fail-safe to chat", cerr),
+			ModelUsed:        modelName,
+		}
+	}
+
+	intent, perr := quickscan.ParseChatIntentClassification(msg.Text(), modelName)
+	log.Printf("[intent-gate] model=%s elapsed=%dms category=%s conf=%.2f create_task=%v reason=%s",
+		modelName, time.Since(started).Milliseconds(), intent.Category, intent.Confidence, intent.ShouldCreateTask, intent.Reason)
+	if perr != nil {
+		log.Printf("[intent-gate] JSON parse fallback (%s): %v", modelName, perr)
+	}
+	return intent
+}
+
 // parseQuickScanDirectiveWithLLM uses the fast single Quick Scan model (e.g. Qwen3.5-9B)
 // to translate a natural-language Thai/English chat request into a strictly grounded
 // Quick Scan pipeline assignment (DAST or SAST, targets, excludes, inline auth, gates, proxy).

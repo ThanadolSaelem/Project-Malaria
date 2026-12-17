@@ -1064,16 +1064,20 @@ func chatOnlyIntentGuard(intent quickscan.ChatScanIntent, activeMode string) str
 	if modeLabel == "" {
 		modeLabel = "deep"
 	}
+	modelInfo := strings.TrimSpace(intent.ModelUsed)
+	if modelInfo == "" {
+		modelInfo = "hard_control"
+	}
 	return fmt.Sprintf(
 		"[System Intent Guard — CHAT / QUICK-CHECK ONLY (NO MISSION TASK CREATED)]\n"+
-			"Intent gate decision: category=%s · reason=%s · active_chat_mode=%s.\n"+
+			"Intent router decision: category=%s · confidence=%.2f · classifier=%s · reason=%s · active_chat_mode=%s.\n"+
 			"CRITICAL SAFETY RULES:\n"+
 			"1. Do NOT create any new Mission Task and do NOT call start_target_assessment, spawn_task, or assign_quick_scan_pipeline.\n"+
 			"2. Do NOT run active vulnerability scanning, directory brute-forcing, nuclei, sqlmap, exploitation, or multi-step TodoWrite pentest loops.\n"+
 			"3. Answer the user directly in Thai. You MAY run ONLY the minimal read-only single check they asked for (e.g., `curl -sI` for HTTP headers, `openssl s_client` for TLS cert, `dig` for DNS) or read-only platform lookups for existing tasks/findings/reports.\n"+
 			"4. If the user asked to scan while in `chat` (Chat Only) mode, politely remind them that Chat Only mode is locked ON and they can switch to Quick Scan / Deep Scan or type `/scan <target>` (or `/quickscan` / `/deepscan`) to launch a scan.\n"+
-			"5. If the user mentioned a target URL/IP for a quick check, briefly add one short note at the end that no Mission Task was created and they can say `เริ่มสแกน <target>` or `/scan <target>` when ready to run a full scan.\n\n",
-		intent.Category, intent.Reason, modeLabel,
+			"5. If the user mentioned a target URL/IP for a quick check or ambiguous question, briefly add one short note at the end that no Mission Task was created and they can say `เริ่มสแกน <target>` or `/scan <target>` when ready to run a full scan.\n\n",
+		intent.Category, intent.Confidence, modelInfo, intent.Reason, modeLabel,
 	)
 }
 
@@ -1091,7 +1095,14 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 	}
 
 	scNow := s.loadSharedContext()
-	intent := quickscan.ClassifyChatScanIntent(userMsg, scNow.ScanEngine, len(atts) > 0)
+	wsPath := firstWorkspacePathFromAttachments(atts)
+	if wsPath == "" {
+		wsPath = strings.TrimSpace(scNow.WorkspacePath)
+	}
+	fallbackTargets := s.extractUnlinkedChatTargets(c.ID, userMsg)
+
+	// LLM Prompt-First Semantic Intent Router (works for BOTH Quick Scan and Deep Scan).
+	intent := s.classifyChatScanIntentWithLLM(ctx, userMsg, scNow.ScanEngine, fallbackTargets, wsPath, len(atts) > 0)
 	if !intent.ShouldCreateTask {
 		return chatOnlyIntentGuard(intent, scNow.ScanEngine)
 	}
@@ -1106,12 +1117,7 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 	}
 
 	if effEngine == "quick" {
-		wsPath := firstWorkspacePathFromAttachments(atts)
-		if wsPath == "" {
-			wsPath = strings.TrimSpace(scNow.WorkspacePath)
-		}
-		fallbackTargets := s.extractUnlinkedChatTargets(c.ID, userMsg)
-		// Run the single Quick Scan LLM dispatcher to classify intent + extract grounded targets/gates.
+		// Run the single Quick Scan LLM dispatcher to extract grounded targets/gates/excludes/auth.
 		if len(fallbackTargets) > 0 || wsPath != "" || strings.Contains(strings.ToLower(userMsg), "sast") || strings.Contains(strings.ToLower(userMsg), "quick scan") || intent.OverrideEngine != "" {
 			assigned := s.parseQuickScanDirectiveWithLLM(ctx, userMsg, wsPath, fallbackTargets, scNow.ComplianceTemplate, scNow.ScanMode)
 			// Layer 2 LLM fail-safe veto: unless the user typed an explicit /scan slash command,
