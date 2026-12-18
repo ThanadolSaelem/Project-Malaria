@@ -516,14 +516,14 @@ export function RunSettingsPanel({
             <Button
               size="sm"
               variant="outline"
-              className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:border-destructive/50 hover:bg-destructive/5 hover:text-destructive"
+              className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground transition-all duration-200 hover:border-red-500 hover:bg-red-500/15 hover:text-red-600 hover:shadow-[0_0_14px_rgba(239,68,68,0.45)] dark:hover:border-red-500/80 dark:hover:bg-red-500/20 dark:hover:text-red-400 dark:hover:shadow-[0_0_16px_rgba(239,68,68,0.5)]"
               aria-label="Delete local model"
               title="ลบ Local Model นี้ออกจากระบบ (หยุดเซิร์ฟเวอร์และลบโปรไฟล์ที่เชื่อมอยู่)"
               disabled={busyAction !== null}
               onClick={() => void onDeleteSlot(slot)}
             >
               <Trash2Icon className="size-3.5" />
-              <span className="hidden sm:inline">ลบโมเดล</span>
+              <span className="hidden sm:inline">Delete</span>
             </Button>
           )}
         </div>
