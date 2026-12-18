@@ -84,11 +84,11 @@ type quickScanProviderCandidate struct {
 
 func isFastLocalClassifierModel(model string) bool {
 	m := strings.ToLower(strings.TrimSpace(model))
+	// Prefer fast, capable local models (9B–27B) for semantic intent classification;
+	// avoid tiny 3B summarizers which frequently misclassify Thai security phrasing.
 	return strings.Contains(m, "bonsai") ||
 		strings.Contains(m, "qwen3-5-9b") ||
-		strings.Contains(m, "qwen3.5-9b") ||
-		strings.Contains(m, "qwen2.5-3b") ||
-		m == "summarizer"
+		strings.Contains(m, "qwen3.5-9b")
 }
 
 // resolveQuickScanCandidates returns an ordered, health-aware list of LLM candidates
@@ -1058,7 +1058,7 @@ func (s *Server) classifyChatScanIntentWithLLM(
 	for i := 0; i < maxAttempts; i++ {
 		cand := cands[i]
 		lastModel = cand.ModelName
-		clsCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		clsCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		if cand.Slot != nil && cand.Cfg.IsLocalEndpoint() {
 			clsCtx = agent.WithLLMSlot(clsCtx, *cand.Slot)
 		}
