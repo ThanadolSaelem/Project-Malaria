@@ -103,7 +103,7 @@ func (s *Server) resolveQuickScanCandidates(overrideProfileID int64) []quickScan
 	isCooling := func(pid int64) bool {
 		return pid > 0 && s != nil && s.llmHealth != nil && s.llmHealth.IsOpen(pid)
 	}
-	addProfile := func(pid int64, slot *int) {
+	addProfile := func(pid int64, slot *int, forceFirst bool) {
 		if pid <= 0 || seen[pid] {
 			return
 		}
@@ -124,7 +124,7 @@ func (s *Server) resolveQuickScanCandidates(overrideProfileID int64) []quickScan
 			Slot:      slot,
 			ModelName: cfg.Model,
 		}
-		if isCooling(pid) {
+		if !forceFirst && isCooling(pid) {
 			cooling = append(cooling, cand)
 		} else {
 			healthy = append(healthy, cand)
@@ -137,28 +137,29 @@ func (s *Server) resolveQuickScanCandidates(overrideProfileID int64) []quickScan
 		if overrideProfileID == globalPID {
 			slot = globalSlot
 		}
-		addProfile(overrideProfileID, slot)
+		// Explicit operator override (e.g. chosen in /chat) MUST always be tried first.
+		addProfile(overrideProfileID, slot, true)
 	}
 	if globalPID > 0 {
-		addProfile(globalPID, globalSlot)
+		addProfile(globalPID, globalSlot, false)
 	}
 
-	// Next prefer any healthy fast local model (Bonsai 2.5, Qwen3.5-9B, Summarizer)
+	// Next prefer any healthy fast local model (Bonsai 2.5, Qwen3.5-9B)
 	// before falling back to the heavy active model or general failover pool.
 	if s != nil && s.m != nil && s.m.pg != nil {
 		if profs, err := s.m.pg.ListProfiles(); err == nil {
 			for _, p := range profs {
 				if isFastLocalClassifierModel(p.Model) {
-					addProfile(p.ID, nil)
+					addProfile(p.ID, nil, false)
 				}
 			}
 		}
 		if active, err := s.m.pg.ActiveProfile(); err == nil && active != nil {
-			addProfile(active.ID, nil)
+			addProfile(active.ID, nil, false)
 		}
 		if poolProfs, err := s.m.pg.PoolProfiles(); err == nil {
 			for _, p := range poolProfs {
-				addProfile(p.ID, nil)
+				addProfile(p.ID, nil, false)
 			}
 		}
 	}
@@ -1032,12 +1033,13 @@ func (s *Server) classifyChatScanIntentWithLLM(
 	detectedTargets []string,
 	workspacePath string,
 	hasAttachments bool,
+	overrideProfileID int64,
 ) quickscan.ChatScanIntent {
 	if hard, decided := quickscan.CheckHardIntentControls(userMsg, scanEngine); decided {
 		return hard
 	}
 
-	cands := s.resolveQuickScanCandidates(0)
+	cands := s.resolveQuickScanCandidates(overrideProfileID)
 	if len(cands) == 0 {
 		log.Printf("[intent-gate] no classifier LLM available -> fail-safe chat mode")
 		return quickscan.ChatScanIntent{
@@ -1050,7 +1052,11 @@ func (s *Server) classifyChatScanIntentWithLLM(
 
 	prompt := quickscan.BuildChatIntentClassifierPrompt(userMsg, scanEngine, detectedTargets, workspacePath, hasAttachments)
 	maxAttempts := len(cands)
-	if maxAttempts > 3 {
+	if overrideProfileID > 0 {
+		// When the operator explicitly picked a model in /chat, honor that override directly
+		// instead of silently routing through default/other models.
+		maxAttempts = 1
+	} else if maxAttempts > 3 {
 		maxAttempts = 3
 	}
 	var lastErr error
@@ -1111,9 +1117,10 @@ func (s *Server) parseQuickScanDirectiveWithLLM(
 	userMsg, workspacePath string,
 	fallbackTargets []string,
 	defaultTemplate, defaultOp string,
+	overrideProfileID int64,
 ) quickscan.DirectiveAssignment {
 	fallback := quickscan.DefaultDirectiveAssignment(userMsg, workspacePath, fallbackTargets, defaultTemplate, defaultOp)
-	prov, cfg, slot, modelName, err := s.resolveQuickScanProvider(0)
+	prov, cfg, slot, modelName, err := s.resolveQuickScanProvider(overrideProfileID)
 	if err != nil || prov == nil {
 		return fallback
 	}

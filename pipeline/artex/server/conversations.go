@@ -107,6 +107,9 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "The specified LLM profile does not exist or is not usable (no API key for the key-requiring formats)")
 			return
 		}
+		if s.llmHealth != nil {
+			s.llmHealth.Reset(*req.LLMProfileID)
+		}
 	}
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
@@ -139,6 +142,9 @@ func (s *Server) pgUpdateConversation(w http.ResponseWriter, r *http.Request) {
 		if _, ok := s.loadProfileConfig(*req.LLMProfileID); !ok {
 			writeErr(w, 400, "The specified LLM profile does not exist or is not usable (no API key for the key-requiring formats)")
 			return
+		}
+		if s.llmHealth != nil {
+			s.llmHealth.Reset(*req.LLMProfileID)
 		}
 	}
 	if err := pg.UpdateConversationProfile(c.ID, req.LLMProfileID); err != nil {

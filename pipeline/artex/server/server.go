@@ -591,7 +591,9 @@ func (s *Server) effectiveProfileForAgent(agentKey string, pinID *int64) *int64 
 // immediately takes effect even when the agent has a default binding.
 func (s *Server) resolveChatAgent(c *db.Conversation) *agent.ChatAgent {
 	if c != nil && c.LLMProfileID != nil {
-		if pa := s.chatAgentForProfile(*c.LLMProfileID); pa != nil {
+		// Explicit per-conversation model pick in /chat strictly overrides default/role
+		// routing and failover chains — always run directly on the chosen profile.
+		if pa := s.chatAgentForProfileMode(*c.LLMProfileID, false); pa != nil {
 			return pa
 		}
 	}
@@ -672,10 +674,22 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 }
 
 // chatAgentForProfile returns a ChatAgent built from a specific LLM profile, cached
-// per profile id. Returns nil if the profile is missing or has no API key.
+// per profile id (using bound-fallback policy when enabled). Returns nil if the profile
+// is missing or has no API key.
 func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
+	return s.chatAgentForProfileMode(id, true)
+}
+
+// chatAgentForProfileMode builds and caches a ChatAgent for profile id.
+// When allowFallback is false (explicit user model override in /chat), the provider
+// is used directly without wrapping it in the global failover/default routing chain.
+func (s *Server) chatAgentForProfileMode(id int64, allowFallback bool) *agent.ChatAgent {
+	cacheKey := id
+	if !allowFallback {
+		cacheKey = -id
+	}
 	s.profMu.Lock()
-	cached := s.profChatAgents[id]
+	cached := s.profChatAgents[cacheKey]
 	s.profMu.Unlock()
 	if cached != nil {
 		return cached
@@ -684,8 +698,12 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	if !ok {
 		return nil
 	}
+	wiredProv := prov
+	if allowFallback {
+		wiredProv = s.poolForBinding(id, prov, cfg)
+	}
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
-	ca := agent.NewChatAgent(s.poolForBinding(id, prov, cfg), cfg.Model, s.m.dir, tx, cfg.CompactionWindow())
+	ca := agent.NewChatAgent(wiredProv, cfg.Model, s.m.dir, tx, cfg.CompactionWindow())
 	ca.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	ca.SetWebSearch(s.m.WebSearchOpts())
 	ca.SetGuard(s.chatGuard())
@@ -693,10 +711,10 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	ca.SetMaxTokens(maxTokensResolver(cfg))
 	ca.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (read per run)
 	s.profMu.Lock()
-	if ex := s.profChatAgents[id]; ex != nil { // lost the race → keep the winner
+	if ex := s.profChatAgents[cacheKey]; ex != nil { // lost the race → keep the winner
 		ca = ex
 	} else {
-		s.profChatAgents[id] = ca
+		s.profChatAgents[cacheKey] = ca
 	}
 	s.profMu.Unlock()
 	return ca

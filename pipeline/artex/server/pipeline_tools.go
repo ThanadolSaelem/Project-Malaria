@@ -777,6 +777,9 @@ func (s *Server) runTargetAssessment(ctx context.Context, params targetAssessmen
 				op = "full"
 			}
 			quickPID, _ := s.quickScanLLMSettings()
+			if params.LLMProfileID > 0 {
+				quickPID = params.LLMProfileID
+			}
 			prof := db.TaskScanProfile{
 				TaskID:              artexTaskID,
 				ScanMode:            op,
@@ -898,10 +901,10 @@ func firstWorkspacePathFromAttachments(atts []chatAttachment) string {
 // attached files / shared /workspace folders — so the operator never has to manually
 // instruct the model to "create task".
 func (s *Server) ensureAutoPipeline(ctx context.Context, prompt, workspacePath string, convID int64, agentKey string, atts []chatAttachment, allowPromptOnly bool) (*autoPipelineResult, error) {
-	return s.ensureAutoPipelineWithEngine(ctx, prompt, workspacePath, convID, agentKey, atts, allowPromptOnly, "")
+	return s.ensureAutoPipelineWithEngine(ctx, prompt, workspacePath, convID, agentKey, atts, allowPromptOnly, "", 0)
 }
 
-func (s *Server) ensureAutoPipelineWithEngine(ctx context.Context, prompt, workspacePath string, convID int64, agentKey string, atts []chatAttachment, allowPromptOnly bool, engineOverride string) (*autoPipelineResult, error) {
+func (s *Server) ensureAutoPipelineWithEngine(ctx context.Context, prompt, workspacePath string, convID int64, agentKey string, atts []chatAttachment, allowPromptOnly bool, engineOverride string, llmProfileID int64) (*autoPipelineResult, error) {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return nil, fmt.Errorf("server unavailable")
 	}
@@ -937,6 +940,7 @@ func (s *Server) ensureAutoPipelineWithEngine(ctx context.Context, prompt, works
 			ConversationID:     convID,
 			ConversationAgent:  agentKey,
 			WorkspacePath:      wsPath,
+			LLMProfileID:       llmProfileID,
 			ScanEngineOverride: engineOverride,
 		})
 		if err != nil {
@@ -1004,8 +1008,13 @@ func (s *Server) ensureAutoPipelineWithEngine(ctx context.Context, prompt, works
 	if wsPath != "" {
 		fullGoal = fmt.Sprintf("%s (Shared Workspace: %s)", goal, wsPath)
 	}
+	var fileTaskLLMs []int64
+	if llmProfileID > 0 {
+		fileTaskLLMs = []int64{llmProfileID}
+	}
 	t, terr := s.m.CreateTaskWithOptions(title, fullGoal, db.TaskCreateOptions{
-		Name: title,
+		Name:          title,
+		LLMProfileIDs: fileTaskLLMs,
 	})
 	if terr != nil {
 		return nil, fmt.Errorf("create ARTEX audit task failed: %w", terr)
@@ -1095,14 +1104,18 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 	}
 
 	scNow := s.loadSharedContext()
+	convProfileID := int64(0)
+	if c.LLMProfileID != nil && *c.LLMProfileID > 0 {
+		convProfileID = *c.LLMProfileID
+	}
 	wsPath := firstWorkspacePathFromAttachments(atts)
 	if wsPath == "" {
 		wsPath = strings.TrimSpace(scNow.WorkspacePath)
 	}
 	fallbackTargets := s.extractUnlinkedChatTargets(c.ID, userMsg)
 
-	// LLM Prompt-First Semantic Intent Router (works for BOTH Quick Scan and Deep Scan).
-	intent := s.classifyChatScanIntentWithLLM(ctx, userMsg, scNow.ScanEngine, fallbackTargets, wsPath, len(atts) > 0)
+	// LLM Prompt-First Semantic Intent Router (honors explicit /chat model override directly).
+	intent := s.classifyChatScanIntentWithLLM(ctx, userMsg, scNow.ScanEngine, fallbackTargets, wsPath, len(atts) > 0, convProfileID)
 	if !intent.ShouldCreateTask {
 		return chatOnlyIntentGuard(intent, scNow.ScanEngine)
 	}
@@ -1119,7 +1132,7 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 	if effEngine == "quick" {
 		// Run the single Quick Scan LLM dispatcher to extract grounded targets/gates/excludes/auth.
 		if len(fallbackTargets) > 0 || wsPath != "" || strings.Contains(strings.ToLower(userMsg), "sast") || strings.Contains(strings.ToLower(userMsg), "quick scan") || intent.OverrideEngine != "" {
-			assigned := s.parseQuickScanDirectiveWithLLM(ctx, userMsg, wsPath, fallbackTargets, scNow.ComplianceTemplate, scNow.ScanMode)
+			assigned := s.parseQuickScanDirectiveWithLLM(ctx, userMsg, wsPath, fallbackTargets, scNow.ComplianceTemplate, scNow.ScanMode, convProfileID)
 			// Layer 2 LLM fail-safe veto: unless the user typed an explicit /scan slash command,
 			// respect should_start_scan=false from the Quick Scan model and keep the turn in chat.
 			if intent.OverrideEngine == "" && !strings.HasPrefix(strings.TrimSpace(userMsg), "/") && assigned.ShouldStartScan != nil && !*assigned.ShouldStartScan {
@@ -1147,6 +1160,7 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 						ConversationID:     c.ID,
 						ConversationAgent:  c.AgentKey,
 						WorkspacePath:      wsPath,
+						LLMProfileID:       convProfileID,
 						ScanEngineOverride: "quick",
 					})
 					if rerr == nil && res != nil && res.TaskID > 0 {
@@ -1154,7 +1168,7 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 						taskObj, _ = s.m.Task(strconv.FormatInt(tid, 10))
 					}
 				} else {
-					res, rerr := s.ensureAutoPipelineWithEngine(ctx, userMsg, assigned.SourcePath, c.ID, c.AgentKey, atts, true, "quick")
+					res, rerr := s.ensureAutoPipelineWithEngine(ctx, userMsg, assigned.SourcePath, c.ID, c.AgentKey, atts, true, "quick", convProfileID)
 					if rerr == nil && res != nil && res.TaskID > 0 {
 						tid = res.TaskID
 						taskObj, _ = s.m.Task(strconv.FormatInt(tid, 10))
@@ -1163,6 +1177,9 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 
 				if tid > 0 && taskObj != nil {
 					quickPID, _ := s.quickScanLLMSettings()
+					if convProfileID > 0 {
+						quickPID = convProfileID
+					}
 					prof := db.TaskScanProfile{
 						TaskID:              tid,
 						ScanMode:            assigned.Operation,
@@ -1222,7 +1239,7 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 		return ""
 	}
 
-	res, err := s.ensureAutoPipelineWithEngine(ctx, userMsg, "", c.ID, c.AgentKey, atts, false, effEngine)
+	res, err := s.ensureAutoPipelineWithEngine(ctx, userMsg, "", c.ID, c.AgentKey, atts, false, effEngine, convProfileID)
 	if err != nil {
 		log.Printf("[pipeline] auto-onboard chat conv=%d failed: %v", c.ID, err)
 		return ""
