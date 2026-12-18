@@ -442,28 +442,16 @@ def load_studio_config() -> dict[str, Any]:
                 data = json.loads(STUDIO_CONFIG_FILE.read_text(encoding="utf-8"))
                 if isinstance(data, dict) and isinstance(data.get("slots"), list):
                     defaults_by_id = {s["id"]: s for s in _default_slots()}
-                    deleted_builtins = {
-                        str(x).strip()
-                        for x in (data.get("deleted_builtin_slots") or [])
-                        if str(x).strip()
-                    }
                     merged_slots = []
-                    seen = set()
                     for s in data["slots"]:
                         sid = s.get("id")
-                        if sid in deleted_builtins:
-                            continue
                         if sid in defaults_by_id:
-                            merged = {**defaults_by_id[sid], **s}
-                            merged_slots.append(merged)
-                            seen.add(sid)
+                            # Backfill any newly added schema fields without resurrecting deleted slots.
+                            merged_slots.append({**defaults_by_id[sid], **s})
                         else:
                             merged_slots.append(s)
-                    for sid, ds in defaults_by_id.items():
-                        if sid not in seen and sid not in deleted_builtins:
-                            merged_slots.append(ds)
                     data["slots"] = merged_slots
-                    data["deleted_builtin_slots"] = sorted(deleted_builtins)
+                    data.pop("deleted_builtin_slots", None)
                     data["role_routing"] = _normalize_role_routing(data.get("role_routing"))
                     return data
             except Exception:
@@ -2010,8 +1998,6 @@ def create_slot(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def delete_slot(slot_id: str) -> dict[str, Any]:
-    builtin_ids = {s["id"] for s in _default_slots()}
-
     with _STUDIO_LOCK:
         data = load_studio_config()
         target = next((s for s in data["slots"] if s.get("id") == slot_id), None)
@@ -2022,10 +2008,7 @@ def delete_slot(slot_id: str) -> dict[str, Any]:
         if port > 0:
             _stop_port(port)
         data["slots"] = [s for s in data["slots"] if s.get("id") != slot_id]
-        if slot_id in builtin_ids:
-            deleted = set(data.get("deleted_builtin_slots") or [])
-            deleted.add(slot_id)
-            data["deleted_builtin_slots"] = sorted(deleted)
+        data.pop("deleted_builtin_slots", None)
         # Clear any role_routing entry pointing to the deleted slot.
         rr = _normalize_role_routing(data.get("role_routing"))
         for role_key, rc in rr.items():
