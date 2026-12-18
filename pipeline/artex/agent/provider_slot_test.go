@@ -73,4 +73,16 @@ func TestConfigLocalEndpointClassification(t *testing.T) {
 	if (Config{Format: "openai", BaseURL: "https://api.example.test/v1"}).IsLocalEndpoint() {
 		t.Fatal("cloud endpoint was classified local")
 	}
+	// Cloud aliases routed via LiteLLM (e.g. NVIDIA NIM, OpenRouter) must NEVER receive id_slot.
+	for _, cloudModel := range []string{"nim", "or-glm", "openrouter/anthropic/claude-3.5-sonnet", "gpt-4o", "claude-3-7-sonnet"} {
+		if (Config{Format: "openai", BaseURL: "http://litellm:4000/v1", Model: cloudModel}).IsLocalEndpoint() {
+			t.Errorf("cloud LiteLLM alias %q was classified local (would leak id_slot)", cloudModel)
+		}
+	}
+	// Local llama-server models routed via LiteLLM remain local so KV slot pinning works.
+	for _, localModel := range []string{"qwen3-5-9b-ud-q4-k-xl", "ternary-bonsai-2-5-27b", "dark-frost-35b-ud-iq4-xs-00001-of-00002"} {
+		if !(Config{Format: "openai", BaseURL: "http://litellm:4000/v1", Model: localModel}).IsLocalEndpoint() {
+			t.Errorf("local LiteLLM model %q was NOT classified local", localModel)
+		}
+	}
 }

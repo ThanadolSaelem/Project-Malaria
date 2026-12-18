@@ -173,26 +173,64 @@ func normalizeOllamaBaseURL(raw string) string {
 // usable. Ollama (local server) is keyless; every cloud format needs one.
 func (c Config) NeedsAPIKey() bool { return c.Format != FormatOllama }
 
+// isCloudProxyModel reports whether a model alias routed through a local proxy
+// (such as LiteLLM at http://litellm:4000/v1) actually targets an external cloud
+// API (NVIDIA NIM, OpenRouter, OpenAI, Anthropic, Gemini, etc.) that rejects
+// llama.cpp-specific fields like `id_slot`.
+func isCloudProxyModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return false
+	}
+	switch m {
+	case "nim", "nvidia", "openrouter", "openai", "anthropic", "gemini", "claude", "gpt", "deepseek-chat", "deepseek-reasoner":
+		return true
+	}
+	for _, pref := range []string{
+		"nim/", "nim-", "nvidia/", "nvidia-",
+		"or-", "openrouter/",
+		"openai/", "gpt-4", "gpt-5", "o1-", "o3-", "o4-",
+		"anthropic/", "claude-",
+		"gemini-", "gemini/", "google/",
+		"groq/", "together/", "fireworks/", "mistral/", "cohere/", "bedrock/", "vertex_ai/", "azure/",
+	} {
+		if strings.HasPrefix(m, pref) {
+			return true
+		}
+	}
+	return false
+}
+
 func isLocalOrCompactEndpoint(c Config) bool {
 	if c.Format == FormatOllama {
 		return true
 	}
 	b := strings.ToLower(strings.TrimSpace(c.BaseURL))
 	m := strings.ToLower(strings.TrimSpace(c.Model))
+	// External cloud providers routed through LiteLLM (e.g. NVIDIA NIM, OpenRouter)
+	// must NEVER be treated as local llama-server endpoints, or id_slot causes HTTP 400.
+	if isCloudProxyModel(m) {
+		return false
+	}
 	if u, err := url.Parse(b); err == nil {
 		host := strings.ToLower(u.Hostname())
 		if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "host.docker.internal" {
 			return true
 		}
 	}
-	if strings.Contains(b, "litellm:4000") || strings.Contains(b, ":8090") || strings.Contains(b, ":8091") || strings.Contains(b, ":8092") || strings.Contains(b, ":8093") || strings.Contains(b, ":8094") || strings.Contains(b, ":8095") || strings.Contains(b, ":11434") {
+	if strings.Contains(b, "litellm:4000") ||
+		strings.Contains(b, ":8090") || strings.Contains(b, ":8091") || strings.Contains(b, ":8092") ||
+		strings.Contains(b, ":8093") || strings.Contains(b, ":8094") || strings.Contains(b, ":8095") ||
+		strings.Contains(b, ":8096") || strings.Contains(b, ":8097") || strings.Contains(b, ":8098") ||
+		strings.Contains(b, ":8099") || strings.Contains(b, ":11434") {
 		return true
 	}
-	if strings.Contains(m, "dark-frost") || strings.Contains(m, "cyber-frost") || strings.Contains(m, "inkling") {
+	if strings.Contains(m, "dark-frost") || strings.Contains(m, "cyber-frost") || strings.Contains(m, "inkling") ||
+		strings.Contains(m, "bonsai") || strings.Contains(m, "qwen3-5") || strings.Contains(m, "qwen3.5") {
 		return true
 	}
 	switch m {
-	case "inkling", "inkling2", "inkling-2-mini", "cyber-model", "cyber-tiel", "cybermodel", "orchestrator", "exploit-specialist":
+	case "inkling", "inkling2", "inkling-2-mini", "cyber-model", "cyber-tiel", "cybermodel", "orchestrator", "exploit-specialist", "summarizer":
 		return true
 	}
 	return false

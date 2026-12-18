@@ -57,6 +57,11 @@ ENGINE_CANDIDATES = [
         "path": str(Path.home() / ".unsloth" / "llama.cpp" / "build" / "bin" / "llama-server"),
     },
     {
+        "id": "prismml",
+        "label": "PrismML llama.cpp (~/.prismml · Ternary PTQ1_0 / PQ2_0 + MTP)",
+        "path": str(Path.home() / ".prismml" / "llama.cpp" / "llama-server"),
+    },
+    {
         "id": "local-master",
         "label": "Local Source Build (~/.local/src/llama.cpp)",
         "path": str(Path.home() / ".local" / "src" / "llama.cpp" / "build" / "bin" / "llama-server"),
@@ -710,6 +715,7 @@ def _filesystem_roots(studio: dict[str, Any]) -> list[dict[str, str]]:
         ("Models", str(Path.home() / "models")),
         ("HuggingFace", str(Path.home() / ".cache" / "huggingface" / "hub")),
         ("Unsloth", str(Path.home() / ".unsloth")),
+        ("PrismML", str(Path.home() / ".prismml")),
         ("Volumes", "/Volumes"),
         ("Root /", "/"),
     ]
@@ -1117,6 +1123,16 @@ def build_slot_argv(slot: dict[str, Any], include_sandbox: bool = True) -> list[
             "--spec-draft-p-min", "0",
             "-ngld", str(int(slot.get("gpu_layers") or 99)),
         ])
+    elif spec_mode == "mtp" and not slot.get("draft_model_path"):
+        # Integrated MTP head inside the GGUF (e.g. Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf):
+        # Apple Silicon Metal preset uses n_min=0, n_max=1 (or configured draft_n_max), p_min=0.6.
+        n_max = max(1, int(slot.get("draft_n_max") or 1))
+        argv.extend([
+            "--spec-type", "draft-mtp",
+            "--spec-draft-n-min", "0",
+            "--spec-draft-n-max", str(n_max),
+            "--spec-draft-p-min", "0.6",
+        ])
     elif spec_mode == "auto" and not is_inkling:
         # Avoid --spec-default (n-gram self-speculative copy) on Inkling-2-Mini models,
         # which can amplify verbatim repetition loops on long contexts.
@@ -1167,9 +1183,21 @@ def build_slot_argv(slot: dict[str, Any], include_sandbox: bool = True) -> list[
     argv.append("--jinja")
 
     effort = str(slot.get("reasoning_effort") or "").strip().lower()
-    is_qwen4_family = any(k in model_low for k in ("qwen4", "dark-frost", "cyber-frost"))
-    is_qwen3_family = (not is_qwen4_family) and any(k in model_low for k in ("qwen3", "qwen3.5", "qwen35"))
-    if is_qwen4_family:
+    is_bonsai_qwen38 = any(k in model_low for k in ("bonsai", "qwen3.8", "qwen38"))
+    is_qwen4_family = (not is_bonsai_qwen38) and any(k in model_low for k in ("qwen4", "dark-frost", "cyber-frost"))
+    is_qwen3_family = (not is_bonsai_qwen38) and (not is_qwen4_family) and any(k in model_low for k in ("qwen3", "qwen3.5", "qwen35"))
+    if is_bonsai_qwen38:
+        # Qwen3.8 / Ternary-Bonsai-2.5 Jinja template supports:
+        #   - enable_thinking: false (non-thinking / fast JSON)
+        #   - enable_thinking: true + reasoning_effort in ('xhigh', 'medium', 'low')
+        # Passing 'none', 'off', or 'high' into reasoning_effort raises a Jinja exception (HTTP 500)!
+        if effort in ("none", "off"):
+            argv.extend(["--chat-template-kwargs", json.dumps({"enable_thinking": False})])
+        elif effort == "high":
+            argv.extend(["--chat-template-kwargs", json.dumps({"enable_thinking": True, "reasoning_effort": "xhigh"})])
+        elif effort in ("low", "medium", "xhigh"):
+            argv.extend(["--chat-template-kwargs", json.dumps({"enable_thinking": True, "reasoning_effort": effort})])
+    elif is_qwen4_family:
         if effort == "medium":
             # Qwen4 / Frost Jinja templates only accept: xhigh, high, low, off (medium raises HTTP 500!).
             # Map medium -> low so multi-slot parallel runs stay fast and stay within worker turn budgets.

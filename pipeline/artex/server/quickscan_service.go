@@ -74,34 +74,123 @@ func (s *Server) stopQuickScan(taskID int64) {
 	}
 }
 
-func (s *Server) resolveQuickScanProvider(overrideProfileID int64) (llm.Provider, agent.Config, *int, string, error) {
-	pid := overrideProfileID
-	globalPID, globalSlot := s.quickScanLLMSettings()
-	if pid <= 0 {
-		pid = globalPID
+type quickScanProviderCandidate struct {
+	ProfileID int64
+	Prov      llm.Provider
+	Cfg       agent.Config
+	Slot      *int
+	ModelName string
+}
+
+func isFastLocalClassifierModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	return strings.Contains(m, "bonsai") ||
+		strings.Contains(m, "qwen3-5-9b") ||
+		strings.Contains(m, "qwen3.5-9b") ||
+		strings.Contains(m, "qwen2.5-3b") ||
+		m == "summarizer"
+}
+
+// resolveQuickScanCandidates returns an ordered, health-aware list of LLM candidates
+// for Quick Scan & Chat Intent Routing. Healthy configured/fast local models come first;
+// circuit-broken profiles in cooldown are deferred so intent routing never stalls on a
+// stopped heavy model when a fast local model or failover provider is healthy.
+func (s *Server) resolveQuickScanCandidates(overrideProfileID int64) []quickScanProviderCandidate {
+	var healthy, cooling []quickScanProviderCandidate
+	seen := map[int64]bool{}
+	seenModel := map[string]bool{}
+
+	isCooling := func(pid int64) bool {
+		return pid > 0 && s != nil && s.llmHealth != nil && s.llmHealth.IsOpen(pid)
 	}
-	var cfg agent.Config
-	var ok bool
-	var slot *int
-	if pid > 0 {
-		cfg, ok = s.loadProfileConfig(pid)
-		if ok && pid == globalPID {
+	addProfile := func(pid int64, slot *int) {
+		if pid <= 0 || seen[pid] {
+			return
+		}
+		cfg, ok := s.loadProfileConfig(pid)
+		if !ok || strings.TrimSpace(cfg.Model) == "" {
+			return
+		}
+		prov, err := cfg.NewProvider()
+		if err != nil || prov == nil {
+			return
+		}
+		seen[pid] = true
+		seenModel[strings.ToLower(strings.TrimSpace(cfg.Model))] = true
+		cand := quickScanProviderCandidate{
+			ProfileID: pid,
+			Prov:      prov,
+			Cfg:       cfg,
+			Slot:      slot,
+			ModelName: cfg.Model,
+		}
+		if isCooling(pid) {
+			cooling = append(cooling, cand)
+		} else {
+			healthy = append(healthy, cand)
+		}
+	}
+
+	globalPID, globalSlot := s.quickScanLLMSettings()
+	if overrideProfileID > 0 {
+		var slot *int
+		if overrideProfileID == globalPID {
 			slot = globalSlot
 		}
+		addProfile(overrideProfileID, slot)
 	}
-	if !ok {
-		s.cfgMu.Lock()
-		cfg = s.llmCfg
-		s.cfgMu.Unlock()
-		if cfg.Model == "" {
-			return nil, cfg, nil, "", fmt.Errorf("no LLM profile configured for Quick Scan")
+	if globalPID > 0 {
+		addProfile(globalPID, globalSlot)
+	}
+
+	// Next prefer any healthy fast local model (Bonsai 2.5, Qwen3.5-9B, Summarizer)
+	// before falling back to the heavy active model or general failover pool.
+	if s != nil && s.m != nil && s.m.pg != nil {
+		if profs, err := s.m.pg.ListProfiles(); err == nil {
+			for _, p := range profs {
+				if isFastLocalClassifierModel(p.Model) {
+					addProfile(p.ID, nil)
+				}
+			}
+		}
+		if active, err := s.m.pg.ActiveProfile(); err == nil && active != nil {
+			addProfile(active.ID, nil)
+		}
+		if poolProfs, err := s.m.pg.PoolProfiles(); err == nil {
+			for _, p := range poolProfs {
+				addProfile(p.ID, nil)
+			}
 		}
 	}
-	prov, err := cfg.NewProvider()
-	if err != nil {
-		return nil, cfg, slot, cfg.Model, err
+
+	// Final fallback to in-memory s.llmCfg if not already listed.
+	if s != nil {
+		s.cfgMu.Lock()
+		cfg := s.llmCfg
+		s.cfgMu.Unlock()
+		if m := strings.TrimSpace(cfg.Model); m != "" && !seenModel[strings.ToLower(m)] {
+			if prov, err := cfg.NewProvider(); err == nil && prov != nil {
+				healthy = append(healthy, quickScanProviderCandidate{
+					ProfileID: 0,
+					Prov:      prov,
+					Cfg:       cfg,
+					Slot:      nil,
+					ModelName: m,
+				})
+			}
+		}
 	}
-	return prov, cfg, slot, cfg.Model, nil
+
+	return append(healthy, cooling...)
+}
+
+func (s *Server) resolveQuickScanProvider(overrideProfileID int64) (llm.Provider, agent.Config, *int, string, error) {
+	cands := s.resolveQuickScanCandidates(overrideProfileID)
+	if len(cands) == 0 {
+		return nil, agent.Config{}, nil, "", fmt.Errorf("no LLM profile configured for Quick Scan")
+	}
+	top := cands[0]
+	return top.Prov, top.Cfg, top.Slot, top.ModelName, nil
 }
 
 func (s *Server) resolveTaskTargetURL(taskID int64, t *Task) string {
@@ -948,9 +1037,9 @@ func (s *Server) classifyChatScanIntentWithLLM(
 		return hard
 	}
 
-	prov, cfg, slot, modelName, err := s.resolveQuickScanProvider(0)
-	if err != nil || prov == nil {
-		log.Printf("[intent-gate] no classifier LLM available (%v) -> fail-safe chat mode", err)
+	cands := s.resolveQuickScanCandidates(0)
+	if len(cands) == 0 {
+		log.Printf("[intent-gate] no classifier LLM available -> fail-safe chat mode")
 		return quickscan.ChatScanIntent{
 			ShouldCreateTask: false,
 			Category:         "llm_unavailable_failsafe",
@@ -959,42 +1048,59 @@ func (s *Server) classifyChatScanIntentWithLLM(
 		}
 	}
 
-	clsCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	if slot != nil && cfg.IsLocalEndpoint() {
-		clsCtx = agent.WithLLMSlot(clsCtx, *slot)
-	}
-
 	prompt := quickscan.BuildChatIntentClassifierPrompt(userMsg, scanEngine, detectedTargets, workspacePath, hasAttachments)
-	started := time.Now()
-	msg, cerr := completeQuickScanJSON(
-		clsCtx,
-		prov,
-		cfg,
-		slot,
-		quickscan.ChatIntentClassifierSystemPrompt,
-		[]llm.Message{llm.UserText(prompt)},
-		160,
-	)
-	if cerr != nil {
-		log.Printf("[intent-gate] LLM classify error (%s, %dms): %v -> fail-safe chat mode",
-			modelName, time.Since(started).Milliseconds(), cerr)
-		return quickscan.ChatScanIntent{
-			ShouldCreateTask: false,
-			Category:         "llm_unavailable_failsafe",
-			Confidence:       0,
-			Reason:           fmt.Sprintf("intent classifier request failed (%v) — fail-safe to chat", cerr),
-			ModelUsed:        modelName,
+	maxAttempts := len(cands)
+	if maxAttempts > 3 {
+		maxAttempts = 3
+	}
+	var lastErr error
+	var lastModel string
+	for i := 0; i < maxAttempts; i++ {
+		cand := cands[i]
+		lastModel = cand.ModelName
+		clsCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		if cand.Slot != nil && cand.Cfg.IsLocalEndpoint() {
+			clsCtx = agent.WithLLMSlot(clsCtx, *cand.Slot)
 		}
+		started := time.Now()
+		msg, cerr := completeQuickScanJSON(
+			clsCtx,
+			cand.Prov,
+			cand.Cfg,
+			cand.Slot,
+			quickscan.ChatIntentClassifierSystemPrompt,
+			[]llm.Message{llm.UserText(prompt)},
+			160,
+		)
+		cancel()
+		if cerr != nil {
+			lastErr = cerr
+			log.Printf("[intent-gate] LLM classify attempt %d/%d failed (%s, %dms): %v",
+				i+1, maxAttempts, cand.ModelName, time.Since(started).Milliseconds(), cerr)
+			if cand.ProfileID > 0 && s.llmHealth != nil {
+				s.llmHealth.Trip(cand.ProfileID, cerr.Error(), false)
+			}
+			continue
+		}
+		if cand.ProfileID > 0 && s.llmHealth != nil {
+			s.llmHealth.Pass(cand.ProfileID)
+		}
+		intent, perr := quickscan.ParseChatIntentClassification(msg.Text(), cand.ModelName)
+		log.Printf("[intent-gate] model=%s elapsed=%dms category=%s conf=%.2f create_task=%v reason=%s",
+			cand.ModelName, time.Since(started).Milliseconds(), intent.Category, intent.Confidence, intent.ShouldCreateTask, intent.Reason)
+		if perr != nil {
+			log.Printf("[intent-gate] JSON parse fallback (%s): %v", cand.ModelName, perr)
+		}
+		return intent
 	}
 
-	intent, perr := quickscan.ParseChatIntentClassification(msg.Text(), modelName)
-	log.Printf("[intent-gate] model=%s elapsed=%dms category=%s conf=%.2f create_task=%v reason=%s",
-		modelName, time.Since(started).Milliseconds(), intent.Category, intent.Confidence, intent.ShouldCreateTask, intent.Reason)
-	if perr != nil {
-		log.Printf("[intent-gate] JSON parse fallback (%s): %v", modelName, perr)
+	return quickscan.ChatScanIntent{
+		ShouldCreateTask: false,
+		Category:         "llm_unavailable_failsafe",
+		Confidence:       0,
+		Reason:           fmt.Sprintf("intent classifier failed after %d candidate(s) (%v) — fail-safe to chat", maxAttempts, lastErr),
+		ModelUsed:        lastModel,
 	}
-	return intent
 }
 
 // parseQuickScanDirectiveWithLLM uses the fast single Quick Scan model (e.g. Qwen3.5-9B)
