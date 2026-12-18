@@ -442,10 +442,17 @@ def load_studio_config() -> dict[str, Any]:
                 data = json.loads(STUDIO_CONFIG_FILE.read_text(encoding="utf-8"))
                 if isinstance(data, dict) and isinstance(data.get("slots"), list):
                     defaults_by_id = {s["id"]: s for s in _default_slots()}
+                    deleted_builtins = {
+                        str(x).strip()
+                        for x in (data.get("deleted_builtin_slots") or [])
+                        if str(x).strip()
+                    }
                     merged_slots = []
                     seen = set()
                     for s in data["slots"]:
                         sid = s.get("id")
+                        if sid in deleted_builtins:
+                            continue
                         if sid in defaults_by_id:
                             merged = {**defaults_by_id[sid], **s}
                             merged_slots.append(merged)
@@ -453,9 +460,10 @@ def load_studio_config() -> dict[str, Any]:
                         else:
                             merged_slots.append(s)
                     for sid, ds in defaults_by_id.items():
-                        if sid not in seen:
+                        if sid not in seen and sid not in deleted_builtins:
                             merged_slots.append(ds)
                     data["slots"] = merged_slots
+                    data["deleted_builtin_slots"] = sorted(deleted_builtins)
                     data["role_routing"] = _normalize_role_routing(data.get("role_routing"))
                     return data
             except Exception:
@@ -2003,8 +2011,6 @@ def create_slot(payload: dict[str, Any]) -> dict[str, Any]:
 
 def delete_slot(slot_id: str) -> dict[str, Any]:
     builtin_ids = {s["id"] for s in _default_slots()}
-    if slot_id in builtin_ids:
-        return {"ok": False, "error": f"ไม่สามารถลบ Slot หลักของระบบ ({slot_id}) ได้"}
 
     with _STUDIO_LOCK:
         data = load_studio_config()
@@ -2016,6 +2022,16 @@ def delete_slot(slot_id: str) -> dict[str, Any]:
         if port > 0:
             _stop_port(port)
         data["slots"] = [s for s in data["slots"] if s.get("id") != slot_id]
+        if slot_id in builtin_ids:
+            deleted = set(data.get("deleted_builtin_slots") or [])
+            deleted.add(slot_id)
+            data["deleted_builtin_slots"] = sorted(deleted)
+        # Clear any role_routing entry pointing to the deleted slot.
+        rr = _normalize_role_routing(data.get("role_routing"))
+        for role_key, rc in rr.items():
+            if rc.get("mode") == "local" and rc.get("slot_id") == slot_id:
+                rr[role_key] = {"mode": "auto", "slot_id": "", "profile_id": None, "pinned_slot": None}
+        data["role_routing"] = rr
         save_studio_config(data)
         slots_snapshot = list(data["slots"])
 

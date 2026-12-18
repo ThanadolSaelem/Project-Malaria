@@ -302,8 +302,8 @@ export function LocalRoutingTab({
               size="icon"
               variant="ghost"
               className="size-7 text-muted-foreground hover:text-destructive"
-              aria-label="Delete linked profile"
-              title="ลบโปรไฟล์นี้"
+              aria-label="Unlink agent routing profile"
+              title="ยกเลิกเส้นทาง Agent (ถ้าต้องการลบ Local Model ออกจากระบบ ใช้ปุ่ม ลบโมเดล ด้านขวาบน)"
               disabled={deleting}
               onClick={() => void deleteBinding()}
             >

@@ -345,6 +345,9 @@ export function UnifiedModelsView({
       toast.error("ไม่สามารถลบโมเดลที่กำลังเป็น Active Route ได้ — กรุณาเปลี่ยนโมเดลหลักก่อน");
       return;
     }
+    if (typeof window !== "undefined" && !window.confirm(`ต้องการลบ Local Model "${slot.label}" ออกจากระบบใช่ไหม? (ระบบจะหยุดเซิร์ฟเวอร์และลบโปรไฟล์ที่เชื่อมอยู่ให้ด้วย)`)) {
+      return;
+    }
     try {
       const res = await studioApi<{ ok: boolean; error?: string }>("/slot/delete", {
         method: "POST",
@@ -699,6 +702,9 @@ export function UnifiedModelsView({
                       <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-muted-foreground">
                         <span>Local GGUF</span>
                         <span>· {Math.floor(s.ctx_size / 1024)}K ctx</span>
+                        {s.model_path && s.live.model_meta && !s.live.model_meta.exists && (
+                          <span className="text-destructive">· ไม่พบไฟล์</span>
+                        )}
                         {s.live.rss_gib > 0 && <span className="text-foreground">· {s.live.rss_gib} GiB</span>}
                         {s.live.timings.last_tg_tok_s !== null && (
                           <span className="text-foreground">· {s.live.timings.last_tg_tok_s} tok/s</span>

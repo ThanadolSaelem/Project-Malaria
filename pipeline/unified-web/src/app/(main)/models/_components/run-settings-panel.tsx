@@ -512,17 +512,18 @@ export function RunSettingsPanel({
               Start
             </Button>
           )}
-          {slot.custom && onDeleteSlot && !activeLinkedProfile && (
+          {onDeleteSlot && !activeLinkedProfile && (
             <Button
-              size="icon"
+              size="sm"
               variant="outline"
-              className="size-8 text-muted-foreground hover:text-destructive"
-              aria-label="Delete custom local model"
-              title="ลบ Local Model นี้"
+              className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:border-destructive/50 hover:bg-destructive/5 hover:text-destructive"
+              aria-label="Delete local model"
+              title="ลบ Local Model นี้ออกจากระบบ (หยุดเซิร์ฟเวอร์และลบโปรไฟล์ที่เชื่อมอยู่)"
               disabled={busyAction !== null}
               onClick={() => void onDeleteSlot(slot)}
             >
               <Trash2Icon className="size-3.5" />
+              <span className="hidden sm:inline">ลบโมเดล</span>
             </Button>
           )}
         </div>
