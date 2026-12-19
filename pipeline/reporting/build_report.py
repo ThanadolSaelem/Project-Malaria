@@ -566,14 +566,6 @@ class Report:
                     import logging as _lg
                     _lg.getLogger("build_report").warning("Stripped stray CJK characters from report text")
                     s = _CJK_RUN_RE.sub("", s)
-            # Normalize awkward Thai transliterations of standard technical units & clunky CTI phrases
-            s = re.sub(r"(\d)\s*กิกะไบต์", r"\1 GB", s)
-            s = re.sub(r"(\d)\s*เมกะไบต์", r"\1 MB", s)
-            s = re.sub(r"(\d)\s*เทราไบต์", r"\1 TB", s)
-            s = re.sub(r"(\d)\s*กิโลไบต์", r"\1 KB", s)
-            s = s.replace("กิกะไบต์", "GB").replace("เมกะไบต์", "MB").replace("เทราไบต์", "TB").replace("กิโลไบต์", "KB")
-            s = s.replace("แหล่งข่าวกรองสาธารณะอิสระ", "แหล่งข้อมูล CTI สาธารณะ")
-            s = s.replace("ข่าวกรองสาธารณะอิสระ", "CTI สาธารณะ")
             s = _fix_thai_latin_spacing(s)
             s = re.sub(r"  +", " ", s)
         return s
