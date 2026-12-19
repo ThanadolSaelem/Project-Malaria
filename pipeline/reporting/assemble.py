@@ -36,23 +36,23 @@ def build(spec_path, out_path, template=None, evidence_dir=None, style_profile=N
             if ty == "heading":
                 r.heading(b["text"], new_page=b.get("new_page", False))
             elif ty == "sub":
-                r.sub(b["text"], new_page=b.get("new_page", False))
+                r.sub(b["text"], new_page=b.get("new_page", False), indent_left=b.get("indent_left", 0))
             elif ty == "plain":
-                r.plain(b["text"], tab=b.get("tab", True))
+                r.plain(b["text"], tab=b.get("tab", True), spacing_pt=b.get("spacing_pt", 0.0), after=b.get("after", 0), keep=b.get("keep", False))
             elif ty == "bullet":
-                r.bullet(b["text"])
+                r.bullet(b["text"], spacing_pt=b.get("spacing_pt", 0.0))
             elif ty == "dash":
-                r.dash(b["text"])
+                r.dash(b["text"], cont=b.get("cont"), spacing_pt=b.get("spacing_pt", 0.0), cont_spacing_pt=b.get("cont_spacing_pt", 0.0), after=b.get("after", 0))
             elif ty == "numbered":
-                r.numbered(b["n"], b["text"])
+                r.numbered(b["n"], b["text"], cont=b.get("cont"), spacing_pt=b.get("spacing_pt", 0.0), cont_spacing_pt=b.get("cont_spacing_pt", 0.0), after=b.get("after", 0))
             elif ty == "lead":
-                r.lead(b["label"], b["text"])
+                r.lead(b["label"], b["text"], spacing_pt=b.get("spacing_pt", 0.0))
             elif ty == "status":
                 r.status(b["value"])
             elif ty == "note":
-                r.note(b["text"])
+                r.note(b["text"], spacing_pt=b.get("spacing_pt", 0.0))
             elif ty == "callout":
-                r.callout(b["text"], label=b.get("label", "หมายเหตุ: "))
+                r.callout(b["text"], label=b.get("label", "หมายเหตุ: "), spacing_pt=b.get("spacing_pt", 0.0))
             elif ty == "signature":
                 r.signature(b.get("date", ""),
                             unit=b.get("unit", "ฝ่ายปฏิบัติการทางไซเบอร์ สำนักปฏิบัติการ"))
@@ -78,7 +78,15 @@ def build(spec_path, out_path, template=None, evidence_dir=None, style_profile=N
             elif ty == "table":
                 rows = b["rows"]
                 widths = b.get("widths")  # None -> smart proportional column widths in r.table()
-                r.table(rows, widths, header=b.get("header", True), caption=b.get("caption", ""))
+                r.table(
+                    rows,
+                    widths,
+                    header=b.get("header", True),
+                    caption=b.get("caption", ""),
+                    new_page=b.get("new_page", False),
+                    col_align=b.get("col_align"),
+                    color_severity=b.get("color_severity", False),
+                )
             elif ty == "hash_grid":
                 r.hash_grid(b.get("items") or [], caption=b.get("caption", ""))
             elif ty == "diagram":

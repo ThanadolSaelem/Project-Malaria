@@ -259,33 +259,117 @@ def _auto_table_widths(rows, total_w):
         return [total_w]
 
     col_weights = []
+    min_caps = []
     hdr_row = rows[0] if rows else []
     for c in range(ncol):
         hdr_txt = str(hdr_row[c] if c < len(hdr_row) else "").strip()
         hdr_low = hdr_txt.lower()
-        body_lens = [len(str(r[c])) for r in rows[1:] if c < len(r)]
+        body_vals = [str(r[c]) for r in rows[1:] if c < len(r)]
+        body_lens = [len(v) for v in body_vals]
         avg_len = (sum(body_lens) / len(body_lens)) if body_lens else max(len(hdr_txt), 8)
         max_len = max(body_lens + [len(hdr_txt), 4])
 
-        # Heuristic clamps for well-known narrow columns
-        if any(k in hdr_low for k in ("ลำดับ", "ข้อ", "#", "no.")):
-            w = 8.0
-        elif any(k in hdr_low for k in ("ระดับเสี่ยง", "ความรุนแรง", "severity", "risk")):
+        if hdr_low in ("ลำดับ", "ลำดับที่", "ข้อ", "ข้อที่", "#", "no.", "no", "index") or hdr_low.startswith("ลำดับ"):
+            w = 8.5
+            mc = max(840, int(total_w * 0.095))
+        elif any(k in hdr_low for k in ("ระดับเสี่ยง", "ความรุนแรง", "ความเสี่ยง", "ระดับ", "severity", "risk")):
+            w = 15.0
+            mc = max(1300, int(total_w * 0.145))
+        elif any(k in hdr_low for k in ("สถานะ", "status")):
+            longest_status = max([len(v.strip()) for v in body_vals] + [len(hdr_txt), 6])
+            w = min(24.0, max(16.0, longest_status * 0.92))
+            mc = max(1500, int(total_w * 0.165))
+        elif any(k in hdr_low for k in ("วันที่", "date")):
             w = 15.5
-        elif any(k in hdr_low for k in ("ประเภท", "สถานะ", "tactic", "แหล่งหลักฐาน", "status")):
-            w = min(22.0, max(13.0, avg_len * 0.75))
+            mc = max(1380, int(total_w * 0.152))
+        elif any(k in hdr_low for k in ("แหล่งข้อมูล", "โดเมน", "หมวดหมู่", "ประเภท", "tactic", "แหล่งหลักฐาน", "threat actor")):
+            w = min(30.0, max(23.0, avg_len * 0.92))
+            mc = max(2480, int(total_w * 0.27))
         else:
-            w = min(72.0, max(16.0, avg_len * 0.85 + min(max_len, 80) * 0.22))
+            w = min(72.0, max(18.0, avg_len * 0.85 + min(max_len, 80) * 0.22))
+            mc = max(900, int(total_w * 0.10))
         col_weights.append(w)
+        min_caps.append(mc)
 
     total_weight = sum(col_weights) or float(ncol)
-    min_col_w = max(640, int(total_w * 0.08))
-    widths = [max(min_col_w, int(round(total_w * w / total_weight))) for w in col_weights]
-    # Normalize exact sum == total_w by adjusting the widest column
+    widths = [max(min_caps[idx], int(round(total_w * w / total_weight))) for idx, w in enumerate(col_weights)]
     diff = total_w - sum(widths)
     widest_idx = max(range(ncol), key=lambda idx: widths[idx])
     widths[widest_idx] += diff
     return widths
+
+
+def _insert_url_break_hints(text):
+    """Insert zero-width break opportunities after '/' inside long URLs so table cells wrap cleanly."""
+    def _brk(m):
+        u = m.group(0)
+        if len(u) <= 28:
+            return u
+        parts = u.split("://", 1)
+        if len(parts) == 2:
+            return parts[0] + "://" + parts[1].replace("/", "/\u200b")
+        return u.replace("/", "/\u200b")
+    return re.sub(r"https?://\S+", _brk, str(text or ""))
+
+
+def _fix_thai_latin_spacing(text):
+    """Restore missing spaces at obvious Thai<->Latin/bracket boundaries without altering URLs, paths, or emails."""
+    s = str(text or "")
+    tokens = []
+    def _stash(m):
+        tokens.append(m.group(0))
+        return f"\x00TK{len(tokens) - 1}\x00"
+    s = re.sub(r"https?://\S+|[\w.\-]+(?:@|\[\.\])[\w.\-\[\]]+|/[A-Za-z0-9_.\-/]+", _stash, s)
+    s = re.sub(r"\)([\u0e00-\u0e7f])", r") \1", s)
+    s = re.sub(r"([A-Za-z])([\u0e00-\u0e7f])", lambda m: (
+        m.group(0) if m.group(1) in ("x",) else f"{m.group(1)} {m.group(2)}"
+    ), s)
+    for i, tk in enumerate(tokens):
+        s = s.replace(f"\x00TK{i}\x00", tk)
+    s = re.sub(r"(\[\.\][a-z]{2,6})([\u0e00-\u0e7f])", r"\1 \2", s)
+    return s
+
+
+def _clamp_spacing_pt(spacing_pt, min_pt=-0.30, max_pt=0.60):
+    """Clamp per-run character spacing (pt): safe condense <= 0.3pt, expand <= 0.6pt."""
+    try:
+        val = float(spacing_pt or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(min_pt, min(max_pt, val))
+
+
+def _smart_col_align(rows, col_widths, explicit=None):
+    """Infer clean NCSA column alignment: center index/risk/status columns, left-align prose."""
+    ncol = len(col_widths)
+    if explicit and len(explicit) == ncol:
+        return list(explicit)
+    hdr_row = rows[0] if rows else []
+    aligns = []
+    for c in range(ncol):
+        hdr_low = str(hdr_row[c] if c < len(hdr_row) else "").strip().lower()
+        if any(k in hdr_low for k in ("ลำดับ", "ข้อ", "#", "no.", "ระดับเสี่ยง", "ความเสี่ยง", "ระดับ", "ความรุนแรง", "สถานะ", "severity", "risk", "status", "โดเมน")):
+            if "โดเมน /" in hdr_low or "ระบบ" in hdr_low:
+                aligns.append("left")
+            else:
+                aligns.append("center")
+        else:
+            aligns.append("left")
+    return aligns
+
+
+_SEVERITY_TEXT_COLORS = {
+    "สูงมาก": "C00000",
+    "วิกฤต": "C00000",
+    "critical": "C00000",
+    "สูง": "C00000",
+    "high": "C00000",
+    "ปานกลาง": "C55A11",
+    "กลาง": "C55A11",
+    "medium": "C55A11",
+    "ต่ำ": "548235",
+    "low": "548235",
+}
 
 
 def _rescale_widths(widths, total_w):
@@ -310,10 +394,12 @@ def _esc(t):
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _run(text="", b=False, sz=32, color="111111", tab=False, font=RF):
+def _run(text="", b=False, sz=32, color="111111", tab=False, font=RF, spacing_pt=0.0):
     bb = "<w:b/><w:bCs/>" if b else ""
+    sp_twips = int(round(float(spacing_pt or 0.0) * 20))
+    sp = f'<w:spacing w:val="{sp_twips}"/>' if sp_twips != 0 else ""
     t = f'<w:t xml:space="preserve">{_esc(text)}</w:t>' if text != "" else ""
-    return (f'<w:r><w:rPr>{font}{bb}<w:color w:val="{color}"/><w:sz w:val="{sz}"/>'
+    return (f'<w:r><w:rPr>{font}{bb}<w:color w:val="{color}"/>{sp}<w:sz w:val="{sz}"/>'
             f'<w:szCs w:val="{sz}"/></w:rPr>{"<w:tab/>" if tab else ""}{t}</w:r>')
 
 
@@ -416,6 +502,8 @@ class Report:
         self._tbl = 0
         self._dots_rid = None
         self._temp_assets = []
+        self._ncsa_line = 380
+        self._ncsa_line_rule = "exact"
 
     def _register_image(self, image_path, prefix="rpt_fig"):
         n = len(self._images) + 1
@@ -452,6 +540,11 @@ class Report:
             s = re.sub(r"\bARTEX\s+Task\s*#\d+\b", "การตรวจสอบครั้งนี้", s, flags=re.IGNORECASE)
             s = re.sub(r"ในโหมด\s*TestOnly\b", "เพิ่มเติมเชิงลึก", s, flags=re.IGNORECASE)
             s = re.sub(r"\bOSiint\b", "OSINT", s, flags=re.IGNORECASE)
+            # Strip redundant bilingual severity parentheses when Thai already states severity clearly
+            s = re.sub(r"(ระดับสูงมาก)\s*\(\s*Critical(?:\s*/\s*High(?:\s+Risk)?)?\s*\)", r"\1", s, flags=re.IGNORECASE)
+            s = re.sub(r"(ระดับสูง)\s*\(\s*High(?:\s+Risk)?\s*\)", r"\1", s, flags=re.IGNORECASE)
+            s = re.sub(r"(ระดับปานกลาง)\s*\(\s*Medium(?:\s+Risk)?\s*\)", r"\1", s, flags=re.IGNORECASE)
+            s = re.sub(r"(ระดับต่ำ)\s*\(\s*Low(?:\s+Risk)?\s*\)", r"\1", s, flags=re.IGNORECASE)
             if _CJK_RUN_RE.search(s):
                 _cjk_map = {
                     "候选": "Candidate",
@@ -473,14 +566,29 @@ class Report:
                     import logging as _lg
                     _lg.getLogger("build_report").warning("Stripped stray CJK characters from report text")
                     s = _CJK_RUN_RE.sub("", s)
+            s = _fix_thai_latin_spacing(s)
             s = re.sub(r"  +", " ", s)
         return s
+
+    def _estimate_expand_pt_for_line(self, text, target_chars=60.5, min_pt=0.0, max_pt=0.55):
+        """Compute gentle expand spacing (pt) calibrated against approved TH SarabunPSK 16pt split lines."""
+        s = re.sub(r"\s+", " ", str(text or "")).strip()
+        vis_len = sum(
+            0.0 if (0x0E31 <= ord(ch) <= 0x0E3A or 0x0E47 <= ord(ch) <= 0x0E4E)
+            else (0.72 if ord(ch) < 128 else 0.96)
+            for ch in s
+        )
+        if 45.0 <= vis_len < target_chars:
+            gap = target_chars - vis_len
+            return min(max_pt, max(min_pt, round(gap * 0.065, 2)))
+        return 0.0
 
     def title(self, text):
         t = self._clean(text)
         if self._ncsa_amber:
             self.blocks.append(_p(_run(t, b=True, sz=32, color="000000", font=self._font),
-                                  jc="", before=0, after=0, sz=32, font=self._font, line=240))
+                                  jc="", before=0, after=0, sz=32, font=self._font,
+                                  line=self._ncsa_line, line_rule=self._ncsa_line_rule))
             return
         self.blocks.append(_p(_run(t, b=True, sz=self._h1_sz, font=self._font),
                               jc="left", before=0, after=20, sz=self._h1_sz, font=self._font, line=276))
@@ -489,7 +597,8 @@ class Report:
         t = self._clean(text)
         if self._ncsa_amber:
             self.blocks.append(_p(_run(t, sz=32, color="000000", font=self._font),
-                                  jc="", before=0, after=220, sz=32, font=self._font, line=240))
+                                  jc="", before=0, after=120, sz=32, font=self._font,
+                                  line=self._ncsa_line, line_rule=self._ncsa_line_rule))
             return
         self.blocks.append(_p(_run(t, sz=self._body_sz, color="333333", font=self._font),
                               jc="left", before=0, after=160, sz=self._body_sz, font=self._font, line=260))
@@ -501,7 +610,8 @@ class Report:
         if self._ncsa_amber:
             self.blocks.append(_p(
                 _run(t, b=True, sz=32, color="000000", font=self._font),
-                jc="both", before=180, after=60, keep=True, pbb=new_page, sz=32, font=self._font, line=240,
+                jc="", before=160, after=40, keep=True, pbb=new_page, sz=32, font=self._font,
+                line=self._ncsa_line, line_rule=self._ncsa_line_rule,
             ))
             return
         self.blocks.append(_p(
@@ -509,14 +619,16 @@ class Report:
             jc="left", before=200, after=60, keep=True, pbb=new_page, sz=self._h1_sz, font=self._font, line=276,
         ))
 
-    def sub(self, text, new_page=False):
+    def sub(self, text, new_page=False, indent_left=0):
         t = self._clean(text)
         if self.fig_numbering == "per_section":
             self._fig = 0
         if self._ncsa_amber:
+            ind = f'<w:ind w:left="{int(indent_left)}"/>' if indent_left else ""
             self.blocks.append(_p(
                 _run(t, b=True, sz=32, color="000000", font=self._font),
-                jc="both", before=100, after=40, keep=True, pbb=new_page, sz=32, font=self._font, line=240,
+                jc="", before=100, after=20, ind=ind, keep=True, pbb=new_page, sz=32, font=self._font,
+                line=self._ncsa_line, line_rule=self._ncsa_line_rule,
             ))
             return
         self.blocks.append(_p(
@@ -524,28 +636,32 @@ class Report:
             jc="left", before=140, after=40, keep=True, pbb=new_page, sz=self._h2_sz, font=self._font, line=264,
         ))
 
-    def plain(self, text, tab=True):
+    def plain(self, text, tab=True, spacing_pt=0.0, after=0, keep=False):
         t = self._clean(text)
         if self._ncsa_amber:
+            sp = _clamp_spacing_pt(spacing_pt)
             self.blocks.append(_p(
-                _run(t, sz=32, color="000000", tab=tab, font=self._font),
-                jc="thaiDistribute", before=0, after=0, sz=32, font=self._font, line=240,
+                _run(t, sz=32, color="000000", tab=tab, font=self._font, spacing_pt=sp),
+                jc="thaiDistribute", before=0, after=after, keep=keep, sz=32, font=self._font,
+                line=self._ncsa_line, line_rule=self._ncsa_line_rule,
             ))
             return
         ind = '<w:ind w:firstLine="510"/>' if tab else ""
         self.blocks.append(_p(
             _run(t, sz=self._body_sz, font=self._font),
-            jc="both", before=40, after=40, ind=ind, sz=self._body_sz, font=self._font, line=276,
+            jc="both", before=40, after=40, ind=ind, keep=keep, sz=self._body_sz, font=self._font, line=276,
         ))
 
-    def lead(self, label, text):
+    def lead(self, label, text, spacing_pt=0.0):
         lbl = self._clean(label).rstrip() + " "
         t = self._clean(text)
         if self._ncsa_amber:
+            sp = _clamp_spacing_pt(spacing_pt)
             self.blocks.append(_p(
-                _run(lbl, b=True, sz=32, color="000000", tab=True, font=self._font)
-                + _run(t, sz=32, color="000000", font=self._font),
-                jc="thaiDistribute", before=0, after=0, sz=32, font=self._font, line=240,
+                _run(lbl, b=True, sz=32, color="000000", tab=True, font=self._font, spacing_pt=sp)
+                + _run(t, sz=32, color="000000", font=self._font, spacing_pt=sp),
+                jc="thaiDistribute", before=0, after=0, sz=32, font=self._font,
+                line=self._ncsa_line, line_rule=self._ncsa_line_rule,
             ))
             return
         self.blocks.append(_p(
@@ -554,18 +670,17 @@ class Report:
             jc="both", before=40, after=40, ind='<w:ind w:firstLine="510"/>', sz=self._body_sz, font=self._font,
         ))
 
-    def bullet(self, text):
+    def bullet(self, text, spacing_pt=0.0):
         clean_txt = re.sub(r"^[▪•\-\*]\s*", "", self._clean(text)).strip()
         if self._ncsa_amber:
-            # Hanging indent matching approved baseline; short items left-aligned so thaiDistribute never stretches 2-word lead-ins
-            jc_val = "left" if len(clean_txt) < 75 else "thaiDistribute"
+            sp = _clamp_spacing_pt(spacing_pt)
+            jc_val = "left" if len(clean_txt) < 70 else "thaiDistribute"
             self.blocks.append(_p(
-                _run("•  " + clean_txt, sz=32, color="000000", tab=False, font=self._font),
+                _run("•  " + clean_txt, sz=32, color="000000", tab=False, font=self._font, spacing_pt=sp),
                 jc=jc_val, before=0, after=0, ind='<w:ind w:left="851" w:hanging="284"/>',
-                sz=32, font=self._font, line=240,
+                sz=32, font=self._font, line=self._ncsa_line, line_rule=self._ncsa_line_rule,
             ))
             return
-        # Clean hanging-indent square bullet (▪) matching the approved analyst report typography
         tabs = '<w:tabs><w:tab w:pos="624" w:val="left"/></w:tabs>'
         ind = '<w:ind w:left="624" w:hanging="274"/>'
         runs = (
@@ -576,15 +691,38 @@ class Report:
             runs, jc="both", before=36, after=24, ind=ind, tabs=tabs, sz=self._body_sz, font=self._font, line=270,
         ))
 
-    def dash(self, text):
+    def dash(self, text, cont=None, spacing_pt=0.0, cont_spacing_pt=0.0, after=0):
         clean_txt = re.sub(r"^[\-–•]\s*", "", self._clean(text)).strip()
         if self._ncsa_amber:
-            # Indented sub-bullet under bullet (e.g. host breakdown under a DevOps network bullet)
-            jc_val = "left" if len(clean_txt) < 75 else "thaiDistribute"
+            sp1 = _clamp_spacing_pt(spacing_pt)
+            if cont is not None:
+                cont_clean = self._clean(cont).strip()
+                vis1 = sum(0.0 if (0x0E31 <= ord(ch) <= 0x0E3A or 0x0E47 <= ord(ch) <= 0x0E4E) else (0.72 if ord(ch) < 128 else 0.96) for ch in clean_txt)
+                # Only split into 2 separate paragraphs when line 1 fills near the right margin;
+                # otherwise merge seamlessly so Word flows flush to the right margin!
+                if vis1 >= 46.0:
+                    if sp1 == 0.0:
+                        sp1 = self._estimate_expand_pt_for_line(clean_txt, target_chars=60.0, max_pt=0.45)
+                    sp2 = _clamp_spacing_pt(cont_spacing_pt)
+                    self.blocks.append(_p(
+                        _run("-", sz=32, color="000000", font=self._font)
+                        + _run(clean_txt, sz=32, color="000000", tab=True, font=self._font, spacing_pt=sp1),
+                        jc="thaiDistribute", before=0, after=0, keep=True,
+                        ind='<w:ind w:left="851" w:hanging="142"/>',
+                        sz=32, font=self._font, line=self._ncsa_line, line_rule=self._ncsa_line_rule,
+                    ))
+                    self.blocks.append(_p(
+                        _run(cont_clean, sz=32, color="000000", font=self._font, spacing_pt=sp2),
+                        jc="thaiDistribute", before=0, after=after,
+                        sz=32, font=self._font, line=self._ncsa_line, line_rule=self._ncsa_line_rule,
+                    ))
+                    return
+                clean_txt = (clean_txt + " " + cont_clean).strip()
+            jc_val = "left" if len(clean_txt) < 68 else "thaiDistribute"
             self.blocks.append(_p(
-                _run("- " + clean_txt, sz=32, color="000000", tab=False, font=self._font),
-                jc=jc_val, before=0, after=0, ind='<w:ind w:left="1247" w:hanging="227"/>',
-                sz=32, font=self._font, line=240,
+                _run("- " + clean_txt, sz=32, color="000000", tab=False, font=self._font, spacing_pt=sp1),
+                jc=jc_val, before=0, after=after, ind='<w:ind w:firstLine="709"/>',
+                sz=32, font=self._font, line=self._ncsa_line, line_rule=self._ncsa_line_rule,
             ))
             return
         tabs = '<w:tabs><w:tab w:pos="624" w:val="left"/></w:tabs>'
@@ -597,12 +735,37 @@ class Report:
             runs, jc="both", before=30, after=20, ind=ind, tabs=tabs, sz=self._body_sz, font=self._font, line=270,
         ))
 
-    def numbered(self, n, text):
+    def numbered(self, n, text, cont=None, spacing_pt=0.0, cont_spacing_pt=0.0, after=0):
         clean_txt = self._clean(text).strip()
         if self._ncsa_amber:
+            sp1 = _clamp_spacing_pt(spacing_pt)
+            if cont is not None:
+                cont_clean = self._clean(cont).strip()
+                vis1 = sum(0.0 if (0x0E31 <= ord(ch) <= 0x0E3A or 0x0E47 <= ord(ch) <= 0x0E4E) else (0.72 if ord(ch) < 128 else 0.96) for ch in clean_txt)
+                if vis1 >= 48.0:
+                    if sp1 == 0.0:
+                        sp1 = self._estimate_expand_pt_for_line(clean_txt, target_chars=60.5, max_pt=0.55)
+                    sp2 = _clamp_spacing_pt(cont_spacing_pt)
+                    self.blocks.append(_p(
+                        _run(f"{n})", sz=32, color="000000", font=self._font)
+                        + _run(clean_txt, sz=32, color="000000", tab=True, font=self._font, spacing_pt=sp1),
+                        jc="thaiDistribute", before=0, after=0, keep=True,
+                        ind='<w:ind w:left="1077" w:hanging="357"/>',
+                        sz=32, font=self._font, line=self._ncsa_line, line_rule=self._ncsa_line_rule,
+                    ))
+                    self.blocks.append(_p(
+                        _run(cont_clean, sz=32, color="000000", font=self._font, spacing_pt=sp2),
+                        jc="thaiDistribute", before=0, after=after,
+                        sz=32, font=self._font, line=self._ncsa_line, line_rule=self._ncsa_line_rule,
+                    ))
+                    return
+                clean_txt = (clean_txt + " " + cont_clean).strip()
             self.blocks.append(_p(
-                _run(f"{n}) {clean_txt}", sz=32, color="000000", tab=True, font=self._font),
-                jc="thaiDistribute", before=0, after=0, sz=32, font=self._font, line=240,
+                _run(f"{n})", sz=32, color="000000", font=self._font)
+                + _run(clean_txt, sz=32, color="000000", tab=True, font=self._font, spacing_pt=sp1),
+                jc="thaiDistribute", before=0, after=after,
+                ind='<w:ind w:left="1077" w:hanging="357"/>',
+                sz=32, font=self._font, line=self._ncsa_line, line_rule=self._ncsa_line_rule,
             ))
             return
         tabs = '<w:tabs><w:tab w:pos="624" w:val="left"/></w:tabs>'
@@ -621,7 +784,8 @@ class Report:
             self.blocks.append(_p(
                 _run("สถานะ: ", b=True, sz=32, color="000000", font=self._font)
                 + _run(v, sz=32, color="000000", font=self._font),
-                jc="both", before=20, after=60, sz=32, font=self._font, line=240,
+                jc="both", before=20, after=60, sz=32, font=self._font,
+                line=self._ncsa_line, line_rule=self._ncsa_line_rule,
             ))
             return
         self.blocks.append(_p(
@@ -630,7 +794,7 @@ class Report:
             jc="left", before=20, after=60, sz=self._body_sz, font=self._font,
         ))
 
-    def callout(self, text, label="หมายเหตุ: ", fill="FAF9F0", accent="D97706"):
+    def callout(self, text, label="หมายเหตุ: ", fill="FAF9F0", accent="D97706", spacing_pt=0.0):
         """Warm shaded note/callout box (modern) or NCSA bold label + indented thaiDistribute paragraph (ncsa_amber)."""
         clean = self._clean(text).strip()
         eff_label = self._clean(label or "")
@@ -641,11 +805,13 @@ class Report:
             clean = clean[m_pre.end():].strip()
         if self._ncsa_amber:
             lbl_final = eff_label or "หมายเหตุ: "
+            sp = _clamp_spacing_pt(spacing_pt)
             self.blocks.append(_p(_run(lbl_final, b=True, sz=32, color="000000", font=self._font),
-                                  jc="", before=120, after=0, keep=True, sz=32, font=self._font, line=240))
-            self.blocks.append(_p(_run(clean, sz=32, color="000000", font=self._font),
-                                  jc="thaiDistribute", before=0, after=0, ind='<w:ind w:firstLine="720"/>',
-                                  sz=32, font=self._font, line=240))
+                                  jc="", before=120, after=0, keep=True, sz=32, font=self._font,
+                                  line=self._ncsa_line, line_rule=self._ncsa_line_rule))
+            self.blocks.append(_p(_run(clean, sz=32, color="000000", font=self._font, spacing_pt=sp),
+                                  jc="thaiDistribute", before=0, after=140, ind='<w:ind w:firstLine="720"/>',
+                                  sz=32, font=self._font, line=self._ncsa_line, line_rule=self._ncsa_line_rule))
             return
         w = self.content_w
         bdr = (
@@ -670,18 +836,19 @@ class Report:
         )
         self.blocks.append(tbl + _p("", jc="", before=0, after=60, sz=16, font=self._font))
 
-    def note(self, text):
-        self.callout(text, label="หมายเหตุ: ")
+    def note(self, text, spacing_pt=0.0):
+        self.callout(text, label="หมายเหตุ: ", spacing_pt=spacing_pt)
 
     def signature(self, date_text, unit="ฝ่ายปฏิบัติการทางไซเบอร์ สำนักปฏิบัติการ"):
         u = self._clean(unit)
         d = re.sub(r"^วันที่จัดทำรายงาน\s*", "", self._clean(date_text)).strip()
         if self._ncsa_amber:
-            self.blocks.append(_p("", jc="", before=0, after=0, sz=32, font=self._font, line=240))
             self.blocks.append(_p(_run(u, sz=32, color="000000", font=self._font),
-                                  jc="both", before=0, after=0, sz=32, font=self._font, line=240))
+                                  jc="right", before=120, after=0, sz=32, font=self._font,
+                                  line=self._ncsa_line, line_rule=self._ncsa_line_rule))
             self.blocks.append(_p(_run(d, sz=32, color="000000", font=self._font),
-                                  jc="both", before=0, after=0, sz=32, font=self._font, line=240))
+                                  jc="right", before=0, after=0, sz=32, font=self._font,
+                                  line=self._ncsa_line, line_rule=self._ncsa_line_rule))
             return
         self.blocks.append(_p("", jc="", before=120, after=0, sz=20, font=self._font))
         self.blocks.append(_p(_run(u, sz=self._body_sz, font=self._font),
@@ -858,7 +1025,7 @@ class Report:
             full = f"รูปภาพที่ {self._fig}" + ((" " + clean_cap) if clean_cap else "")
             self.blocks.append(_p(
                 _run(full, b=True, sz=32, color="000000", font=self._font),
-                jc="center", before=40, after=120, sz=32, font=self._font, line=240,
+                jc="center", before=40, after=120, sz=32, font=self._font, line=340, line_rule="exact",
             ))
             return self._fig
         cap_sz = max(24, self._body_sz - 4)
@@ -914,8 +1081,19 @@ class Report:
         return self._caption(caption)
 
     # ---------------- tables ----------------
-    def table(self, rows, widths=None, header=True, caption=""):
-        """Data table: official NCSA grey-header 16pt 1.5-spacing table in ncsa_amber mode, or modern color-badged table."""
+    def _ncsa_table_title(self, text, new_page=False):
+        self._tbl += 1
+        clean_cap = re.sub(r"^ตารางที่\s*\d+\s*[:\-]?\s*", "", self._clean(text)).strip()
+        full = f"ตารางที่ {self._tbl}" + ((" " + clean_cap) if clean_cap else "")
+        self.blocks.append(_p(
+            _run(full, sz=32, color="000000", font=self._font),
+            jc="", before=80 if not new_page else 0, after=40, keep=True, pbb=new_page,
+            sz=32, font=self._font, line=340, line_rule="exact",
+        ))
+        return self._tbl
+
+    def table(self, rows, widths=None, header=True, caption="", new_page=False, col_align=None, color_severity=False):
+        """Data table: official NCSA grey-header 16pt table (with ตารางที่ N caption above) or modern color-badged table."""
         if not rows:
             return
         w_total = self.content_w
@@ -925,14 +1103,19 @@ class Report:
             col_widths = _rescale_widths(widths, w_total)
 
         if self._ncsa_amber:
+            if caption:
+                self._ncsa_table_title(caption, new_page=new_page)
+            elif new_page:
+                self.page_break()
+            eff_align = _smart_col_align(rows, col_widths, explicit=col_align)
             bd = "".join(
-                f'<w:{s} w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/>'
+                f'<w:{s} w:val="single" w:sz="4" w:space="0" w:color="A6A6A6"/>'
                 for s in ("top", "left", "bottom", "right", "insideH", "insideV")
             )
             out = [
                 f'<w:tbl><w:tblPr><w:tblW w:w="{w_total}" w:type="dxa"/><w:jc w:val="center"/>'
                 f'<w:tblBorders>{bd}</w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar>'
-                f'<w:top w:w="100" w:type="dxa"/><w:left w:w="100" w:type="dxa"/><w:bottom w:w="100" w:type="dxa"/>'
+                f'<w:top w:w="55" w:type="dxa"/><w:left w:w="100" w:type="dxa"/><w:bottom w:w="55" w:type="dxa"/>'
                 f'<w:right w:w="100" w:type="dxa"/></w:tblCellMar><w:tblLook w:val="04A0"/></w:tblPr><w:tblGrid>'
                 + "".join(f'<w:gridCol w:w="{cw}"/>' for cw in col_widths)
                 + "</w:tblGrid>"
@@ -948,11 +1131,19 @@ class Report:
                     norm_row = norm_row[:ncol - 1] + [" ".join(str(x) for x in norm_row[ncol - 1:])]
                 cells = ""
                 for j, c in enumerate(norm_row):
-                    c_str = self._clean(c if c is not None else "")
+                    c_str = _insert_url_break_hints(self._clean(c if c is not None else ""))
                     shd = '<w:shd w:val="clear" w:color="auto" w:fill="E7E6E6"/>' if hd else ""
+                    txt_color = "000000"
+                    is_bold = hd
+                    if color_severity and not hd:
+                        low = c_str.strip().lower()
+                        if low in _SEVERITY_TEXT_COLORS:
+                            txt_color = _SEVERITY_TEXT_COLORS[low]
+                            is_bold = True
                     cell_p = _p(
-                        _run(c_str, b=hd, sz=32, color="000000", font=self._font),
-                        jc="center" if hd else "left", before=0, after=0, sz=32, font=self._font, line=360,
+                        _run(c_str, b=is_bold, sz=32, color=txt_color, font=self._font),
+                        jc="center" if hd else eff_align[j], before=20, after=20, sz=32,
+                        font=self._font, line=310, line_rule="exact",
                     )
                     cells += (
                         f'<w:tc><w:tcPr><w:tcW w:w="{col_widths[j]}" w:type="dxa"/>{shd}<w:vAlign w:val="center"/>'
@@ -960,7 +1151,7 @@ class Report:
                     )
                 out.append(f'<w:tr><w:trPr>{trpr}<w:jc w:val="center"/></w:trPr>{cells}</w:tr>')
             out.append("</w:tbl>")
-            self.blocks.append("".join(out) + _p("", jc="", before=0, after=0, sz=32, font=self._font, line=240))
+            self.blocks.append("".join(out) + _p("", jc="", before=0, after=0, sz=32, font=self._font, line=80, line_rule="exact"))
             return
 
         bd = "".join(
