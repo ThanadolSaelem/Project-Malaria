@@ -3452,6 +3452,25 @@ def harvest_task_dossier(
             evidence_images = [str(s.get("rel_path") or s.get("name") or "") for s in evidence_screenshots if s.get("rel_path") or s.get("name")]
     except Exception:
         pass
+    if not evidence_images and resolved_tid > 0:
+        task_ev_dir = EVIDENCE_DIR / f"task-{resolved_tid}"
+        if task_ev_dir.is_dir():
+            disk_imgs = sorted(
+                [p for p in task_ev_dir.iterdir() if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg")],
+                key=lambda p: p.name.lower(),
+            )
+            for p in disk_imgs[:16]:
+                rel = f"task-{resolved_tid}/{p.name}"
+                # Derive readable default caption from filename (human-friendly fallback)
+                cap_stem = re.sub(r"^(?:fig\d+|shot\d+|evidence\d*)[_\-\s]*", "", p.stem, flags=re.IGNORECASE)
+                cap_stem = re.sub(r"[_\-]+", " ", cap_stem).strip()
+                evidence_screenshots.append({
+                    "name": p.name,
+                    "rel_path": rel,
+                    "caption": cap_stem or p.name,
+                    "url": "",
+                })
+                evidence_images.append(rel)
     if not evidence_images and resolved_tid <= 0 and EVIDENCE_DIR.is_dir():
         imgs = sorted(
             [p for p in EVIDENCE_DIR.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg")],
@@ -3459,6 +3478,22 @@ def harvest_task_dossier(
             reverse=True,
         )
         evidence_images = [p.name for p in imgs[:12]]
+
+    # Guard against cross-task contamination from leftover files in /workspace/shared/uploads/
+    if resolved_ws and not (workspace_path or "").strip() and "/shared/uploads" in resolved_ws.replace("\\", "/").lower():
+        ws_base_chk = os.path.basename(resolved_ws.rstrip("/\\")).lower()
+        task_corpus_chk = "\n".join(
+            [
+                str(briefing.get("task_title") or ""),
+                str(briefing.get("task_description") or ""),
+                str(briefing.get("task_goal") or ""),
+                str(extra_notes or ""),
+            ]
+            + [str(f.get("name") or "") + " " + str(f.get("summary") or "") + " " + str(f.get("evidence") or "") for f in detailed_findings]
+            + [str(fc.get("summary") or fc) for fc in (facts if isinstance(facts, list) else [])]
+        ).lower()
+        if ws_base_chk and ws_base_chk not in task_corpus_chk:
+            resolved_ws = ""
 
     ws_snapshot = _harvest_workspace_files(resolved_ws) if resolved_ws else {"path": "", "files": []}
 

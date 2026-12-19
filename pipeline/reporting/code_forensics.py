@@ -561,12 +561,18 @@ def is_codebase_relevant_to_task(dossier: dict[str, Any], code_intel: dict[str, 
     if dossier.get("explicit_workspace_path"):
         return True
     raw_target = str(dossier.get("task_target") or "").strip()
-    if not raw_target:
-        return True
+    ws_path_str = str(dossier.get("workspace_path") or "").strip().lower()
+    is_shared_upload = "/shared/uploads" in ws_path_str or ws_path_str.endswith("/shared")
 
     evidence_blobs: list[str] = []
     if dossier.get("extra_notes"):
         evidence_blobs.append(str(dossier.get("extra_notes") or ""))
+    if dossier.get("task_title"):
+        evidence_blobs.append(str(dossier.get("task_title") or ""))
+    if dossier.get("task_description"):
+        evidence_blobs.append(str(dossier.get("task_description") or ""))
+    if dossier.get("task_goal"):
+        evidence_blobs.append(str(dossier.get("task_goal") or ""))
     for f in dossier.get("findings") or []:
         evidence_blobs.append(str(f.get("summary") or f.get("title") or ""))
         evidence_blobs.append(str(f.get("detail") or f.get("evidence") or ""))
@@ -575,6 +581,9 @@ def is_codebase_relevant_to_task(dossier: dict[str, Any], code_intel: dict[str, 
     for g in dossier.get("goals") or []:
         evidence_blobs.append(str(g))
     corpus_low = "\n".join(evidence_blobs).lower()
+
+    if not raw_target and not is_shared_upload and not corpus_low.strip():
+        return True
 
     matched_signals = 0
     # 0) Explicit folder name reference in extra_notes / findings / goals (e.g. original_files)
