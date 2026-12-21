@@ -4581,11 +4581,13 @@ _KNOWN_CJK_REPLACEMENTS = {
 _THAI_GLUED_CJK_RE = re.compile(r"(?<=[\u0e00-\u0e7f])[\u3040-\u30ff\u4e00-\u9fff]+|[\u3040-\u30ff\u4e00-\u9fff]+(?=[\u0e00-\u0e7f])")
 _STRAY_CJK_RUN_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+")
 _INTERNAL_JARGON_PATTERNS = [
-    (re.compile(r"ภายใต้ภารกิจ\s*ARTEX\s*Task\s*#\d+", re.IGNORECASE), "ตามการแจ้งเหตุและขอบเขตการตรวจสอบ"),
-    (re.compile(r"\s*\(\s*ARTEX(?:\s+Task\s*#\d+)?\s*\)", re.IGNORECASE), ""),
+    (re.compile(r"ภายใต้ภารกิจ\s*(?:ARTEX\s+|Assessment\s+)?Task\s*#\d+", re.IGNORECASE), "ตามการแจ้งเหตุและขอบเขตการตรวจสอบ"),
+    (re.compile(r"ภารกิจ\s*(?:ARTEX\s+|Assessment\s+)?Task\s*#\d+", re.IGNORECASE), "การตรวจสอบครั้งนี้"),
+    (re.compile(r"\s*\(\s*(?:(?:ARTEX|Assessment)(?:\s+Task\s*#\d+)?|Task\s*#\d+)\s*\)", re.IGNORECASE), ""),
     (re.compile(r"\s*\(\s*Finding\s*(?:ID|#)?\s*:?\s*\d+\s*\)", re.IGNORECASE), ""),
     (re.compile(r"\s*\(\s*Control\s+Plane\s*\)", re.IGNORECASE), ""),
-    (re.compile(r"\bARTEX\s+Task\s*#\d+\b", re.IGNORECASE), "การตรวจสอบครั้งนี้"),
+    (re.compile(r"\b(?:ARTEX|Assessment)\s+Task\s*#\d+\b", re.IGNORECASE), "การตรวจสอบครั้งนี้"),
+    (re.compile(r"\bTask\s*#\d+\b", re.IGNORECASE), "การตรวจสอบครั้งนี้"),
     (re.compile(r"ในโหมด\s*TestOnly\b", re.IGNORECASE), "เพิ่มเติมเชิงลึก"),
     (re.compile(r"\bTestOnly\b", re.IGNORECASE), "การตรวจสอบเพิ่มเติมเชิงลึก"),
 ]
@@ -6006,7 +6008,7 @@ def _plan_holistic_report(
         "ใช้สำนวน SOC ไทย-อังกฤษธรรมชาติ (เช่น Script, Lateral Movement, Cloud, Security Headers, Port, Host, log, OSINT) และห้ามคาดเดาวันที่เกิดเหตุจากชื่อโฟลเดอร์\n"
         "ตอบเป็น JSON Object เท่านั้น ตามโครงสร้างนี้:\n"
         "{\n"
-        f'  "report_title": "{tlp} รายงานผลการวิเคราะห์/ตรวจสอบ... (ระบุเป้าหมายหรือชุด Script/C2 จริงของภารกิจให้ชัดเจน)",\n'
+        f'  "report_title": "{tlp} รายงานผลการตรวจสอบ... (ระบุประเภทงานและเป้าหมายจริงของภารกิจให้ชัดเจน ห้ามใส่คำว่า Script/C2 หากไม่มีไฟล์ Script หรือ C2 ในหลักฐานจริง)",\n'
         '  "subtitle": "วันที่จัดทำรายงาน ...",\n'
         '  "cross_section_digest": ["ข้อเท็จจริงหลักข้อ 1 (จำนวน Script/โฮสต์/C2/บัญชีสำคัญ)", "ข้อเท็จจริงหลักข้อ 2...", "...สูงสุด 8 ข้อ"],\n'
         '  "dynamic_subsections": {\n'

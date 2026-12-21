@@ -535,9 +535,11 @@ class Report:
         if self._ncsa_amber:
             # Strict NCSA house rule: zero em-dashes, zero internal platform jargon, zero blank CJK holes in TH SarabunPSK
             s = s.replace("—", " - ").replace("–", "-")
-            s = re.sub(r"ภายใต้ภารกิจ\s*ARTEX\s*Task\s*#\d+", "ตามการแจ้งเหตุและขอบเขตการตรวจสอบ", s, flags=re.IGNORECASE)
-            s = re.sub(r"\s*\(\s*(?:ARTEX(?:\s+Task\s*#\d+)?|Finding\s*(?:ID|#)\s*:?\s*\d+|Control\s+Plane)\s*\)", "", s, flags=re.IGNORECASE)
-            s = re.sub(r"\bARTEX\s+Task\s*#\d+\b", "การตรวจสอบครั้งนี้", s, flags=re.IGNORECASE)
+            s = re.sub(r"ภายใต้ภารกิจ\s*(?:ARTEX\s+|Assessment\s+)?Task\s*#\d+", "ตามการแจ้งเหตุและขอบเขตการตรวจสอบ", s, flags=re.IGNORECASE)
+            s = re.sub(r"ภารกิจ\s*(?:ARTEX\s+|Assessment\s+)?Task\s*#\d+", "การตรวจสอบครั้งนี้", s, flags=re.IGNORECASE)
+            s = re.sub(r"\s*\(\s*(?:(?:ARTEX|Assessment)(?:\s+Task\s*#\d+)?|Task\s*#\d+|Finding\s*(?:ID|#)\s*:?\s*\d+|Control\s+Plane)\s*\)", "", s, flags=re.IGNORECASE)
+            s = re.sub(r"\b(?:ARTEX|Assessment)\s+Task\s*#\d+\b", "การตรวจสอบครั้งนี้", s, flags=re.IGNORECASE)
+            s = re.sub(r"\bTask\s*#\d+\b", "การตรวจสอบครั้งนี้", s, flags=re.IGNORECASE)
             s = re.sub(r"ในโหมด\s*TestOnly\b", "เพิ่มเติมเชิงลึก", s, flags=re.IGNORECASE)
             s = re.sub(r"\bOSiint\b", "OSINT", s, flags=re.IGNORECASE)
             # Strip redundant bilingual severity parentheses when Thai already states severity clearly
