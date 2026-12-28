@@ -1,116 +1,115 @@
 ---
 name: api-security-testing
-description: API安全测试的专业技能和方法论
+description: ระเบียบวิธีและทักษะเฉพาะทางสำหรับการทดสอบความมั่นคงปลอดภัยของ API (Authentication, Authorization, Input Validation, Business Logic และ Rate Limiting)
 version: 1.0.0
 ---
 
-# API安全测试
+# การทดสอบความมั่นคงปลอดภัยของ API (API Security Testing)
 
-## 概述
+## ภาพรวม
 
-API安全测试是确保API接口安全性的重要环节。本技能提供API安全测试的方法、工具和最佳实践。
+การทดสอบความมั่นคงปลอดภัยของ API เป็นขั้นตอนสำคัญในการยืนยันความแข็งแรงของส่วนเชื่อมต่อระบบ ทักษะนี้รวบรวมระเบียบวิธี เครื่องมือ และแนวทาง Best Practice สำหรับการประเมิน API ในสภาพแวดล้อมที่ได้รับอนุญาต
 
-## 测试范围
+## ขอบเขตการทดสอบ
 
-### 1. 认证和授权
+### 1. การยืนยันตัวตนและการกำหนดสิทธิ์ (Authentication & Authorization)
 
-**测试项目：**
-- Token有效性验证
-- Token过期处理
-- 权限控制
-- 角色权限验证
+**รายการตรวจสอบ:**
+- การตรวจสอบความถูกต้องของ Token
+- การจัดการ Token ที่หมดอายุ
+- การควบคุมสิทธิ์การเข้าถึง (Access Control)
+- การตรวจสอบสิทธิ์ตามบทบาท (RBAC)
 
-### 2. 输入验证
+### 2. การตรวจสอบข้อมูลนำเข้า (Input Validation)
 
-**测试项目：**
-- 参数类型验证
-- 数据长度限制
-- 特殊字符处理
-- SQL注入防护
-- XSS防护
+**รายการตรวจสอบ:**
+- การตรวจสอบชนิดข้อมูลของพารามิเตอร์
+- การจำกัดความยาวของข้อมูล
+- การจัดการอักขระพิเศษ
+- การป้องกัน SQL Injection
+- การป้องกัน XSS
 
-### 3. 业务逻辑
+### 3. ตรรกะทางธุรกิจ (Business Logic)
 
-**测试项目：**
-- 工作流验证
-- 状态转换
-- 并发控制
-- 业务规则
+**รายการตรวจสอบ:**
+- การตรวจสอบลำดับ Workflow
+- การเปลี่ยนสถานะของรายการ (State Transition)
+- การควบคุมการทำงานพร้อมกัน (Concurrency Control)
+- การบังคับใช้กฎทางธุรกิจ
 
-### 4. 错误处理
+### 4. การจัดการข้อผิดพลาด (Error Handling)
 
-**测试项目：**
-- 错误信息泄露
-- 堆栈跟踪
-- 敏感信息暴露
+**รายการตรวจสอบ:**
+- การรั่วไหลของข้อความแสดงข้อผิดพลาด
+- การเปิดเผย Stack Trace
+- การเปิดเผยข้อมูลที่ละเอียดอ่อน
 
-## 测试方法
+## วิธีการทดสอบ
 
-### 1. API发现
+### 1. การค้นหา API Endpoint (API Discovery)
 
-**识别API端点：**
 ```bash
-# 使用目录扫描
+# สแกนเส้นทาง API ด้วย Wordlist
 gobuster dir -u https://target.com -w api-wordlist.txt
 
-# 使用Burp Suite被动扫描
-# 浏览应用，观察API调用
+# ตรวจสอบแบบ Passive ผ่าน Proxy
+# ใช้งานแอปพลิเคชันตามปกติและสังเกตการเรียก API
 
-# 分析JavaScript文件
-# 查找API端点定义
+# วิเคราะห์ไฟล์ JavaScript
+# ค้นหาการประกาศ API Endpoint และพารามิเตอร์
 ```
 
-### 2. 认证测试
+### 2. การทดสอบการยืนยันตัวตน (Authentication Testing)
 
-**Token测试：**
+**การทดสอบ Token:**
 ```http
-# 测试无效Token
+# ทดสอบ Token ที่ไม่ถูกต้อง
 GET /api/user
 Authorization: Bearer invalid_token
 
-# 测试过期Token
+# ทดสอบ Token ที่หมดอายุ
 GET /api/user
 Authorization: Bearer expired_token
 
-# 测试无Token
+# ทดสอบโดยไม่ส่ง Token
 GET /api/user
 ```
 
-**JWT测试：**
+**การทดสอบ JWT:**
 ```bash
-# 使用jwt_tool
+# ตรวจสอบโครงสร้างและ Header ของ JWT
 python jwt_tool.py <JWT_TOKEN>
 
-# 测试算法混淆
+# ทดสอบ Algorithm Confusion
 python jwt_tool.py <JWT_TOKEN> -X a
 
-# 测试密钥暴力破解
+# ตรวจสอบความแข็งแรงของ Secret Key
 python jwt_tool.py <JWT_TOKEN> -C -d wordlist.txt
 ```
 
-### 3. 授权测试
+### 3. การทดสอบการกำหนดสิทธิ์ (Authorization Testing)
 
-**水平权限：**
+**สิทธิ์แนวนอน (Horizontal Privilege / BOLA):**
 ```http
-# 用户A访问用户B的资源
+# ผู้ใช้งาน A เรียกดูทรัพยากรของผู้ใช้งาน B
 GET /api/user/123
 Authorization: Bearer user_a_token
 
-# 应该返回403
+# ระบบควรปฏิเสธด้วยรหัส 403 Forbidden
 ```
 
-**垂直权限：**
+**สิทธิ์แนวตั้ง (Vertical Privilege / BFLA):**
 ```http
-# 普通用户访问管理员接口
+# ผู้ใช้งานทั่วไปเรียก Endpoint ของผู้ดูแลระบบ
 GET /api/admin/users
 Authorization: Bearer user_token
 
-# 应该返回403
+# ระบบควรปฏิเสธด้วยรหัส 403 Forbidden
 ```
 
-### 4. 输入验证测试
+### 4. การทดสอบ Input Validation
 
-**SQL注入：**
+**SQL Injection:**
 ```http
 POST /api/search
 {
@@ -118,170 +117,97 @@ POST /api/search
 }
 ```
 
-**命令注入：**
+**Command Injection:**
 ```http
 POST /api/execute
 {
-  "command": "ping; id"
+  "command": "127.0.0.1; id"
 }
 ```
 
-**XXE：**
+**XXE:**
 ```http
 POST /api/parse
 Content-Type: application/xml
 
 <?xml version="1.0"?>
-<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>
+<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/hosts">]>
 <foo>&xxe;</foo>
 ```
 
-### 5. 速率限制测试
+### 5. การทดสอบการจำกัดอัตราการเรียกใช้งาน (Rate Limiting)
 
-**测试速率限制：**
 ```python
 import requests
 
-for i in range(1000):
+for i in range(100):
     response = requests.get('https://target.com/api/endpoint')
     print(f"Request {i}: {response.status_code}")
 ```
 
-## 工具使用
+## เครื่องมือที่ใช้งาน
 
 ### Postman
-
-**创建测试集合：**
-1. 导入API文档
-2. 设置认证
-3. 创建测试用例
-4. 运行自动化测试
+1. นำเข้าเอกสาร OpenAPI / Swagger
+2. กำหนดค่า Authentication
+3. สร้างชุด Test Case สำหรับแต่ละ Endpoint
+4. รันการทดสอบอัตโนมัติ
 
 ### Burp Suite
-
-**API扫描：**
-1. 配置API端点
-2. 设置认证
-3. 运行主动扫描
-4. 分析结果
+1. กำหนดขอบเขต API Endpoint
+2. ตั้งค่า Session และ Authentication
+3. รันการตรวจสอบแบบ Active / Passive
+4. วิเคราะห์ผลตอบกลับและบันทึกหลักฐาน
 
 ### OWASP ZAP
-
 ```bash
-# API扫描
 zap-cli quick-scan --self-contained \
   --start-options '-config api.disablekey=true' \
   http://target.com/api
 ```
 
 ### REST-Attacker
-
 ```bash
-# 扫描OpenAPI规范
 rest-attacker scan openapi.yaml
 ```
 
-## 常见漏洞
+## ช่องโหว่ที่พบบ่อย
 
-### 1. 认证绕过
+1. **Authentication Bypass**: การสร้าง Token ที่อ่อนแอ, คาดเดาได้ หรือไม่ตรวจสอบลายเซ็นดิจิทัล
+2. **Privilege Escalation / IDOR**: การอ้างอิง Object ID โดยตรงโดยไม่ตรวจสอบความเป็นเจ้าของทรัพยากร
+3. **Information Disclosure**: ข้อความ Error ละเอียดเกินจำเป็น, Stack Trace หรือข้อมูลภายในหลุดออกมา
+4. **Injection Vulnerabilities**: SQL Injection, NoSQL Injection, Command Injection และ XXE
+5. **Business Logic Flaws**: การปรับแก้ราคา, การข้ามขีดจำกัดจำนวน และการแก้ไขสถานะโดยไม่ได้รับอนุญาต
 
-**Token验证缺陷：**
-- 弱Token生成
-- Token可预测
-- Token不验证签名
+## รายการตรวจสอบ (Checklist)
 
-### 2. 权限提升
+### การยืนยันตัวตน
+- [ ] ตรวจสอบความถูกต้องของ Token
+- [ ] ตรวจสอบการหมดอายุและการเพิกถอน Token
+- [ ] ตรวจสอบความแข็งแรงของ Token
+- [ ] ตรวจสอบการป้องกัน Token Replay
 
-**IDOR：**
-- 直接对象引用
-- 未验证资源所有权
+### การกำหนดสิทธิ์
+- [ ] ทดสอบสิทธิ์แนวนอน (BOLA / IDOR)
+- [ ] ทดสอบสิทธิ์แนวตั้ง (BFLA)
+- [ ] ตรวจสอบสิทธิ์ตามบทบาท (RBAC)
+- [ ] ตรวจสอบการควบคุมการเข้าถึงทรัพยากร
 
-### 3. 信息泄露
+### Input Validation และ Error Handling
+- [ ] ทดสอบ SQL Injection, XSS, Command Injection, XXE และ Parameter Pollution
+- [ ] ตรวจสอบลำดับ Workflow, State Transition และ Concurrency Control
+- [ ] ตรวจสอบว่า Error Response ไม่เปิดเผย Stack Trace หรือข้อมูลระบบภายใน
 
-**错误信息：**
-- 详细错误信息
-- 堆栈跟踪
-- 敏感数据
+## แนวทางป้องกันและแก้ไข
 
-### 4. 注入漏洞
+1. **Authentication**: ใช้ Token ที่สุ่มอย่างปลอดภัย รองรับ Token Refresh และตรวจสอบลายเซ็นทุกคำขอ
+2. **Authorization**: บังคับใช้ RBAC ตรวจสอบความเป็นเจ้าของทรัพยากรฝั่งเซิร์ฟเวอร์ และยึดหลัก Least Privilege
+3. **Input Validation**: ตรวจสอบชนิดข้อมูล ความยาว และใช้ Allowlist
+4. **Error Handling**: ตอบกลับด้วยรูปแบบข้อผิดพลาดมาตรฐานโดยไม่เปิดเผยรายละเอียดภายใน พร้อมบันทึก Audit Log
+5. **Rate Limiting**: กำหนด Rate Limit ต่อผู้ใช้งาน/IP เพื่อป้องกัน Brute Force และตรวจจับทราฟฟิกผิดปกติ
 
-**常见注入：**
-- SQL注入
-- NoSQL注入
-- 命令注入
-- XXE
+## ข้อควรระวัง
 
-### 5. 业务逻辑
-
-**逻辑缺陷：**
-- 价格操作
-- 数量限制绕过
-- 状态修改
-
-## 测试清单
-
-### 认证测试
-- [ ] Token有效性验证
-- [ ] Token过期处理
-- [ ] 弱Token检测
-- [ ] Token重放攻击
-
-### 授权测试
-- [ ] 水平权限测试
-- [ ] 垂直权限测试
-- [ ] 角色权限验证
-- [ ] 资源访问控制
-
-### 输入验证
-- [ ] SQL注入测试
-- [ ] XSS测试
-- [ ] 命令注入测试
-- [ ] XXE测试
-- [ ] 参数污染
-
-### 业务逻辑
-- [ ] 工作流验证
-- [ ] 状态转换
-- [ ] 并发控制
-- [ ] 业务规则
-
-### 错误处理
-- [ ] 错误信息泄露
-- [ ] 堆栈跟踪
-- [ ] 敏感信息暴露
-
-## 防护措施
-
-### 推荐方案
-
-1. **认证**
-   - 使用强Token
-   - 实现Token刷新
-   - 验证Token签名
-
-2. **授权**
-   - 基于角色的访问控制
-   - 资源所有权验证
-   - 最小权限原则
-
-3. **输入验证**
-   - 参数类型验证
-   - 数据长度限制
-   - 白名单验证
-
-4. **错误处理**
-   - 统一错误响应
-   - 不泄露详细信息
-   - 记录错误日志
-
-5. **速率限制**
-   - 实现API限流
-   - 防止暴力破解
-   - 监控异常请求
-
-## 注意事项
-
-- 仅在授权测试环境中进行
-- 避免对API造成影响
-- 注意不同API版本的差异
-- 测试时注意请求频率
+- ดำเนินการเฉพาะในระบบและขอบเขตที่ได้รับอนุญาตเป็นลายลักษณ์อักษรเท่านั้น
+- หลีกเลี่ยงการทดสอบที่ส่งผลกระทบต่อเสถียรภาพของ API ในระบบจริง
+- ตรวจสอบความแตกต่างของแต่ละเวอร์ชัน API และควบคุมอัตราการส่งคำขออย่างเหมาะสม

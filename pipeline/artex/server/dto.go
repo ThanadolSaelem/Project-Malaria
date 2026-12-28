@@ -633,6 +633,8 @@ type LLMProfileDTO struct {
 	// Custom User-Agent: when non-empty, every outbound LLM request overrides its
 	// User-Agent header with this value. '' = do not override (keep the default UA).
 	UserAgent string `json:"user_agent"`
+	// Skip TLS certificate verification (-k) for self-signed HTTPS LLM endpoints.
+	SkipSSLVerify bool `json:"skip_ssl_verify"`
 	// This profile's retry overrides (connect / empty response / same-provider safe
 	// window). Per item attempts: 0=inherit the global policy | -1=disable that retry
 	// layer | >0=count; interval_ms: 0=default exponential backoff | >0=use that fixed millisecond interval. All zero = fully follow the global policy, i.e. the historical behavior.
@@ -661,6 +663,7 @@ func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
 		MaxTokensField:   p.MaxTokensField,
 		SessionHeaderKey: p.SessionHeaderKey,
 		UserAgent:        p.UserAgent,
+		SkipSSLVerify:    p.SkipSSLVerify,
 		Retry:            p.Retry,
 	}
 }

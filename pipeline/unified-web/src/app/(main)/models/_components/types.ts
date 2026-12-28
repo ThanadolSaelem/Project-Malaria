@@ -119,6 +119,7 @@ export interface CloudModelInfo {
   target_model: string;
   supports_vision: boolean;
   sensitive_safe: boolean;
+  ssl_verify?: boolean;
   has_key: boolean;
 }
 

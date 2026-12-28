@@ -85,6 +85,7 @@ Header (from template, kept as-is): "ฝ่ายปฏิบัติการ�
 right, rule below. Footer: "N | Page" left, TLP:AMBER badge centred.
 
 ## Wording rules
+- **Mandatory companion skill (apply 100% verbatim without reduction):** Always read and enforce `thai-clear-technical-writing/SKILL.md` in full (all 7 Core Decision Principles, Verification Checklist, and Gotchas — terminology decision matrix, formal register with zero colloquial shorthand, unambiguous clause structure with explicit connectors, mechanism-first phrasing, explicit actor/agency, format-aware adaptation, and layout-aware tightening with <= 0.3 pt condense ceiling and stray soft line-break removal).
 - Complete official Thai SOC / NCSA analyst sentences, not note fragments. Introduce lists with a lead
   sentence such as "... มีดังนี้".
 - **Purpose-driven, zero-ambiguity prose (Action -> Operational Goal):** Avoid vague phrases that hide

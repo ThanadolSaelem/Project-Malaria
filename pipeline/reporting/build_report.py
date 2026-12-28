@@ -532,6 +532,9 @@ class Report:
     # ---------------- text ----------------
     def _clean(self, text):
         s = str(text if text is not None else "")
+        # Layout-aware tightening (thai-clear-technical-writing Rule #7):
+        # remove stray manual soft line breaks so prose flows naturally within its frame.
+        s = re.sub(r"[\r\n\x0b\u2028\u2029]+", " ", s)
         if self._ncsa_amber:
             # Strict NCSA house rule: zero em-dashes, zero internal platform jargon, zero blank CJK holes in TH SarabunPSK
             s = s.replace("—", " - ").replace("–", "-")
@@ -569,7 +572,7 @@ class Report:
                     _lg.getLogger("build_report").warning("Stripped stray CJK characters from report text")
                     s = _CJK_RUN_RE.sub("", s)
             s = _fix_thai_latin_spacing(s)
-            s = re.sub(r"  +", " ", s)
+        s = re.sub(r"  +", " ", s)
         return s
 
     def _estimate_expand_pt_for_line(self, text, target_chars=60.5, min_pt=0.0, max_pt=0.55):
@@ -649,8 +652,9 @@ class Report:
             ))
             return
         ind = '<w:ind w:firstLine="510"/>' if tab else ""
+        sp = _clamp_spacing_pt(spacing_pt)
         self.blocks.append(_p(
-            _run(t, sz=self._body_sz, font=self._font),
+            _run(t, sz=self._body_sz, font=self._font, spacing_pt=sp),
             jc="both", before=40, after=40, ind=ind, keep=keep, sz=self._body_sz, font=self._font, line=276,
         ))
 
@@ -666,9 +670,10 @@ class Report:
                 line=self._ncsa_line, line_rule=self._ncsa_line_rule,
             ))
             return
+        sp = _clamp_spacing_pt(spacing_pt)
         self.blocks.append(_p(
-            _run(lbl, b=True, sz=self._body_sz, font=self._font)
-            + _run(t, sz=self._body_sz, font=self._font),
+            _run(lbl, b=True, sz=self._body_sz, font=self._font, spacing_pt=sp)
+            + _run(t, sz=self._body_sz, font=self._font, spacing_pt=sp),
             jc="both", before=40, after=40, ind='<w:ind w:firstLine="510"/>', sz=self._body_sz, font=self._font,
         ))
 
@@ -683,11 +688,12 @@ class Report:
                 sz=32, font=self._font, line=self._ncsa_line, line_rule=self._ncsa_line_rule,
             ))
             return
+        sp = _clamp_spacing_pt(spacing_pt)
         tabs = '<w:tabs><w:tab w:pos="624" w:val="left"/></w:tabs>'
         ind = '<w:ind w:left="624" w:hanging="274"/>'
         runs = (
             _run("▪", sz=max(22, self._body_sz - 6), color="374151", font=self._font)
-            + _run(clean_txt, tab=True, sz=self._body_sz, font=self._font)
+            + _run(clean_txt, tab=True, sz=self._body_sz, font=self._font, spacing_pt=sp)
         )
         self.blocks.append(_p(
             runs, jc="both", before=36, after=24, ind=ind, tabs=tabs, sz=self._body_sz, font=self._font, line=270,
@@ -822,9 +828,10 @@ class Report:
             f'<w:bottom w:val="single" w:sz="4" w:space="0" w:color="D4D4D8"/>'
             f'<w:right w:val="single" w:sz="4" w:space="0" w:color="D4D4D8"/>'
         )
+        sp = _clamp_spacing_pt(spacing_pt)
         runs = (
-            (_run(eff_label, b=True, sz=self._tbl_sz, color="111111", font=self._font) if eff_label else "")
-            + _run(clean, sz=self._tbl_sz, color="1F2937", font=self._font)
+            (_run(eff_label, b=True, sz=self._tbl_sz, color="111111", font=self._font, spacing_pt=sp) if eff_label else "")
+            + _run(clean, sz=self._tbl_sz, color="1F2937", font=self._font, spacing_pt=sp)
         )
         inner_p = _p(runs, jc="both", before=30, after=30, sz=self._tbl_sz, font=self._font, line=260)
         tbl = (

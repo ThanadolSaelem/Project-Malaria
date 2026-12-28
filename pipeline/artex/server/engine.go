@@ -14,6 +14,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/security/audit"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -188,6 +189,7 @@ func (e *Engine) nextPlannerRound(taskID string) int {
 func (e *Engine) Pause(taskID string, cause error) {
 	e.paused.Store(taskID, true)
 	e.cancelExec(taskID, cause)
+	e.emitTaskLifecycle(context.Background(), taskID, audit.TypeTaskPaused, cause)
 }
 
 // BeginDelete installs an execution barrier before task data/files are removed.
@@ -203,6 +205,7 @@ func (e *Engine) BeginDelete(taskID string) bool {
 	e.paused.Store(taskID, true)
 	e.deleteMu.Unlock()
 	e.cancelExec(taskID, agent.AbortTaskDeleted)
+	e.emitTaskLifecycle(context.Background(), taskID, audit.TypeTaskStopped, agent.AbortTaskDeleted)
 	return true
 }
 
@@ -260,6 +263,7 @@ func (e *Engine) StopTask(taskID string) {
 	e.deleteMu.Unlock()
 
 	e.cancelExec(taskID, agent.AbortTaskDeleted)
+	e.emitTaskLifecycle(context.Background(), taskID, audit.TypeTaskStopped, agent.AbortTaskDeleted)
 	e.runtimeMu.Lock()
 	rt := e.runtimes[taskID]
 	if rt != nil {
@@ -327,6 +331,7 @@ func (e *Engine) Resume(t *Task) {
 	}
 	e.paused.Delete(t.ID)
 	t.Notify()
+	e.emitTaskLifecycle(context.Background(), t.ID, audit.TypeTaskResumed, nil)
 }
 
 // execContextFor returns a live per-task context derived from parent, recreating
@@ -759,6 +764,7 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 	rt := e.registerTaskRoutines(ctx, t.ID, 2+workers)
 	e.deleteMu.RUnlock()
 	e.touch(t.ID)
+	e.emitTaskStarted(ctx, t)
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.plannerLoop(loopCtx, t) })
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.claimSweepLoop(loopCtx, t) })
 	for i := 0; i < workers; i++ {

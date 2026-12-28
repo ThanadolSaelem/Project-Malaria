@@ -172,8 +172,12 @@ func TestSanitizeOrphanToolMessages(t *testing.T) {
 
 func TestCompactionConfigKeepRecent(t *testing.T) {
 	cfg := compactionConfig(48000)
-	if cfg.ContextWindow != 48000 || cfg.KeepRecent != 8 {
+	if cfg.ContextWindow != 48000 || cfg.KeepRecent != 8 || cfg.MaxOutputTokens != 4096 {
 		t.Fatalf("unexpected compaction config: %+v", cfg)
+	}
+	cfg42 := compactionConfig(42000, 8192)
+	if cfg42.MaxOutputTokens != 4096 {
+		t.Fatalf("expected compact 42K window summary cap 4096, got %+v", cfg42)
 	}
 }
 

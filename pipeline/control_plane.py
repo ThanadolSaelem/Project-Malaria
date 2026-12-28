@@ -103,22 +103,33 @@ def sync_litellm_config(cfg: dict) -> str:
         if not m.get("enabled", True):
             continue
         aliases = m.get("aliases") or [m.get("alias") or mkey]
-        target = m.get("target_model") or f"openai/{mkey}"
+        target = str(m.get("target_model") or f"openai/{mkey}")
         api_base = m.get("api_base")
         api_key = m.get("api_key")
         api_key_env = m.get("api_key_env")
+        ssl_verify = m.get("ssl_verify", True)
+        # LiteLLM's openai/* handler ignores per-model litellm_params.ssl_verify
+        # (OpenAIConfig builds its httpx client with global get_ssl_configuration()).
+        # Switch openai/<model> -> hosted_vllm/<model> so LiteLLM routes via
+        # llm_http_handler.py and genuinely honors per-model ssl_verify: false
+        # without relaxing TLS verification for other providers.
+        effective_target = target
+        if ssl_verify is False and target.startswith("openai/"):
+            effective_target = f"hosted_vllm/{target[len('openai/'):]}"
 
         lines.append(f"  # ---- {m.get('label', mkey)} ----")
         for alias in aliases:
             lines.append(f"  - model_name: {alias}")
             lines.append("    litellm_params:")
-            lines.append(f"      model: {target}")
+            lines.append(f"      model: {effective_target}")
             if api_base:
                 lines.append(f"      api_base: {api_base}")
             if api_key_env:
                 lines.append(f"      api_key: os.environ/{api_key_env}")
             elif api_key:
                 lines.append(f'      api_key: "{api_key}"')
+            if ssl_verify is False:
+                lines.append("      ssl_verify: false")
             lines.append("")
 
     # Auto-build local Primary (cyber-model :8091) <-> Secondary (orchestrator :8090) fallbacks
@@ -271,7 +282,7 @@ def sync_qwen_settings(cfg: dict) -> str:
     default_model = qw.get("default_model", "orchestrator")
     connected_mcps = qw.get("connected_mcps") or [
         "hexstrike",
-        "rea",
+        "zword",
         "cve",
         "memory",
         "search",
@@ -1737,7 +1748,8 @@ def execute_node_action(node_key: str, action: str) -> dict:
         "harness:harnessrouter": "qwen-code",
         "gateway:litellm": "litellm",
         "mcp:hexstrike": "hexstrike-mcp",
-        "mcp:rea": "rea-mcp",
+        "mcp:zword": "zword-mcp",
+        "mcp:rea": "zword-mcp",
         "mcp:cve": "cve-mcp",
         "mcp:search": "search-mcp",
         "mcp:memory": "memory-mcp",
@@ -1795,7 +1807,8 @@ def fetch_node_logs(node_key: str, lines: int = 100) -> dict:
         "harness:harnessrouter": "qwen-code",
         "gateway:litellm": "litellm",
         "mcp:hexstrike": "hexstrike-mcp",
-        "mcp:rea": "rea-mcp",
+        "mcp:zword": "zword-mcp",
+        "mcp:rea": "zword-mcp",
         "mcp:cve": "cve-mcp",
         "mcp:search": "search-mcp",
         "mcp:memory": "memory-mcp",
@@ -1938,21 +1951,22 @@ def handle_bridge_call(tool_group: str, payload: dict) -> dict:
     mcps_cfg = cfg.get("mcp_servers") or {}
     hx_plugins = (mcps_cfg.get("hexstrike") or {}).get("plugins") or {}
 
-    if tool_group in ("hexstrike", "rea", "cve"):
-        m_cfg = mcps_cfg.get(tool_group) or {}
+    if tool_group in ("hexstrike", "zword", "rea", "cve"):
+        canonical_group = "zword" if tool_group == "rea" else tool_group
+        m_cfg = mcps_cfg.get(canonical_group) or mcps_cfg.get(tool_group) or {}
         if not m_cfg.get("enabled", True):
-            return {"ok": False, "error": f"MCP Node '{tool_group}' ถูกปิดไว้ในระบบ"}
-        port = int(m_cfg.get("port", {"hexstrike": 8001, "rea": 8007, "cve": 8009}[tool_group]))
-        svc = m_cfg.get("service", f"{tool_group}-mcp")
+            return {"ok": False, "error": f"MCP Node '{canonical_group}' ถูกปิดไว้ในระบบ"}
+        port = int(m_cfg.get("port", {"hexstrike": 8001, "zword": 8007, "cve": 8009}[canonical_group]))
+        svc = m_cfg.get("service", f"{canonical_group}-mcp")
         action = str(payload.get("action") or "search").lower().strip()
         target = str(payload.get("query_or_tool") or payload.get("query") or payload.get("name") or payload.get("tool") or payload.get("keyword") or payload.get("cve_id") or "").strip()
         args = _parse_args_field(payload.get("arguments") or payload.get("args"))
 
         if action in ("search", "search_tools"):
-            return _call_mcp_streamable_http(port, svc, f"{tool_group}_search_tools", {"query": target or "scan"})
+            return _call_mcp_streamable_http(port, svc, f"{canonical_group}_search_tools", {"query": target or "decompile"})
         if action in ("describe", "describe_tool"):
-            return _call_mcp_streamable_http(port, svc, f"{tool_group}_describe_tool", {"name": target})
-        return _call_mcp_streamable_http(port, svc, f"{tool_group}_run", {"name": target, "arguments": args}, timeout=300)
+            return _call_mcp_streamable_http(port, svc, f"{canonical_group}_describe_tool", {"name": target})
+        return _call_mcp_streamable_http(port, svc, f"{canonical_group}_run", {"name": target, "arguments": args}, timeout=300)
 
     if tool_group == "memory":
         m_cfg = mcps_cfg.get("memory") or {}
@@ -2952,6 +2966,10 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
 
         if path == "/api/model-studio/reports/templates":
             self._send_json(report_studio.list_templates())
+            return
+
+        if path == "/api/model-studio/reports/models":
+            self._send_json(report_studio.list_report_models())
             return
 
         if path == "/api/model-studio/reports/list":

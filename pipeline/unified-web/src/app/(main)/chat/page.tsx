@@ -4,6 +4,7 @@ import * as React from "react";
 import Link from "next/link";
 
 import {
+  ArrowDownIcon,
   ArrowUpIcon,
   Bot,
   ChevronDownIcon,
@@ -13,6 +14,7 @@ import {
   FileTextIcon,
   FolderOpenIcon,
   FolderUpIcon,
+  GitForkIcon,
   GlobeIcon,
   HelpCircleIcon,
   ListChecksIcon,
@@ -27,6 +29,7 @@ import {
   PlusIcon,
   RadarIcon,
   RefreshCwIcon,
+  SearchIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
   SlidersHorizontalIcon,
@@ -39,10 +42,11 @@ import {
 import { toast } from "sonner";
 
 import { MentionTextarea } from "@/components/mention-textarea";
+import { Markdown } from "@/components/markdown";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
-import { Transcript } from "@/components/transcript";
+import { Transcript, type TranscriptChatActions } from "@/components/transcript";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -64,6 +68,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -75,8 +80,20 @@ import { api } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { isBtwCommand } from "@/lib/side-questions";
-import type { Activity, Agent, ChatAttachment, Conversation, ConversationLink, LLMProfile } from "@/lib/types";
+import type {
+  Activity,
+  Agent,
+  ChatAttachment,
+  Conversation,
+  ConversationLink,
+  ConversationTurnSummary,
+  LLMProfile,
+} from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { ChatHeaderControls } from "./_components/chat-header-controls";
+import { ConversationSearchDialog } from "./_components/conversation-search-dialog";
+import { MessageDeletionToolbar } from "./_components/message-deletion-toolbar";
+import { TurnTimelineRail } from "./_components/turn-timeline-rail";
 
 // fmtBytes renders a human file size for attachment chips (mirrors transcript.tsx).
 function fmtBytes(n: number): string {
@@ -195,6 +212,7 @@ function Composer({
   interrupting,
   queuePaused,
   onResumeQueue,
+  promptHistory,
 }: {
   value: string;
   onChange: (v: string) => void;
@@ -222,6 +240,7 @@ function Composer({
   interrupting?: boolean;
   queuePaused?: boolean;
   onResumeQueue?: () => void;
+  promptHistory?: string[];
 }) {
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const folderInputRef = React.useRef<HTMLInputElement>(null);
@@ -372,6 +391,16 @@ function Composer({
   const queue = queuedMessages ?? [];
   const hasDraft = Boolean(value.trim() || atts.length > 0);
   const canQueueWhileRunning = Boolean(running && onSendImmediate);
+  const historyList = promptHistory ?? [];
+  const historyIdxRef = React.useRef(-1);
+  const savedDraftRef = React.useRef("");
+
+  // Reset history navigation whenever the user edits manually or clears after send.
+  React.useEffect(() => {
+    if (historyIdxRef.current >= 0 && value !== historyList[historyIdxRef.current]) {
+      historyIdxRef.current = -1;
+    }
+  }, [value, historyList]);
 
   function onKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
     // ArrowUp on an empty composer pops the last queued prompt back for quick editing (Qwen UX).
@@ -385,6 +414,48 @@ function Composer({
     ) {
       e.preventDefault();
       onEditQueued(queue[queue.length - 1].id);
+      return;
+    }
+    // ArrowUp / ArrowDown input prompt history (Qwen useInputHistory UX).
+    if (
+      e.key === "ArrowUp" &&
+      !e.shiftKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      historyList.length > 0 &&
+      e.currentTarget.selectionStart === 0 &&
+      e.currentTarget.selectionEnd === 0 &&
+      (historyIdxRef.current >= 0 || !value.includes("\n"))
+    ) {
+      e.preventDefault();
+      if (historyIdxRef.current < 0) {
+        savedDraftRef.current = value;
+        historyIdxRef.current = historyList.length - 1;
+      } else if (historyIdxRef.current > 0) {
+        historyIdxRef.current -= 1;
+      }
+      onChange(historyList[historyIdxRef.current] ?? "");
+      return;
+    }
+    if (
+      e.key === "ArrowDown" &&
+      !e.shiftKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      historyIdxRef.current >= 0 &&
+      e.currentTarget.selectionStart === value.length &&
+      e.currentTarget.selectionEnd === value.length
+    ) {
+      e.preventDefault();
+      if (historyIdxRef.current < historyList.length - 1) {
+        historyIdxRef.current += 1;
+        onChange(historyList[historyIdxRef.current] ?? "");
+      } else {
+        historyIdxRef.current = -1;
+        onChange(savedDraftRef.current);
+      }
       return;
     }
     // Alt+Enter while running interrupts and sends immediately.
@@ -707,10 +778,10 @@ function Composer({
               ) : (
                 <ShieldCheckIcon className="size-3.5 text-emerald-500" />
               )}
-              <span className="hidden max-w-[165px] truncate sm:inline">
+              <span className="hidden max-w-[185px] truncate sm:inline">
                 {scanEngine === "chat"
                   ? "Chat Only · ไม่สร้าง Task"
-                  : `${scanEngine === "quick" ? "Quick Scan · " : ""}${
+                  : `${scanEngine === "quick" ? "Quick Scan" : "Deep Scan"} · ${
                       complianceTemplates.find((t) => t.id === complianceTemplate)?.name ||
                       (complianceTemplate === "adaptive_hunter" ? "Adaptive Hunter" : complianceTemplate)
                     }`}
@@ -780,7 +851,7 @@ function Composer({
                 </div>
               ) : (
                 <p className="text-[9.5px] text-muted-foreground">
-                  Fail-Safe Intent Gate เปิดอยู่: คำขอเช็คเร็ว (เช่น เช็ค header แปปเดียว) จะไม่สร้าง Task อัตโนมัติ จนกว่าคุณจะสั่งสแกนจริง (เช่น <code>เริ่มสแกน &lt;url&gt;</code> หรือ <code>/scan &lt;url&gt;</code>)
+                  ยึดตามโหมดที่เลือกโดยตรง (ปิด Auto-Detect): เมื่อส่ง URL/IP หรือแนบไฟล์ในโหมด {scanEngine === "quick" ? "Quick Scan" : "Deep Scan"} ระบบจะสร้าง Task และเริ่มสแกนทันที — หากต้องการแค่คุยหรือเช็คเบื้องต้น ให้สลับเป็น <span className="font-medium text-foreground">Chat Only</span>
                 </p>
               )}
               {scanEngine === "quick" && (
@@ -1607,6 +1678,8 @@ function ChatView({
   initial,
   onTitleMaybeChanged,
   onConvUpdated,
+  onSelectConversation,
+  onForkCreated,
 }: {
   conv: Conversation;
   agents: Agent[];
@@ -1616,9 +1689,23 @@ function ChatView({
   initial?: { input?: string; attachments?: ChatAttachment[] };
   onTitleMaybeChanged: () => void;
   onConvUpdated: () => void;
+  onSelectConversation: (id: number) => void;
+  onForkCreated: (forked: Conversation) => void;
 }) {
   const approvalFocus = useApprovalFocus({ conversationId: conv.id });
   const [messages, setMessages] = React.useState<Activity[]>([]);
+  const [turns, setTurns] = React.useState<ConversationTurnSummary[]>([]);
+  const [historyReloadNonce, setHistoryReloadNonce] = React.useState(0);
+  const [deleteMode, setDeleteMode] = React.useState(false);
+  const [selectedTurnSeqs, setSelectedTurnSeqs] = React.useState<Set<number>>(() => new Set());
+  const [deletingTurns, setDeletingTurns] = React.useState(false);
+  const [searchOpen, setSearchOpen] = React.useState(false);
+  const [locatedSeq, setLocatedSeq] = React.useState<number | null>(null);
+  const locateTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [activeTimelineSeq, setActiveTimelineSeq] = React.useState<number | null>(null);
+  const [compactMode, setCompactMode] = React.useState(false);
+  const [expandSignal, setExpandSignal] = React.useState<{ mode: "expanded" | "collapsed"; rev: number } | undefined>(undefined);
+  const [showScrollToBottom, setShowScrollToBottom] = React.useState(false);
   const [running, setRunning] = React.useState(false);
   const [input, setInput] = React.useState(initial?.input ?? "");
   const [sending, setSending] = React.useState(false);
@@ -1720,6 +1807,8 @@ function ChatView({
     setMessages([]);
     setHistoryLoaded(false);
     setRunning(false);
+    setDeleteMode(false);
+    setSelectedTurnSeqs(new Set());
     let live = true;
     api
       .conversationHistory(conv.id, 0, HISTORY_PAGE)
@@ -1741,13 +1830,168 @@ function ChatView({
     return () => {
       live = false;
     };
+  }, [conv.id, historyReloadNonce]);
+
+  // Keep the full conversation turn index synced for the right-edge timeline rail.
+  const refreshTurns = React.useCallback(() => {
+    api
+      .conversationTurns(conv.id)
+      .then((list) => {
+        setTurns(list);
+        if (list.length > 0) {
+          setActiveTimelineSeq((cur) => (cur != null && list.some((t) => t.seq === cur) ? cur : list[list.length - 1].seq));
+        } else {
+          setActiveTimelineSeq(null);
+        }
+      })
+      .catch(() => {});
   }, [conv.id]);
+
+  React.useEffect(() => {
+    refreshTurns();
+  }, [refreshTurns, historyReloadNonce, running]);
+
+  // Cmd/Ctrl+F opens in-conversation search (Qwen ConversationSearch shortcut).
+  React.useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        setSearchOpen(true);
+      } else if (e.key === "Escape" && deleteMode && !deletingTurns) {
+        setDeleteMode(false);
+        setSelectedTurnSeqs(new Set());
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [deleteMode, deletingTurns]);
+
+  React.useEffect(() => () => clearTimeout(locateTimerRef.current), []);
 
   // A trigger or another tab may start a turn while this conversation is open.
   // A false list snapshot must not stop the tail before its final messages load.
   React.useEffect(() => {
     if (conv.running) setRunning(true);
   }, [conv.running]);
+
+  // Live token-by-token reasoning/text preview streamed over SSE while a turn is running.
+  const [liveStream, setLiveStream] = React.useState<{
+    thinking: string;
+    text: string;
+    toolPreparing: string;
+  }>({ thinking: "", text: "", toolPreparing: "" });
+  const [liveThinkingOpen, setLiveThinkingOpen] = React.useState(true);
+
+  // Reset live preview cleanly whenever switching conversations or when a run stops.
+  React.useEffect(() => {
+    setLiveStream({ thinking: "", text: "", toolPreparing: "" });
+    setLiveThinkingOpen(true);
+  }, [conv.id]);
+
+  React.useEffect(() => {
+    if (!running) {
+      setLiveStream({ thinking: "", text: "", toolPreparing: "" });
+      return;
+    }
+    if (typeof EventSource === "undefined") return;
+    let alive = true;
+    const es = new EventSource(api.conversationStreamUrl(conv.id));
+
+    const pullPersistedThenClear = (kind: string) => {
+      void api
+        .conversationMessages(conv.id, cursorRef.current)
+        .then((r) => {
+          if (!alive) return;
+          if (r.items.length) {
+            setMessages((prev) => mergeActivities(prev, r.items));
+          }
+          cursorRef.current = Math.max(cursorRef.current, r.cursor);
+          setLiveStream((prev) => {
+            if (kind === "thinking") return { ...prev, thinking: "" };
+            if (kind === "text") return { ...prev, text: "" };
+            if (kind === "tool_use") return { ...prev, toolPreparing: "" };
+            if (kind === "result") return { thinking: "", text: "", toolPreparing: "" };
+            return prev;
+          });
+          if (!r.running) {
+            setRunning(false);
+            onTitleMaybeChanged();
+          }
+        })
+        .catch(() => {
+          if (!alive) return;
+          setLiveStream((prev) => {
+            if (kind === "thinking") return { ...prev, thinking: "" };
+            if (kind === "text") return { ...prev, text: "" };
+            if (kind === "tool_use") return { ...prev, toolPreparing: "" };
+            if (kind === "result") return { thinking: "", text: "", toolPreparing: "" };
+            return prev;
+          });
+        });
+    };
+
+    const onSnapshot = (ev: MessageEvent) => {
+      if (!alive) return;
+      try {
+        const snap = JSON.parse(ev.data) as {
+          active?: boolean;
+          thinking?: string;
+          text?: string;
+          tool_preparing?: string;
+        };
+        setLiveStream({
+          thinking: snap.thinking ?? "",
+          text: snap.text ?? "",
+          toolPreparing: snap.tool_preparing ?? "",
+        });
+      } catch {
+        /* ignore malformed frame */
+      }
+    };
+
+    const onDelta = (ev: MessageEvent) => {
+      if (!alive) return;
+      try {
+        const msg = JSON.parse(ev.data) as { kind?: string; delta?: string };
+        switch (msg.kind) {
+          case "thinking":
+            if (msg.delta) {
+              setLiveStream((prev) => ({ ...prev, thinking: prev.thinking + msg.delta }));
+            }
+            break;
+          case "text":
+            if (msg.delta) {
+              setLiveStream((prev) => ({ ...prev, text: prev.text + msg.delta }));
+            }
+            break;
+          case "tool_preparing":
+            if (msg.delta) {
+              setLiveStream((prev) => ({ ...prev, toolPreparing: msg.delta ?? "" }));
+            }
+            break;
+          case "reset":
+          case "clear":
+            setLiveStream({ thinking: "", text: "", toolPreparing: "" });
+            break;
+          case "persisted":
+            pullPersistedThenClear(msg.delta ?? "");
+            break;
+        }
+      } catch {
+        /* ignore malformed frame */
+      }
+    };
+
+    es.addEventListener("snapshot", onSnapshot as EventListener);
+    es.addEventListener("delta", onDelta as EventListener);
+
+    return () => {
+      alive = false;
+      es.removeEventListener("snapshot", onSnapshot as EventListener);
+      es.removeEventListener("delta", onDelta as EventListener);
+      es.close();
+    };
+  }, [running, conv.id, onTitleMaybeChanged]);
 
   // poll while a turn is running: pull new steps after the cursor.
   React.useEffect(() => {
@@ -1829,8 +2073,26 @@ function ChatView({
     if (!vp) return;
     const onScroll = () => {
       if (approvalFocus.state && !focusHistory.ready) return;
-      atBottomRef.current = vp.scrollTop + vp.clientHeight >= vp.scrollHeight - 60;
+      const distFromBottom = vp.scrollHeight - (vp.scrollTop + vp.clientHeight);
+      atBottomRef.current = distFromBottom <= 60;
+      setShowScrollToBottom(distFromBottom > 180);
       if (vp.scrollTop <= 80) void loadEarlier(); // near top → pull an older page
+      // Track which turn is currently near the top of the viewport for the timeline rail.
+      const anchors = contentRef.current?.querySelectorAll<HTMLElement>("[data-turn-anchor]");
+      if (anchors && anchors.length > 0) {
+        const vpTop = vp.getBoundingClientRect().top + 96;
+        let currentSeq: number | null = null;
+        for (const el of anchors) {
+          const seq = Number(el.dataset.turnAnchor);
+          if (!Number.isFinite(seq)) continue;
+          if (el.getBoundingClientRect().top <= vpTop) currentSeq = seq;
+          else if (currentSeq === null) {
+            currentSeq = seq;
+            break;
+          }
+        }
+        if (currentSeq !== null) setActiveTimelineSeq(currentSeq);
+      }
     };
     vp.addEventListener("scroll", onScroll, { passive: true });
     return () => vp.removeEventListener("scroll", onScroll);
@@ -1844,42 +2106,339 @@ function ChatView({
       atBottomRef.current = true;
     }
   }, [conv.id, viewport]);
-  // new activity → stick to bottom only if the user is already pinned there
-  // biome-ignore lint/correctness/useExhaustiveDependencies: message and running changes intentionally retrigger bottom anchoring.
+  // new activity or live streamed delta → stick to bottom only if the user is already pinned there
+  // biome-ignore lint/correctness/useExhaustiveDependencies: message, running, and liveStream changes intentionally retrigger bottom anchoring.
   React.useLayoutEffect(() => {
     if (approvalFocus.state || !atBottomRef.current) return;
     const vp = viewport();
     if (vp) vp.scrollTop = vp.scrollHeight;
-  }, [messages, running, viewport, approvalFocus.state]);
+  }, [messages, running, liveStream.thinking.length, liveStream.text.length, liveStream.toolPreparing, viewport, approvalFocus.state]);
+
+  const activeProfile = React.useMemo(
+    () => profiles.find((p) => Number(p.id) === currentProfileId) ?? profiles.find((p) => p.is_default),
+    [profiles, currentProfileId],
+  );
 
   // Per-conversation token total, live — same accounting as the main-agent
   // console: completed runs' `result` sum + the in-progress run's latest `usage`.
+  // Note: ARTEX emits CUMULATIVE usage across all model calls within one run
+  // (resetting after each `result`), so the actual single-call context size is
+  // the per-turn DELTA between consecutive `usage` entries. Also, OpenAI-format
+  // providers (OpenAI / LiteLLM / NIM / llama-server / Ollama) already include
+  // `cache_read_tokens` inside `input_tokens`, whereas Anthropic reports them
+  // separately — avoid double-counting cached tokens on non-Anthropic profiles.
   const tokenTotal = React.useMemo(() => {
+    const isAnthropic = activeProfile?.format === "anthropic";
     let i = 0,
       o = 0,
       cr = 0;
     let li = 0,
       lo = 0,
-      lcr = 0;
+      lcr = 0,
+      lcw = 0;
+    let runHadUsage = false;
+    let latestContextTokens = 0;
     let turns = 0; // agent loop turns = model call count (one kind='usage' entry each)
+
+    const turnContextFromDelta = (dIn: number, dCacheRead: number, dCacheWrite: number) => {
+      if (isAnthropic) return dIn + dCacheRead + dCacheWrite;
+      return Math.max(dIn, dCacheRead);
+    };
+
     for (const a of messages) {
       if (a.kind === "result") {
-        i += a.input_tokens ?? 0;
-        o += a.output_tokens ?? 0;
-        cr += a.cache_read_tokens ?? 0;
-        li = lo = lcr = 0;
+        const ri = a.input_tokens ?? 0;
+        const ro = a.output_tokens ?? 0;
+        const rcr = a.cache_read_tokens ?? 0;
+        const rcw = a.cache_write_tokens ?? 0;
+        i += ri;
+        o += ro;
+        cr += rcr;
+        // Only fall back to `result` tokens when this run had no per-call `usage`
+        // entries (otherwise `result` is the multi-turn cumulative sum, and we
+        // already captured the exact last single-call context from `usage`).
+        if (!runHadUsage) {
+          const ctx = turnContextFromDelta(ri, rcr, rcw);
+          if (ctx > 0) latestContextTokens = ctx;
+        }
+        li = lo = lcr = lcw = 0;
+        runHadUsage = false;
       } else if (a.kind === "usage") {
         turns += 1;
-        li = a.input_tokens ?? 0;
-        lo = a.output_tokens ?? 0;
-        lcr = a.cache_read_tokens ?? 0;
+        const ci = a.input_tokens ?? 0;
+        const co = a.output_tokens ?? 0;
+        const ccr = a.cache_read_tokens ?? 0;
+        const ccw = a.cache_write_tokens ?? 0;
+        const dIn = ci >= li ? ci - li : ci;
+        const dCacheRead = ccr >= lcr ? ccr - lcr : ccr;
+        const dCacheWrite = ccw >= lcw ? ccw - lcw : ccw;
+        const ctx = turnContextFromDelta(dIn, dCacheRead, dCacheWrite);
+        if (ctx > 0) latestContextTokens = ctx;
+        li = ci;
+        lo = co;
+        lcr = ccr;
+        lcw = ccw;
+        runHadUsage = true;
       }
     }
     const I = i + li,
       O = o + lo,
       CR = cr + lcr;
-    return { i: I, o: O, cr: CR, turns, any: I + O + CR > 0 };
-  }, [messages]);
+    return { i: I, o: O, cr: CR, turns, any: I + O + CR > 0, latestContextTokens };
+  }, [messages, activeProfile?.format]);
+
+  // Prompt history for ArrowUp/ArrowDown recall in Composer.
+  const promptHistory = React.useMemo(
+    () =>
+      turns
+        .map((t) => (t.summary || "").trim())
+        .filter((s) => s.length > 0),
+    [turns],
+  );
+
+  const visibleTurnSeqs = React.useMemo(
+    () => messages.filter((m) => m.kind === "user").map((m) => m.seq),
+    [messages],
+  );
+
+  const scrollToBottomSmooth = React.useCallback(() => {
+    const vp = viewport();
+    if (!vp) return;
+    atBottomRef.current = true;
+    setShowScrollToBottom(false);
+    vp.scrollTo({ top: vp.scrollHeight, behavior: "smooth" });
+  }, [viewport]);
+
+  // Jump to any activity seq in the conversation — automatically fetches older
+  // history pages if the target message lives above the currently loaded window.
+  const jumpToSeq = React.useCallback(
+    async (targetSeq: number) => {
+      const flashAndScroll = () => {
+        const el = contentRef.current?.querySelector<HTMLElement>(`[data-activity-seq="${targetSeq}"], [data-turn-anchor="${targetSeq}"]`);
+        if (!el) return false;
+        atBottomRef.current = false;
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        setLocatedSeq(targetSeq);
+        clearTimeout(locateTimerRef.current);
+        locateTimerRef.current = setTimeout(() => setLocatedSeq(null), 1800);
+        return true;
+      };
+      if (flashAndScroll()) return;
+      // Load older pages until targetSeq is in view or top of history is reached.
+      let guard = 0;
+      while (hasMoreRef.current && earliestRef.current > targetSeq && guard < 15) {
+        guard += 1;
+        try {
+          const r = await api.conversationHistory(conv.id, earliestRef.current, HISTORY_PAGE);
+          if (!r.items.length) break;
+          setMessages((prev) => mergeActivities(r.items, prev));
+          earliestRef.current = r.items[0].seq;
+          hasMoreRef.current = r.hasMore;
+          setHasMore(r.hasMore);
+        } catch {
+          break;
+        }
+      }
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          flashAndScroll();
+        });
+      });
+    },
+    [conv.id],
+  );
+
+  const dispatchConversationMessage = React.useCallback(
+    async (msg: string, atts: ChatAttachment[], max409Retries = 0): Promise<boolean> => {
+      setSending(true);
+      try {
+        for (let attempt = 0; attempt <= max409Retries; attempt++) {
+          try {
+            await api.sendConversationMessage(conv.id, msg, atts.length ? atts : undefined);
+            // The live loop pulls the persisted human turn immediately. Sharing that
+            // fetch avoids racing a separate post-send request against the poller.
+            setRunning(true);
+            return true;
+          } catch (e) {
+            const errMsg = (e as Error).message || "";
+            const is409 = errMsg.includes("409") || errMsg.toLowerCase().includes("still processing");
+            if (is409 && attempt < max409Retries) {
+              await new Promise((r) => setTimeout(r, 350));
+              continue;
+            }
+            throw e;
+          }
+        }
+        return false;
+      } finally {
+        setSending(false);
+      }
+    },
+    [conv.id],
+  );
+
+  const handleFork = React.useCallback(
+    async (upToSeq?: number) => {
+      if (running) {
+        toast.error("กรุณารอให้รอบปัจจุบันจบก่อนหรือกดหยุดก่อนทำการ Fork");
+        return;
+      }
+      try {
+        const forked = await api.forkConversation(conv.id, upToSeq);
+        toast.success(
+          upToSeq ? `Fork แชทถึงรอบนี้เรียบร้อย (#${forked.id})` : `Fork บทสนทนาทั้งหมดเรียบร้อย (#${forked.id})`,
+        );
+        onForkCreated(forked);
+      } catch (e) {
+        toast.error("Fork ไม่สำเร็จ: " + (e as Error).message);
+      }
+    },
+    [conv.id, running, onForkCreated],
+  );
+
+  const handleEditTurn = React.useCallback(
+    async (turnSeq: number, nextContent: string): Promise<boolean> => {
+      if (running || sending) {
+        toast.error("ไม่สามารถแก้ไขระหว่างที่ Agent กำลังทำงาน");
+        return false;
+      }
+      try {
+        await api.rewindConversation(conv.id, turnSeq);
+        setHistoryReloadNonce((n) => n + 1);
+        await dispatchConversationMessage(nextContent, [], 4);
+        onConvUpdated();
+        toast.success("ย้อนกลับและส่งข้อความที่แก้ไขใหม่แล้ว");
+        return true;
+      } catch (e) {
+        toast.error("แก้ไขและส่งใหม่ไม่สำเร็จ: " + (e as Error).message);
+        return false;
+      }
+    },
+    [conv.id, running, sending, dispatchConversationMessage, onConvUpdated],
+  );
+
+  const handleRewindToTurn = React.useCallback(
+    async (turnSeq: number) => {
+      if (running || sending) {
+        toast.error("ไม่สามารถย้อนกลับระหว่างที่ Agent กำลังทำงาน");
+        return;
+      }
+      try {
+        const res = await api.rewindConversation(conv.id, turnSeq);
+        let restored = res.restored_body || "";
+        if (restored.startsWith("{")) {
+          try {
+            const parsed = JSON.parse(restored);
+            if (parsed && typeof parsed.text === "string") restored = parsed.text;
+          } catch {
+            /* plain text */
+          }
+        }
+        if (restored) setInput(restored);
+        setHistoryReloadNonce((n) => n + 1);
+        onConvUpdated();
+        toast.success(`ย้อนกลับลบ ${res.removed_turns} รอบสนทนา และนำข้อความกลับมาที่ช่องพิมพ์แล้ว`);
+      } catch (e) {
+        toast.error("ย้อนกลับไม่สำเร็จ: " + (e as Error).message);
+      }
+    },
+    [conv.id, running, sending, onConvUpdated],
+  );
+
+  const handleRegenerateTurn = React.useCallback(
+    async (turnSeq: number) => {
+      if (running || sending) {
+        toast.error("ไม่สามารถสร้างคำตอบใหม่ระหว่างที่ Agent กำลังทำงาน");
+        return;
+      }
+      try {
+        const res = await api.rewindConversation(conv.id, turnSeq);
+        let promptText = res.restored_body || "";
+        let restoredAtts: ChatAttachment[] = [];
+        if (promptText.startsWith("{")) {
+          try {
+            const parsed = JSON.parse(promptText);
+            if (parsed && typeof parsed.text === "string") {
+              promptText = parsed.text;
+              if (Array.isArray(parsed.attachments)) restoredAtts = parsed.attachments;
+            }
+          } catch {
+            /* plain text */
+          }
+        }
+        setHistoryReloadNonce((n) => n + 1);
+        if (!promptText.trim() && restoredAtts.length === 0) {
+          toast.error("ไม่พบข้อความต้นฉบับสำหรับสร้างคำตอบใหม่");
+          return;
+        }
+        await dispatchConversationMessage(promptText, restoredAtts, 4);
+        onConvUpdated();
+        toast.success("กำลังสร้างคำตอบรอบนี้ใหม่…");
+      } catch (e) {
+        toast.error("สร้างคำตอบใหม่ไม่สำเร็จ: " + (e as Error).message);
+      }
+    },
+    [conv.id, running, sending, dispatchConversationMessage, onConvUpdated],
+  );
+
+  const startDeleteMode = React.useCallback((initialTurnSeq?: number) => {
+    setDeleteMode(true);
+    setSelectedTurnSeqs(initialTurnSeq ? new Set([initialTurnSeq]) : new Set());
+  }, []);
+
+  const toggleTurnSelected = React.useCallback((turnSeq: number) => {
+    setSelectedTurnSeqs((prev) => {
+      const next = new Set(prev);
+      if (next.has(turnSeq)) next.delete(turnSeq);
+      else next.add(turnSeq);
+      return next;
+    });
+  }, []);
+
+  const handleConfirmDeleteTurns = React.useCallback(async () => {
+    const seqs = [...selectedTurnSeqs];
+    if (seqs.length === 0 || deletingTurns) return;
+    setDeletingTurns(true);
+    try {
+      const res = await api.deleteConversationTurns(conv.id, seqs);
+      setDeleteMode(false);
+      setSelectedTurnSeqs(new Set());
+      setHistoryReloadNonce((n) => n + 1);
+      onConvUpdated();
+      toast.success(`ลบ ${res.deleted_turns} รอบสนทนาออกจากแชทและบริบทโมเดลเรียบร้อย`);
+    } catch (e) {
+      toast.error("ลบข้อความไม่สำเร็จ: " + (e as Error).message);
+    } finally {
+      setDeletingTurns(false);
+    }
+  }, [conv.id, selectedTurnSeqs, deletingTurns, onConvUpdated]);
+
+  const transcriptChatActions = React.useMemo<TranscriptChatActions>(
+    () => ({
+      disabled: running || sending || deletingTurns,
+      deleteMode,
+      selectedTurnSeqs,
+      onToggleTurnSelected: toggleTurnSelected,
+      onStartDeleteMode: startDeleteMode,
+      onEditTurn: handleEditTurn,
+      onRewindToTurn: handleRewindToTurn,
+      onRegenerateTurn: handleRegenerateTurn,
+      onForkFromSeq: handleFork,
+    }),
+    [
+      running,
+      sending,
+      deletingTurns,
+      deleteMode,
+      selectedTurnSeqs,
+      toggleTurnSelected,
+      startDeleteMode,
+      handleEditTurn,
+      handleRewindToTurn,
+      handleRegenerateTurn,
+      handleFork,
+    ],
+  );
 
   // pickFiles uploads into this conversation's session dir (sessions/conv-<id>/
   // uploads/) and queues the returned metadata to send with the next message.
@@ -1924,35 +2483,6 @@ function ChatView({
     }
   }
 
-  const dispatchConversationMessage = React.useCallback(
-    async (msg: string, atts: ChatAttachment[], max409Retries = 0): Promise<boolean> => {
-      setSending(true);
-      try {
-        for (let attempt = 0; attempt <= max409Retries; attempt++) {
-          try {
-            await api.sendConversationMessage(conv.id, msg, atts.length ? atts : undefined);
-            // The live loop pulls the persisted human turn immediately. Sharing that
-            // fetch avoids racing a separate post-send request against the poller.
-            setRunning(true);
-            return true;
-          } catch (e) {
-            const errMsg = (e as Error).message || "";
-            const is409 = errMsg.includes("409") || errMsg.toLowerCase().includes("still processing");
-            if (is409 && attempt < max409Retries) {
-              await new Promise((r) => setTimeout(r, 350));
-              continue;
-            }
-            throw e;
-          }
-        }
-        return false;
-      } finally {
-        setSending(false);
-      }
-    },
-    [conv.id],
-  );
-
   // Auto-drain the head of the queue whenever the agent becomes idle.
   // NOTE: Do NOT gate post-await cleanup on an effect-local `cancelled` flag, because
   // `dispatchConversationMessage` flips `sending` -> true and re-runs this effect's
@@ -1996,6 +2526,11 @@ function ChatView({
     const msg = input.trim();
     const atts = attachments;
     if (side.handleCommand(msg, () => setInput(""))) return;
+    if (msg === "/fork" && atts.length === 0) {
+      setInput("");
+      await handleFork();
+      return;
+    }
     if (!msg && atts.length === 0) return;
     if (running || sending) {
       const id = nextQueueIdRef.current++;
@@ -2121,18 +2656,38 @@ function ChatView({
           <span className="text-muted-foreground min-w-0 truncate text-xs">{agent.description}</span>
         )}
         {running && <LiveBadge />}
+        {conv.forked_from_conversation_id ? (
+          <button
+            type="button"
+            onClick={() => onSelectConversation(conv.forked_from_conversation_id!)}
+            title={`เปิดแชทต้นทาง #${conv.forked_from_conversation_id}`}
+            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border/80 bg-muted/40 px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          >
+            <GitForkIcon className="size-3" />
+            <span>Forked from #{conv.forked_from_conversation_id}</span>
+          </button>
+        ) : null}
         <SideQuestionButton side={side} />
-        <div className="text-muted-foreground ml-auto flex min-w-0 max-w-full items-center justify-end gap-x-3 gap-y-1 text-xs max-sm:w-full max-sm:flex-wrap">
+        <div className="ml-auto flex min-w-0 max-w-full items-center justify-end gap-2 text-xs max-sm:w-full max-sm:flex-wrap">
           {tokenTotal.turns > 0 && (
-            <span title="Agent loop turns (model calls)" className="tabular-nums">
+            <span title="Agent loop turns (model calls)" className="hidden text-muted-foreground tabular-nums lg:inline">
               {tokenTotal.turns} turns
             </span>
           )}
-          {tokenTotal.any && (
-            <span title="input / cache(read) / output tokens" className="min-w-0 truncate tabular-nums">
-              input {fmtTokens(tokenTotal.i)} · cache {fmtTokens(tokenTotal.cr)} · output {fmtTokens(tokenTotal.o)}
-            </span>
-          )}
+          <ChatHeaderControls
+            conv={conv}
+            activeProfile={activeProfile}
+            tokenTotal={tokenTotal}
+            running={running}
+            compactMode={compactMode}
+            onToggleCompactMode={() => setCompactMode((v) => !v)}
+            onExpandAll={() => setExpandSignal((s) => ({ mode: "expanded", rev: (s?.rev ?? 0) + 1 }))}
+            onCollapseAll={() => setExpandSignal((s) => ({ mode: "collapsed", rev: (s?.rev ?? 0) + 1 }))}
+            onOpenSearch={() => setSearchOpen(true)}
+            onForkFull={() => handleFork()}
+            onStartDeleteMode={() => startDeleteMode()}
+            hasTurns={turns.length > 0 || visibleTurnSeqs.length > 0}
+          />
         </div>
       </div>
 
@@ -2140,35 +2695,132 @@ function ChatView({
 
       <ApprovalExecutionFocus focus={approvalFocus} history={focusHistory} />
 
-      {/* messages */}
-      <ScrollArea type="auto" className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!">
-        <div className="min-w-0 max-w-full px-4 py-3" ref={contentRef}>
-          {messages.length === 0 && !running ? (
-            <div className="text-muted-foreground py-10 text-center text-sm">
-              Start a conversation with "{agent?.name ?? conv.agent_key}"
-            </div>
-          ) : (
-            <>
-              {hasMore && (
-                <div className="text-muted-foreground/70 pb-2 text-center text-[11px]">Scroll up to load earlier messages…</div>
-              )}
-              <Transcript activity={messages} live={running} chat fetchDetail={fetchDetail} focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined} />
-            </>
-          )}
-        </div>
-      </ScrollArea>
+      {/* messages + right-edge turn timeline rail + floating scroll-to-bottom */}
+      <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
+        <ScrollArea type="auto" className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!">
+          <div className="min-w-0 max-w-full px-4 py-3" ref={contentRef}>
+            {messages.length === 0 && !running ? (
+              <div className="text-muted-foreground py-10 text-center text-sm">
+                Start a conversation with "{agent?.name ?? conv.agent_key}"
+              </div>
+            ) : (
+              <>
+                {hasMore && (
+                  <div className="text-muted-foreground/70 pb-2 text-center text-[11px]">Scroll up to load earlier messages…</div>
+                )}
+                <Transcript
+                  activity={messages}
+                  live={running}
+                  chat
+                  fetchDetail={fetchDetail}
+                  focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined}
+                  locatedSeq={locatedSeq}
+                  chatActions={transcriptChatActions}
+                  viewPrefs={{ compactMode, expandSignal }}
+                />
+                {running && (liveStream.thinking || liveStream.text || liveStream.toolPreparing) && (
+                  <div className="mt-3 space-y-2.5 animate-in fade-in duration-150">
+                    {liveStream.thinking && (
+                      <div className="rounded-lg border border-border/70 bg-muted/30 px-3 py-2 text-xs">
+                        <button
+                          type="button"
+                          onClick={() => setLiveThinkingOpen((v) => !v)}
+                          className="flex w-full items-center gap-1.5 text-left font-medium text-muted-foreground hover:text-foreground"
+                        >
+                          {liveThinkingOpen ? (
+                            <ChevronDownIcon className="size-3.5 shrink-0" />
+                          ) : (
+                            <ChevronRightIcon className="size-3.5 shrink-0" />
+                          )}
+                          <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-violet-500" />
+                          <span>Reasoning</span>
+                          <span className="ml-auto font-mono text-[10px] text-muted-foreground/70 tabular-nums">
+                            {liveStream.thinking.length.toLocaleString()} chars
+                          </span>
+                        </button>
+                        {liveThinkingOpen && (
+                          <div className="mt-2 max-h-64 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-muted-foreground/90">
+                            {liveStream.thinking}
+                            {!liveStream.text && !liveStream.toolPreparing && (
+                              <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse align-middle bg-violet-500/80" />
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {liveStream.toolPreparing && (
+                      <div className="inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-muted/40 px-2.5 py-1 text-xs text-muted-foreground">
+                        <Loader2Icon className="size-3 animate-spin" />
+                        <span>
+                          Preparing tool <code className="font-mono text-foreground">{liveStream.toolPreparing}</code>…
+                        </span>
+                      </div>
+                    )}
+                    {liveStream.text && (
+                      <div className="rounded-xl border border-border/60 bg-card/60 px-4 py-3 text-sm">
+                        <Markdown text={liveStream.text} />
+                        <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse align-middle bg-foreground/70" />
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </ScrollArea>
+
+        <TurnTimelineRail turns={turns} activeSeq={activeTimelineSeq} onSelectSeq={(seq) => void jumpToSeq(seq)} />
+
+        {showScrollToBottom && (
+          <Button
+            type="button"
+            size="icon-sm"
+            variant="secondary"
+            onClick={scrollToBottomSmooth}
+            title="เลื่อนลงข้อความล่าสุด"
+            aria-label="เลื่อนลงข้อความล่าสุด"
+            className="absolute right-8 bottom-3 z-20 size-8 rounded-full border shadow-md transition-all hover:scale-105"
+          >
+            <ArrowDownIcon className="size-4" />
+          </Button>
+        )}
+      </div>
+
+      <MessageDeletionToolbar
+        active={deleteMode}
+        selectedCount={selectedTurnSeqs.size}
+        totalTurns={visibleTurnSeqs.length}
+        busy={deletingTurns}
+        onSelectAll={() => setSelectedTurnSeqs(new Set(visibleTurnSeqs))}
+        onClearSelection={() => setSelectedTurnSeqs(new Set())}
+        onCancel={() => {
+          setDeleteMode(false);
+          setSelectedTurnSeqs(new Set());
+        }}
+        onConfirmDelete={handleConfirmDeleteTurns}
+      />
+
+      <ConversationSearchDialog
+        convId={conv.id}
+        open={searchOpen}
+        onOpenChange={setSearchOpen}
+        onSelectSeq={(seq) => void jumpToSeq(seq)}
+      />
 
       <Composer
         value={input}
         onChange={setInput}
         onSend={send}
         onSendImmediate={sendImmediate}
-        disabled={running || sending}
+        disabled={running || sending || deleteMode}
         allowBtw
+        promptHistory={promptHistory}
         placeholder={
-          running
-            ? "Agent กำลังทำงาน — พิมพ์เพื่อเข้าคิว (Enter), ส่งทันที (Alt+Enter), หรือ /btw ถามแทรก…"
-            : "พิมพ์คำสั่ง, @ อ้างอิงข้อมูล, หรือแนบโฟลเดอร์/Shared Workspace (Enter เพื่อส่ง)"
+          deleteMode
+            ? "กำลังอยู่ในโหมดเลือกข้อความเพื่อลบ — กดยืนยันหรือยกเลิกด้านบน…"
+            : running
+              ? "Agent กำลังทำงาน — พิมพ์เพื่อเข้าคิว (Enter), ส่งทันที (Alt+Enter), หรือ /btw ถามแทรก…"
+              : "พิมพ์คำสั่ง, @ อ้างอิงข้อมูล, /fork แยกแชท, ↑↓ ย้อนดูคำสั่งเดิม (Enter เพื่อส่ง)"
         }
         running={running}
         onStop={stop}
@@ -2215,6 +2867,7 @@ const ConversationItem = React.memo(function ConversationItem({
   onCommitRename,
   onCancelRename,
   onTogglePinned,
+  onFork,
   onDelete,
   selectionMode,
   selectedForDelete,
@@ -2232,6 +2885,7 @@ const ConversationItem = React.memo(function ConversationItem({
   onCommitRename: (id: number, title: string) => void;
   onCancelRename: () => void;
   onTogglePinned: (conversation: Conversation) => void;
+  onFork: (conversation: Conversation) => void;
   onDelete: (id: number) => void;
   selectionMode: boolean;
   selectedForDelete: boolean;
@@ -2292,6 +2946,11 @@ const ConversationItem = React.memo(function ConversationItem({
         >
           <div className="flex min-w-0 items-center gap-1.5">
             {pinned && <PinIcon className="text-primary size-3 shrink-0" aria-label="Pinned" />}
+            {conv.forked_from_conversation_id ? (
+              <span title={`Forked from #${conv.forked_from_conversation_id}`} className="inline-flex shrink-0">
+                <GitForkIcon className="text-muted-foreground size-3" aria-label="Forked" />
+              </span>
+            ) : null}
             <div className="truncate text-sm">{conv.title || "New conversation"}</div>
             {conv.running ? (
               <Badge variant="secondary" className="shrink-0 gap-1" title="Agent is running">
@@ -2340,6 +2999,10 @@ const ConversationItem = React.memo(function ConversationItem({
             <DropdownMenuItem onSelect={() => onTogglePinned(conv)}>
               {pinned ? <PinOffIcon /> : <PinIcon />}
               {pinned ? "Unpin" : "Pin"}
+            </DropdownMenuItem>
+            <DropdownMenuItem disabled={Boolean(conv.running)} onSelect={() => onFork(conv)}>
+              <GitForkIcon />
+              Fork
             </DropdownMenuItem>
           </DropdownMenuGroup>
           <DropdownMenuSeparator />
@@ -2410,6 +3073,7 @@ export default function ChatPage() {
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [convs, setConvs] = React.useState<Conversation[]>([]);
   const [agentFilter, setAgentFilter] = React.useState<string | null>(null);
+  const [sidebarQuery, setSidebarQuery] = React.useState("");
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
   const [sourceRequested, setSourceRequested] = React.useState(false);
   const [convsLoaded, setConvsLoaded] = React.useState(false);
@@ -2538,10 +3202,15 @@ export default function ChatPage() {
 
   const selected = React.useMemo(() => convs.find((c) => c.id === selectedId) ?? null, [convs, selectedId]);
   const agentByKey = React.useMemo(() => new Map(agents.map((agent) => [agent.key, agent])), [agents]);
-  const filteredConversations = React.useMemo(
-    () => (agentFilter === null ? convs : convs.filter((conversation) => conversation.agent_key === agentFilter)),
-    [convs, agentFilter],
-  );
+  const filteredConversations = React.useMemo(() => {
+    const q = sidebarQuery.trim().toLowerCase();
+    return convs.filter((conversation) => {
+      if (agentFilter !== null && conversation.agent_key !== agentFilter) return false;
+      if (!q) return true;
+      const title = (conversation.title || "New conversation").toLowerCase();
+      return title.includes(q) || `#${conversation.id}`.includes(q) || String(conversation.id) === q;
+    });
+  }, [convs, agentFilter, sidebarQuery]);
   const visibleConversations = React.useMemo(
     () => filteredConversations.slice(0, visibleConversationCount),
     [filteredConversations, visibleConversationCount],
@@ -2706,6 +3375,34 @@ export default function ChatPage() {
     },
     [reloadConvs],
   );
+  const handleForkCreated = React.useCallback(
+    (forked: Conversation) => {
+      if (agentFilter !== null && agentFilter !== forked.agent_key) setAgentFilter(null);
+      setConvs((prev) => {
+        if (prev.some((item) => item.id === forked.id)) return prev;
+        const firstUnpinned = prev.findIndex((item) => !conversationIsPinned(item));
+        const insertAt = firstUnpinned < 0 ? prev.length : firstUnpinned;
+        return [...prev.slice(0, insertAt), forked, ...prev.slice(insertAt)];
+      });
+      selectConversation(forked.id);
+      void reloadConvs();
+    },
+    [agentFilter, selectConversation, reloadConvs],
+  );
+
+  const forkFromSidebar = React.useCallback(
+    async (c: Conversation) => {
+      try {
+        const forked = await api.forkConversation(c.id);
+        toast.success(`Fork แชท "${c.title || `#${c.id}`}" เรียบร้อย (#${forked.id})`);
+        handleForkCreated(forked);
+      } catch (e) {
+        toast.error("Fork failed: " + (e as Error).message);
+      }
+    },
+    [handleForkCreated],
+  );
+
   const cancelRename = React.useCallback(() => setRenamingId(null), []);
 
   return (
@@ -2720,6 +3417,25 @@ export default function ChatPage() {
             <Button size="sm" className="w-full" onClick={() => selectConversation(null)}>
               <PlusIcon /> New conversation
             </Button>
+            <div className="relative">
+              <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                value={sidebarQuery}
+                onChange={(e) => setSidebarQuery(e.target.value)}
+                placeholder="ค้นหาชื่อแชทหรือ #id…"
+                className="h-8 pr-7 pl-8 text-xs"
+              />
+              {sidebarQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSidebarQuery("")}
+                  className="absolute top-1/2 right-2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                  aria-label="ล้างคำค้นหาแชท"
+                >
+                  <XIcon className="size-3" />
+                </button>
+              )}
+            </div>
             <Select
               value={agentFilter === null ? "all" : `agent:${agentFilter}`}
               onValueChange={(value) => changeAgentFilter(value === "all" ? null : value.slice(6))}
@@ -2810,6 +3526,7 @@ export default function ChatPage() {
                   onCommitRename={commitRename}
                   onCancelRename={cancelRename}
                   onTogglePinned={togglePinned}
+                  onFork={forkFromSidebar}
                   onDelete={del}
                   selectionMode={selectionMode}
                   selectedForDelete={selectedConversationIds.has(c.id)}
@@ -2842,6 +3559,7 @@ export default function ChatPage() {
                           onCommitRename={commitRename}
                           onCancelRename={cancelRename}
                           onTogglePinned={togglePinned}
+                          onFork={forkFromSidebar}
                           onDelete={del}
                           selectionMode={selectionMode}
                           selectedForDelete={selectedConversationIds.has(c.id)}
@@ -2877,6 +3595,8 @@ export default function ChatPage() {
               initial={pendingByConv[selected.id]}
               onTitleMaybeChanged={reloadConvs}
               onConvUpdated={reloadConvs}
+              onSelectConversation={selectConversation}
+              onForkCreated={handleForkCreated}
             />
           ) : sourceRequested ? (
             <div role="status" className="p-6 text-sm text-muted-foreground">

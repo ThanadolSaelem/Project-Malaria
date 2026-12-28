@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2140,11 +2141,12 @@ func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {
 // the OpenAI path, it falls back to the OpenAI endpoint at the stripped root.
 func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Provider  string `json:"provider"` // "openai" | "anthropic" | "ollama"
-		BaseURL   string `json:"base_url"`
-		APIKey    string `json:"api_key"`
-		Proxy     string `json:"proxy"`
-		ProfileID *int64 `json:"profile_id"` // fallback: use stored key from this profile
+		Provider      string `json:"provider"` // "openai" | "anthropic" | "ollama"
+		BaseURL       string `json:"base_url"`
+		APIKey        string `json:"api_key"`
+		Proxy         string `json:"proxy"`
+		ProfileID     *int64 `json:"profile_id"`      // fallback: use stored key from this profile
+		SkipSSLVerify *bool  `json:"skip_ssl_verify"` // nil = inherit stored profile; explicit true/false overrides
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -2154,12 +2156,18 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	// sent to the endpoint it was saved for, since base_url comes from the form.
 	apiKey := strings.TrimSpace(req.APIKey)
 	withheld := false
-	if apiKey == "" && req.ProfileID != nil {
+	skipSSLVerify := req.SkipSSLVerify != nil && *req.SkipSSLVerify
+	if req.ProfileID != nil {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			if sameLLMEndpoint(req.Provider, req.BaseURL, p.Format, p.BaseURL) {
-				apiKey = p.APIKey
-			} else {
-				withheld = p.APIKey != ""
+			if req.SkipSSLVerify == nil {
+				skipSSLVerify = p.SkipSSLVerify
+			}
+			if apiKey == "" {
+				if sameLLMEndpoint(req.Provider, req.BaseURL, p.Format, p.BaseURL) {
+					apiKey = p.APIKey
+				} else {
+					withheld = p.APIKey != ""
+				}
 			}
 		}
 	}
@@ -2238,8 +2246,11 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Build HTTP client with optional proxy.
+	// Build HTTP client with optional proxy and per-request TLS skip.
 	transport := &http.Transport{}
+	if skipSSLVerify {
+		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	}
 	if p := strings.TrimSpace(req.Proxy); p != "" {
 		if pu, err := url.Parse(p); err == nil {
 			transport.Proxy = http.ProxyURL(pu)

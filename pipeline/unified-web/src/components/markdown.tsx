@@ -1,8 +1,74 @@
 "use client";
 
 import * as React from "react";
+import { CheckIcon, CopyIcon } from "lucide-react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+
+function extractCodeText(node: React.ReactNode): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(extractCodeText).join("");
+  if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
+    return extractCodeText(node.props.children);
+  }
+  return "";
+}
+
+function extractLanguage(node: React.ReactNode): string {
+  if (React.isValidElement<{ className?: string }>(node)) {
+    const m = /language-([^\s]+)/.exec(node.props.className || "");
+    if (m) return m[1];
+  }
+  return "";
+}
+
+function CodeBlockPre({ children, ...rest }: React.HTMLAttributes<HTMLPreElement>) {
+  const [copied, setCopied] = React.useState(false);
+  const timerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const lang = React.useMemo(() => extractLanguage(children), [children]);
+
+  React.useEffect(() => () => clearTimeout(timerRef.current), []);
+
+  const handleCopy = React.useCallback(() => {
+    const raw = extractCodeText(children).replace(/\n$/, "");
+    if (!raw) return;
+    void navigator.clipboard?.writeText(raw).then(() => {
+      setCopied(true);
+      clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => setCopied(false), 1600);
+    });
+  }, [children]);
+
+  return (
+    <div className="group/code my-2 overflow-hidden rounded-lg border border-border/70 bg-muted/60">
+      <div className="flex items-center justify-between border-b border-border/50 bg-muted/80 px-2.5 py-1 text-[11px] text-muted-foreground">
+        <span className="font-mono text-[10px] uppercase tracking-wider">{lang || "code"}</span>
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-background/80 hover:text-foreground"
+          title="Copy code"
+          aria-label="Copy code"
+        >
+          {copied ? (
+            <>
+              <CheckIcon className="size-3 text-emerald-600 dark:text-emerald-400" />
+              <span className="text-emerald-600 dark:text-emerald-400">Copied</span>
+            </>
+          ) : (
+            <>
+              <CopyIcon className="size-3" />
+              <span>Copy</span>
+            </>
+          )}
+        </button>
+      </div>
+      <pre className="overflow-auto p-2.5 text-xs leading-relaxed" {...rest}>
+        {children}
+      </pre>
+    </div>
+  );
+}
 
 // Tailwind-styled element overrides (no typography plugin in this project, so we
 // style each element). `node` is stripped — it's not a valid DOM attribute.
@@ -22,9 +88,7 @@ const components: Components = {
   blockquote: ({ node, ...p }) => (
     <blockquote className="my-1 border-l-2 border-border pl-2.5 text-muted-foreground" {...p} />
   ),
-  pre: ({ node, ...p }) => (
-    <pre className="my-1.5 overflow-auto rounded-md bg-muted/70 p-2.5 text-xs leading-relaxed" {...p} />
-  ),
+  pre: ({ node, ...p }) => <CodeBlockPre {...p} />,
   code: ({ node, className, children, ...rest }) => {
     const block = /language-/.test(className || "");
     return block ? (

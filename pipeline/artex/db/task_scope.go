@@ -283,6 +283,7 @@ type Coverage struct {
 	Tested      int              `json:"tested"`      // tested (approximate)
 	Pct         *float64         `json:"pct"`         // coverage; null when the denominator is 0
 	ByType      []CoverageByType `json:"by_type"`     // total/tested per asset type
+	ClassGaps   *ClassCoverage   `json:"class_gaps,omitempty"`
 }
 
 // CoverageEnabled reports whether a task has the asset-coverage feature turned on
@@ -351,6 +352,9 @@ FROM target t GROUP BY t.type ORDER BY t.type`, taskID, expID)
 	if cov.Denominator > 0 {
 		p := float64(cov.Tested) / float64(cov.Denominator)
 		cov.Pct = &p
+	}
+	if cg, err := s.TaskClassCoverage(taskID); err == nil && cg != nil && len(cg.Assets) > 0 {
+		cov.ClassGaps = cg
 	}
 	return cov, nil
 }

@@ -115,6 +115,10 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     tested: number;
     pct: number | null;
     by_type: { type: string; total: number; tested: number }[];
+    class_gaps?: {
+      assets_with_gaps: number;
+      assets: { asset_id: number; label: string; covered: string[]; missing: string[] }[];
+    };
   } | null>(null);
   // Intent ids currently re-running ("__all__" means the batch); used to disable buttons + spinners.
   const [rerunning, setRerunning] = React.useState<Set<string>>(new Set());
@@ -729,6 +733,38 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                     </span>
                   </span>
                 ))}
+              </div>
+            )}
+            {coverage.class_gaps && coverage.class_gaps.assets.length > 0 && (
+              <div className="flex flex-col gap-2 border-t pt-3">
+                <div className="flex flex-wrap items-baseline gap-2">
+                  <span className="text-xs font-medium">Untested Vulnerability Domains (9-Class Matrix)</span>
+                  <span className="text-muted-foreground text-xs">
+                    Problem classes with no verified coverage yet on in-scope assets
+                  </span>
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  {coverage.class_gaps.assets.slice(0, 6).map((asset) => (
+                    <div key={asset.asset_id} className="flex flex-wrap items-center gap-1.5 text-xs">
+                      <span className="max-w-[24rem] truncate font-medium" title={asset.label}>
+                        {asset.label}
+                      </span>
+                      {asset.missing.map((key) => (
+                        <span
+                          key={key}
+                          className="rounded bg-amber-500/10 px-1.5 py-0.5 text-amber-700 dark:text-amber-400"
+                        >
+                          {key}
+                        </span>
+                      ))}
+                    </div>
+                  ))}
+                  {coverage.class_gaps.assets_with_gaps > Math.min(6, coverage.class_gaps.assets.length) && (
+                    <span className="text-muted-foreground text-xs">
+                      +{coverage.class_gaps.assets_with_gaps - Math.min(6, coverage.class_gaps.assets.length)} more assets with untested domains
+                    </span>
+                  )}
+                </div>
               </div>
             )}
           </CardContent>

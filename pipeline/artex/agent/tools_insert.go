@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/security/policy"
 	"github.com/Autumn-27/artex/toon"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -160,6 +161,16 @@ type assetInputItem struct {
 	Params []map[string]any `json:"params"`
 }
 
+func assetHoneypotObservation(item assetInputItem) policy.HoneypotObservation {
+	observation := policy.HoneypotObservation{
+		URL: item.URL, Technologies: item.Technologies, ServiceName: item.ServiceName,
+	}
+	for _, param := range item.Params {
+		observation.Params = append(observation.Params, policy.NewHoneypotParameter(param))
+	}
+	return observation
+}
+
 // insertAssets is the unified insert_assets agent tool.
 func (t *ToolSet) insertAssets() actool.CoreTool {
 	return writeTool(
@@ -260,9 +271,10 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 			taskID := t.taskID
 
 			type result struct {
-				Index int    `json:"index"`
-				ID    int64  `json:"id"`
-				Type  string `json:"type"`
+				Index    int                      `json:"index"`
+				ID       int64                    `json:"id"`
+				Type     string                   `json:"type"`
+				Honeypot *policy.HoneypotMetadata `json:"honeypot,omitempty"`
 			}
 			type errEntry struct {
 				Index int    `json:"index"`
@@ -384,7 +396,11 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					errs = append(errs, errEntry{Index: i, Error: err.Error()})
 					continue
 				}
-				results = append(results, result{Index: i, ID: id, Type: typ})
+				entry := result{Index: i, ID: id, Type: typ}
+				if metadata, hpErr := t.as.AssessAndRecordAssetHoneypot(id, assetHoneypotObservation(item)); hpErr == nil {
+					entry.Honeypot = metadata
+				}
+				results = append(results, entry)
 				t.writes.Assets++
 				t.anchorOwner(id)
 				if taskID > 0 {

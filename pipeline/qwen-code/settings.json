@@ -4,18 +4,9 @@
     "openai": [
       {
         "id": "orchestrator",
-        "name": "Inkling-2-Mini-abliterated-Mix-12G (:8090)",
+        "name": "Orchestrator (Inkling-2-Mini :8090)",
         "baseUrl": "http://litellm:4000/v1",
-        "envKey": "OPENAI_API_KEY",
-        "capabilities": {
-          "vision": true
-        },
-        "generationConfig": {
-          "modalities": {
-            "image": true
-          },
-          "contextWindowSize": 131072
-        }
+        "envKey": "OPENAI_API_KEY"
       },
       {
         "id": "cyber-model",
@@ -97,16 +88,22 @@
           "modalities": {
             "image": true
           },
-          "contextWindowSize": 43690
+          "contextWindowSize": 65536
         }
       },
       {
-        "id": "qwen3-5-9b-ud-q4-k-xl",
-        "name": "Qwen3.5-9B-UD-Q4_K_XL",
+        "id": "ternary-bonsai-2-5-27b",
+        "name": "Ternary-Bonsai-2.5-27B (PQ2_0 + MTP)",
         "baseUrl": "http://litellm:4000/v1",
         "envKey": "OPENAI_API_KEY",
+        "capabilities": {
+          "vision": true
+        },
         "generationConfig": {
-          "contextWindowSize": 65536
+          "modalities": {
+            "image": true
+          },
+          "contextWindowSize": 32768
         }
       }
     ]
@@ -129,9 +126,9 @@
       "trust": true,
       "httpUrl": "http://hexstrike-mcp:8001/mcp"
     },
-    "rea": {
+    "zword": {
       "trust": true,
-      "httpUrl": "http://rea-mcp:8007/mcp"
+      "httpUrl": "http://zword-mcp:8007/mcp"
     },
     "memory": {
       "trust": true,

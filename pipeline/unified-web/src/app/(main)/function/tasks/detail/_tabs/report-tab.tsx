@@ -284,16 +284,11 @@ function fmtKb(bytes?: number): string {
 interface ReportModelOption {
   alias: string;
   label: string;
-  group: "cloud" | "local";
+  group: "profile" | "cloud" | "local";
   ready: boolean;
+  is_default?: boolean;
   meta: string;
 }
-
-const FALLBACK_REPORT_MODELS: ReportModelOption[] = [
-  { alias: "nim", label: "NVIDIA NIM (Nemotron VL 120B Cloud)", group: "cloud", ready: true, meta: "Cloud" },
-  { alias: "cyber-model", label: "Cyber-Model", group: "local", ready: true, meta: ":8091" },
-  { alias: "orchestrator", label: "Orchestrator", group: "local", ready: true, meta: ":8090" },
-];
 
 export function ReportTab({ taskId }: { taskId: string }) {
   const [templates, setTemplates] = React.useState<ReportTemplateInfo[]>([]);
@@ -301,12 +296,12 @@ export function ReportTab({ taskId }: { taskId: string }) {
   const [expandedTemplateId, setExpandedTemplateId] = React.useState<string | null>(null);
   const [uploadingTpl, setUploadingTpl] = React.useState(false);
 
-  const [modelOptions, setModelOptions] = React.useState<ReportModelOption[]>(FALLBACK_REPORT_MODELS);
+  const [modelOptions, setModelOptions] = React.useState<ReportModelOption[]>([]);
   const [modelAlias, setModelAlias] = React.useState<string>(() => {
     if (typeof window !== "undefined") {
-      return window.localStorage.getItem("malaria_report_model_alias") || "cyber-model";
+      return window.localStorage.getItem("malaria_report_model_alias") || "";
     }
-    return "cyber-model";
+    return "";
   });
   const modelInitializedRef = React.useRef(false);
   const [cancellingJob, setCancellingJob] = React.useState(false);
@@ -442,7 +437,7 @@ export function ReportTab({ taskId }: { taskId: string }) {
   const loadAll = React.useCallback(async () => {
     setLoading(true);
     try {
-      const [tplRes, listRes, jobsRes, mapRes, ovRes, legacyTxt, studioRes] = await Promise.all([
+      const [tplRes, listRes, jobsRes, mapRes, ovRes, legacyTxt, reportModelsRes] = await Promise.all([
         reportStudioApi<{ ok: boolean; templates: ReportTemplateInfo[] }>("/templates").catch(() => ({
           ok: false,
           templates: [],
@@ -458,72 +453,34 @@ export function ReportTab({ taskId }: { taskId: string }) {
         ).catch(() => null),
         api.enterpriseTaskOverview(taskId).catch(() => null),
         api.report(taskId).catch(() => ""),
-        fetch("/model-studio-api/state", { cache: "no-store" })
-          .then((r) => (r.ok ? r.json() : null))
-          .catch(() => null),
+        reportStudioApi<{ ok: boolean; models?: ReportModelOption[] }>("/models").catch(() => ({
+          ok: false,
+          models: [],
+        })),
       ]);
 
-      if (studioRes && typeof studioRes === "object") {
-        const opts: ReportModelOption[] = [];
-        const seen = new Set<string>();
-        const cloudList = Array.isArray((studioRes as { cloud_models?: unknown[] }).cloud_models)
-          ? ((studioRes as { cloud_models: Record<string, unknown>[] }).cloud_models)
-          : [];
-        for (const cm of cloudList) {
-          if (cm.enabled === false) continue;
-          const alias = String(cm.alias || cm.id || "").trim();
-          if (!alias || seen.has(alias)) continue;
-          seen.add(alias);
-          const hasKey = cm.has_key !== false;
-          opts.push({
-            alias,
-            label: String(cm.label || alias),
-            group: "cloud",
-            ready: hasKey,
-            meta: hasKey ? "Cloud · Ready" : "Cloud · No Key",
-          });
-        }
-        const slotList = Array.isArray((studioRes as { slots?: unknown[] }).slots)
-          ? ((studioRes as { slots: Record<string, unknown>[] }).slots)
-          : [];
-        for (const sl of slotList) {
-          const role = String(sl.role || "").toLowerCase();
-          if (role === "vision" || role === "summarizer") continue;
-          if (sl.enabled === false) continue;
-          const alias = String(sl.alias || sl.id || "").trim();
-          if (!alias || seen.has(alias)) continue;
-          seen.add(alias);
-          const liveStatus = String((sl.live as { status?: string } | undefined)?.status || "stopped");
-          const running = liveStatus === "running" || liveStatus === "loading";
-          const port = sl.port ? `:${String(sl.port)}` : "Local";
-          opts.push({
-            alias,
-            label: String(sl.label || alias),
-            group: "local",
-            ready: running,
-            meta: `${port} · ${running ? "Running" : "Stopped"}`,
-          });
-        }
-        if (opts.length > 0) {
-          setModelOptions(opts);
-          if (!modelInitializedRef.current) {
-            modelInitializedRef.current = true;
-            const activeModel = jobsRes.active_job?.model ? String(jobsRes.active_job.model) : "";
-            const savedModel =
-              typeof window !== "undefined"
-                ? window.localStorage.getItem("malaria_report_model_alias") || ""
-                : "";
-            if (activeModel && opts.some((o) => o.alias === activeModel && o.ready)) {
-              setModelAlias(activeModel);
-            } else if (savedModel && opts.some((o) => o.alias === savedModel && o.ready)) {
-              setModelAlias(savedModel);
-            } else {
-              const preferred =
-                opts.find((o) => o.group === "local" && o.ready) ??
-                opts.find((o) => o.group === "cloud" && o.ready) ??
-                opts[0];
-              if (preferred) setModelAlias(preferred.alias);
-            }
+      const opts = Array.isArray(reportModelsRes?.models) ? reportModelsRes.models : [];
+      if (opts.length > 0) {
+        setModelOptions(opts);
+        if (!modelInitializedRef.current) {
+          modelInitializedRef.current = true;
+          const activeModel = jobsRes.active_job?.model ? String(jobsRes.active_job.model) : "";
+          const savedModel =
+            typeof window !== "undefined"
+              ? window.localStorage.getItem("malaria_report_model_alias") || ""
+              : "";
+          if (activeModel && opts.some((o) => o.alias === activeModel && o.ready)) {
+            setModelAlias(activeModel);
+          } else if (savedModel && opts.some((o) => o.alias === savedModel && o.ready)) {
+            setModelAlias(savedModel);
+          } else {
+            const preferred =
+              opts.find((o) => o.is_default && o.ready) ??
+              opts.find((o) => o.group === "profile" && o.ready) ??
+              opts.find((o) => o.group === "local" && o.ready) ??
+              opts.find((o) => o.group === "cloud" && o.ready) ??
+              opts[0];
+            if (preferred) setModelAlias(preferred.alias);
           }
         }
       }
@@ -1042,6 +999,22 @@ export function ReportTab({ taskId }: { taskId: string }) {
                 <SelectValue placeholder="Select Model" />
               </SelectTrigger>
               <SelectContent>
+                {modelOptions.some((m) => m.group === "profile") && (
+                  <SelectGroup>
+                    <SelectLabel className="text-[11px] text-muted-foreground">External / Agent Profiles</SelectLabel>
+                    {modelOptions
+                      .filter((m) => m.group === "profile")
+                      .map((m) => (
+                        <SelectItem key={m.alias} value={m.alias} disabled={!m.ready}>
+                          {m.label} ({m.meta})
+                        </SelectItem>
+                      ))}
+                  </SelectGroup>
+                )}
+                {modelOptions.some((m) => m.group === "profile") &&
+                  (modelOptions.some((m) => m.group === "cloud") || modelOptions.some((m) => m.group === "local")) && (
+                    <SelectSeparator />
+                  )}
                 {modelOptions.some((m) => m.group === "cloud") && (
                   <SelectGroup>
                     <SelectLabel className="text-[11px] text-muted-foreground">Cloud Models</SelectLabel>

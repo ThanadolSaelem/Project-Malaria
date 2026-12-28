@@ -17,8 +17,38 @@ import type {
   Asset,
   AssetInterceptRule,
   AssetInterceptRuleInput,
+  AuditHealth,
+  ChainVerification,
+  DetectionRule,
+  LabRun,
+  LabScenario,
+  LabSummary,
+  LocalGateway,
+  PolicyDecision,
+  PolicyDecisionSummary,
+  RegressionGate,
+  ReleaseDiff,
+  ReleaseKeyStatus,
+  ReleasePackage,
+  RuleImport,
+  RuleStatus,
+  RuleVersion,
+  RuntimePolicy,
+  SecurityEvent,
+  SecurityFinding,
+  SecurityRole,
+  SecuritySource,
+  SecurityUser,
+  SourceSyncRun,
+  StixImportResult,
   TaskCredential,
   TaskCredentialInput,
+  TaxiiCollection,
+  ThreatIndicator,
+  UpgradeProposal,
+  ValidationPlan,
+  ValidationReport,
+  ValidationRun,
   Audit,
   BatchCategoryItem,
   BatchControlItem,
@@ -28,8 +58,11 @@ import type {
   CompanyScopeMutation,
   CompanyScopeRule,
   Conversation,
+  ConversationExportResponse,
   ConversationLink,
   ConversationPipelineSyncResponse,
+  ConversationSearchHit,
+  ConversationTurnSummary,
   ConvTokenSummary,
   CoverageAssetRefs,
   CoverageGraphData,
@@ -2468,6 +2501,7 @@ export const api = {
     streaming = true, // test with the profile's real streaming mode so "streaming works, non-streaming does not" never leaks into conversations
     session_header_key = "", // non-empty = the test request also carries this custom session header (value is a one-off session id)
     user_agent = "", // non-empty = the test overrides the User-Agent header with this value
+    skip_ssl_verify?: boolean, // true = skip TLS cert verification (-k) for self-signed endpoints
   ) =>
     // reply = the model's actual reply (truncated); the backend marks a profile that replies with nothing as failed
     post<{ ok: boolean; error?: string; latency_ms?: number; model?: string; reply?: string }>("/llm/test", {
@@ -2482,6 +2516,7 @@ export const api = {
       streaming,
       session_header_key,
       user_agent,
+      skip_ssl_verify,
     }),
   llmProfiles: () => get<{ profiles: LLMProfile[] }>("/llm/profiles").then((r) => arr(r.profiles)),
   saveLLMProfile: (p: {
@@ -2504,6 +2539,7 @@ export const api = {
     max_tokens_field?: string; // ""=max_tokens (default) | "max_completion_tokens" (openai format only)
     session_header_key?: string; // non-empty = send this HTTP header on every request, value = the current session id; "" = not sent
     user_agent?: string; // non-empty = override the User-Agent header on every request; "" = keep the default UA
+    skip_ssl_verify?: boolean; // true = skip TLS cert verification (-k) for self-signed endpoints
     retry?: LLMRetryOverride; // this profile's retry override; all zeros = follow the global retry policy
   }) => post<{ id: number }>("/llm/profiles", p),
   deleteLLMProfile: (id: string) => del<{ deleted: number }>(`/llm/profiles/${id}`),
@@ -2515,13 +2551,21 @@ export const api = {
   // Global retry policy (count + interval for each of the five layers). All zeros = built-in defaults everywhere.
   llmRetryPolicy: () => get<LLMRetryPolicy>("/llm/retry-policy"),
   saveLLMRetryPolicy: (p: LLMRetryPolicy) => post<LLMRetryPolicy>("/llm/retry-policy", p),
-  fetchLLMModels: (provider: string, base_url: string, api_key: string, proxy = "", profile_id?: number) =>
+  fetchLLMModels: (
+    provider: string,
+    base_url: string,
+    api_key: string,
+    proxy = "",
+    profile_id?: number,
+    skip_ssl_verify?: boolean,
+  ) =>
     post<{ ok: boolean; error?: string; models?: string[] }>("/llm/models", {
       provider,
       base_url,
       api_key,
       proxy,
       profile_id,
+      skip_ssl_verify,
     }),
 
   // ---- agents ----
@@ -2545,11 +2589,33 @@ export const api = {
   deleteConversation: (id: number) => del<{ deleted: number }>(`/conversations/${id}`),
   deleteConversations: (ids: number[]) =>
     post<{ items: { id: number; ok: boolean; error?: string }[] }>("/conversations/delete/batch", { ids }),
+  forkConversation: (id: number, up_to_seq?: number, title?: string) =>
+    post<Conversation>(`/conversations/${id}/fork`, {
+      ...(up_to_seq && up_to_seq > 0 ? { up_to_seq } : {}),
+      ...(title ? { title } : {}),
+    }),
+  deleteConversationTurns: (id: number, turn_seqs: number[]) =>
+    post<{ deleted_turns: number; remaining_turns: number }>(`/conversations/${id}/messages/delete-turns`, {
+      turn_seqs,
+    }),
+  rewindConversation: (id: number, from_seq: number) =>
+    post<{ ok: boolean; remaining_turns: number; removed_turns: number; restored_body: string }>(
+      `/conversations/${id}/rewind`,
+      { from_seq },
+    ),
+  searchConversationMessages: (id: number, q: string, limit = 80) =>
+    get<{ hits: ConversationSearchHit[] }>(
+      `/conversations/${id}/search?q=${encodeURIComponent(q)}&limit=${limit}`,
+    ).then((r) => arr(r.hits)),
+  conversationTurns: (id: number) =>
+    get<{ turns: ConversationTurnSummary[] }>(`/conversations/${id}/turns`).then((r) => arr(r.turns)),
+  exportConversation: (id: number) => get<ConversationExportResponse>(`/conversations/${id}/export`),
   // Incremental tail: steps after `since` (id ASC) — live poll + post-send fetch.
   conversationMessages: (id: number, since = 0) =>
     get<{ items: Activity[]; cursor: number; running: boolean }>(`/conversations/${id}/messages?since=${since}`).then(
       (r) => ({ items: arr(r.items), cursor: r.cursor ?? 0, running: !!r.running }),
     ),
+  conversationStreamUrl: (id: number) => sseUrl(`/api/conversations/${id}/stream`),
   // Reverse pagination: the latest `limit` steps (before=0) or the page of older
   // steps ending before id `before`. hasMore = still-older steps exist.
   conversationHistory: (id: number, before = 0, limit = 200) => {
@@ -2865,4 +2931,173 @@ export const api = {
   // ledger, exact per call, covering per-agent bindings / pooling / interrupted spend).
   tokensByModel: (task: string) =>
     get<{ models: ModelTokenStat[] }>(`/llm/records/by-model?task=${encodeURIComponent(task)}`),
+
+  // ---- Local LLM gateway auto-discovery (ARTEX-Ultra) ----
+  localGateways: () => get<{ gateways: LocalGateway[] }>("/llm/gateways").then((r) => arr(r.gateways)),
+
+  // ---- RBAC security users (admin only) ----
+  securityUsers: () => get<{ users: SecurityUser[]; roles: SecurityRole[]; builtin: string }>("/v1/security/users"),
+  createSecurityUser: (input: { username: string; password: string; role: SecurityRole }) =>
+    post<SecurityUser>("/v1/security/users", input),
+  updateSecurityUser: (id: number, input: { role: SecurityRole; enabled: boolean }) =>
+    patch<SecurityUser>(`/v1/security/users/${id}`, input),
+  resetSecurityUserPassword: (id: number, password: string) =>
+    post<{ ok: boolean }>(`/v1/security/users/${id}/password`, { password }),
+  deleteSecurityUser: (id: number) => del<{ deleted: number }>(`/v1/security/users/${id}`),
+
+  // ---- Security Evolution & Threat Intelligence (Phases 1-6) ----
+  securitySources: () => get<{ sources: SecuritySource[] }>("/v1/security/sources").then((r) => arr(r.sources)),
+  createSecuritySource: (input: {
+    name: string;
+    source_type: SecuritySource["source_type"];
+    source_uri?: string;
+    license?: string;
+    license_url?: string;
+    trust_level?: SecuritySource["trust_level"];
+    enabled?: boolean;
+    notes?: string;
+    default_format?: SecuritySource["default_format"];
+    sync_interval_seconds?: number;
+    auth_token?: string;
+  }) => post<SecuritySource>("/v1/security/sources", input),
+  setSecuritySourceEnabled: (id: number, enabled: boolean) =>
+    post<SecuritySource>(`/v1/security/sources/${id}/enabled`, { enabled }),
+  updateSecuritySourceSchedule: (
+    id: number,
+    input: { sync_interval_seconds: number; default_format: SecuritySource["default_format"]; auth_token?: string },
+  ) => post<SecuritySource>(`/v1/security/sources/${id}/schedule`, input),
+  discoverTaxiiCollections: (base_url: string, auth_token?: string) =>
+    post<{ collections: TaxiiCollection[] }>("/v1/security/taxii/discover", { base_url, auth_token: auth_token ?? "" }),
+  securitySyncRuns: (id: number) =>
+    get<{ runs: SourceSyncRun[] }>(`/v1/security/sources/${id}/sync-runs`).then((r) => arr(r.runs)),
+  securitySyncSource: (id: number, documents: string[] = []) =>
+    post<{ run_id: number; status: string; format?: string; imported: number; rejected: number; error?: string }>(
+      `/v1/security/sources/${id}/sync`,
+      { documents },
+    ),
+  securityImports: (status?: RuleImport["status"]) => {
+    const q = status ? `?status=${status}` : "";
+    return get<{ imports: RuleImport[] }>(`/v1/security/imports${q}`).then((r) => arr(r.imports));
+  },
+  securityImportRule: (content: string, sourceId?: number | null, format: "sigma" | "yara" | "suricata" = "sigma") =>
+    post<{ import: RuleImport; imports?: RuleImport[]; duplicate: boolean; rejected?: number }>(
+      "/v1/security/rules/import",
+      {
+        content,
+        source_id: sourceId ?? null,
+        format,
+      },
+    ),
+  securityImportStix: (content: string, sourceId?: number | null) =>
+    post<StixImportResult>("/v1/security/stix/import", { content, source_id: sourceId ?? null }),
+  securityPromoteImport: (id: number, changelog?: string) =>
+    post<{ rule: DetectionRule; version: number }>(`/v1/security/imports/${id}/promote`, {
+      changelog: changelog ?? "",
+    }),
+  securityRejectImport: (id: number, reason: string) =>
+    post<{ rejected: number }>(`/v1/security/imports/${id}/reject`, { reason }),
+  securityRules: (status?: RuleStatus) => {
+    const q = status ? `?status=${status}` : "";
+    return get<{ rules: DetectionRule[] }>(`/v1/security/rules${q}`).then((r) => arr(r.rules));
+  },
+  securityRule: (id: number) => get<{ rule: DetectionRule; versions: RuleVersion[] }>(`/v1/security/rules/${id}`),
+  securityRuleVersion: (id: number, version: number) =>
+    get<RuleVersion>(`/v1/security/rules/${id}/versions/${version}`),
+  securityTransitionRule: (id: number, status: RuleStatus) =>
+    post<DetectionRule>(`/v1/security/rules/${id}/transition`, { status }),
+  securityRollbackRule: (id: number, version: number) =>
+    post<DetectionRule>(`/v1/security/rules/${id}/rollback`, { version }),
+  securityIndicators: (type?: ThreatIndicator["type"]) => {
+    const q = type ? `?type=${type}` : "";
+    return get<{ indicators: ThreatIndicator[] }>(`/v1/security/indicators${q}`).then((r) => arr(r.indicators));
+  },
+  securityRuntimePolicy: () => get<RuntimePolicy>("/v1/security/policy"),
+  setSecurityRuntimePolicy: (policy: RuntimePolicy) => put<RuntimePolicy>("/v1/security/policy", policy),
+  securityEmergencyStop: (stop: boolean, reason = "") =>
+    post<{ emergency_stop: boolean; paused_tasks: number; session_epoch: number }>("/v1/security/emergency-stop", {
+      stop,
+      reason,
+    }),
+  securityDecisions: (opts?: { task?: string; minRisk?: string; limit?: number }) => {
+    const sp = new URLSearchParams();
+    if (opts?.task) sp.set("task", opts.task);
+    if (opts?.minRisk) sp.set("min_risk", opts.minRisk);
+    if (opts?.limit) sp.set("limit", String(opts.limit));
+    const q = sp.toString();
+    return get<{ decisions: PolicyDecision[] }>(`/v1/security/decisions${q ? `?${q}` : ""}`).then((r) =>
+      arr(r.decisions),
+    );
+  },
+  securityDecisionSummary: () => get<PolicyDecisionSummary>("/v1/security/decisions/summary"),
+  securityEvents: (opts?: { task?: string; trace?: string; type?: string; minSeverity?: string; limit?: number }) => {
+    const sp = new URLSearchParams();
+    if (opts?.task) sp.set("task", opts.task);
+    if (opts?.trace) sp.set("trace", opts.trace);
+    if (opts?.type) sp.set("type", opts.type);
+    if (opts?.minSeverity) sp.set("min_severity", opts.minSeverity);
+    if (opts?.limit) sp.set("limit", String(opts.limit));
+    const q = sp.toString();
+    return get<{ events: SecurityEvent[] }>(`/v1/security/events${q ? `?${q}` : ""}`).then((r) => arr(r.events));
+  },
+  securityTaskTimeline: (taskId: string) =>
+    get<{ task_id: string; events: SecurityEvent[] }>(`/v1/security/tasks/${encodeURIComponent(taskId)}/timeline`).then(
+      (r) => arr(r.events),
+    ),
+  securityVerifyChain: () => get<ChainVerification>("/v1/security/events/verify"),
+  securityAuditHealth: () => get<AuditHealth>("/v1/security/events/health"),
+  securityLabScenarios: () =>
+    get<{ scenarios: LabScenario[] }>("/v1/security/lab/scenarios").then((r) => arr(r.scenarios)),
+  securityLabRuns: (scenarioId?: number) =>
+    get<{ runs: LabRun[] }>(`/v1/security/lab/runs${scenarioId ? `?scenario=${scenarioId}` : ""}`).then((r) =>
+      arr(r.runs),
+    ),
+  securityLabRunAll: () => post<{ pass: number; fail: number; runs: LabRun[] }>("/v1/security/lab/run-all"),
+  securityLabRunScenario: (id: number) => post<LabRun>(`/v1/security/lab/scenarios/${id}/run`),
+  securityLabSetEnabled: (id: number, enabled: boolean) =>
+    post<LabScenario>(`/v1/security/lab/scenarios/${id}/enabled`, { enabled }),
+  securityLabSummary: () => get<LabSummary>("/v1/security/lab/summary"),
+  securityValidationPlans: () =>
+    get<{ plans: ValidationPlan[] }>("/v1/security/validation/plans").then((r) => arr(r.plans)),
+  securityValidationRuns: (planId: number) =>
+    get<{ runs: ValidationRun[] }>(`/v1/security/validation/plans/${planId}/runs`).then((r) => arr(r.runs)),
+  securityValidationReport: (runId: number) => get<ValidationReport>(`/v1/security/validation/runs/${runId}/report`),
+  securityApproveValidationPlan: (id: number) => post<ValidationPlan>(`/v1/security/validation/plans/${id}/approve`),
+  securityStartValidationRun: (id: number) => post<ValidationRun>(`/v1/security/validation/plans/${id}/run`),
+  securityFindings: (status?: string) =>
+    get<{ findings: SecurityFinding[] }>(`/v1/security/findings${status ? `?status=${status}` : ""}`).then((r) =>
+      arr(r.findings),
+    ),
+  securityFindingsFromValidation: (runId: number) =>
+    post<{ findings: SecurityFinding[] }>(`/v1/security/findings/from-validation/${runId}`),
+  securityProposals: () =>
+    get<{ proposals: UpgradeProposal[] }>("/v1/security/proposals").then((r) => arr(r.proposals)),
+  securityDecideProposal: (id: number, approve: boolean) =>
+    post<UpgradeProposal>(`/v1/security/proposals/${id}/${approve ? "approve" : "reject"}`),
+  securityReleases: () => get<{ releases: ReleasePackage[] }>("/v1/security/releases").then((r) => arr(r.releases)),
+  securityCreateRelease: (proposalId: number) =>
+    post<ReleasePackage>("/v1/security/releases", { proposal_id: proposalId }),
+  securityReleaseKey: () => get<ReleaseKeyStatus>("/v1/security/release-key"),
+  securityRotateReleaseKey: () => post<ReleaseKeyStatus>("/v1/security/release-key/rotate"),
+  securityVerifyRelease: (id: number) => get<{ valid: boolean; reason?: string }>(`/v1/security/releases/${id}/verify`),
+  securityProposalGate: (id: number) =>
+    get<{ gate: RegressionGate | null }>(`/v1/security/proposals/${id}/gate`).then((r) => r.gate),
+  securityRunProposalGate: (id: number) => post<RegressionGate>(`/v1/security/proposals/${id}/gate`),
+  securityReleaseDiff: (id: number) => get<ReleaseDiff>(`/v1/security/releases/${id}/diff`),
+  securityReleasePackageUrl: (id: number) => artexPath(`/v1/security/releases/${id}/package`),
+  securityRollbackRelease: (id: number) =>
+    post<{ rolled_back: ReleasePackage; current: ReleasePackage | null }>(`/v1/security/releases/${id}/rollback`),
+  securityEventsExportUrl: (opts?: { task?: string; format?: "jsonl" | "csv" }) => {
+    const sp = new URLSearchParams();
+    if (opts?.task) sp.set("task", opts.task);
+    sp.set("format", opts?.format ?? "jsonl");
+    return artexPath(`/v1/security/events/export?${sp}`);
+  },
+  securityImportIndicators: (
+    indicators: { type: ThreatIndicator["type"]; value: string; confidence?: number }[],
+    sourceId?: number | null,
+  ) =>
+    post<{ imported: number }>("/v1/security/indicators/import", {
+      indicators,
+      source_id: sourceId ?? null,
+    }),
 };

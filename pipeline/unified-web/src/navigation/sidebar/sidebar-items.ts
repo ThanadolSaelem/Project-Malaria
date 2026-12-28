@@ -109,7 +109,7 @@ export const sidebarItems: NavGroup[] = [
         title: "Safety & Approvals",
         url: "/system/intercept/approvals",
         icon: ShieldAlert,
-        matchUrls: ["/system/intercept/approvals", "/system/intercept", "/system/intercept/assets"],
+        matchUrls: ["/system/intercept/approvals", "/system/intercept", "/system/intercept/assets", "/system/threat-intel"],
       },
       {
         id: "model-studio",
@@ -130,7 +130,7 @@ export const sidebarItems: NavGroup[] = [
         title: "System & Admin",
         url: "/system/settings",
         icon: Settings2,
-        matchUrls: ["/system/settings", "/system/access", "/system/notify", "/ai/channels", "/system/logs"],
+        matchUrls: ["/system/settings", "/system/access", "/system/users", "/system/notify", "/ai/channels", "/system/logs"],
       },
     ],
   },

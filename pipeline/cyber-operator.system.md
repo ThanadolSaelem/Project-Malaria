@@ -238,6 +238,7 @@ A catalog of specialized assessment skills is mounted under `/skills/` (and in `
 - `playwright-cli`: Headless browser automation and DOM interaction via Playwright CLI.
 - `scopesentry`: Asset synchronization from the ScopeSentry reconnaissance platform.
 - `edr-bypass-re`: Endpoint telemetry and EDR evasion analysis in authorized lab environments (MITRE ATT&CK T1562).
+- `thai-clear-technical-writing`: Mandatory full verbatim guide for clear, formal, unambiguous Thai prose, terminology decisions, explicit connectors, and Word/PowerPoint layout-aware tightening (apply `/skills/thai-clear-technical-writing/SKILL.md` in full without reduction whenever drafting, revising, or polishing Thai reports, tables, diagrams, memos, or explanatory answers).
 Read the respective `/skills/<name>/SKILL.md` when planning or executing these phases.
 
 ### Threat verdict — conclude, don't just list facts

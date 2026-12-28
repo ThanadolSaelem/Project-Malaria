@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/config"
+	"github.com/Autumn-27/artex/security/secretbox"
 	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib" // pgx database/sql driver ("pgx")
 )
@@ -119,7 +120,26 @@ func SuffixTestDatabase(suffix string) {
 
 // DB wraps the shared *sql.DB. PG handles its own connection pool + concurrency
 // (MVCC), so unlike the old SQLite store there is no process-wide write mutex.
-type DB struct{ *sql.DB }
+type DB struct {
+	*sql.DB
+	secrets *secretbox.Box
+}
+
+// WithSecrets attaches an at-rest secret box used to seal/open stored tokens.
+func (d *DB) WithSecrets(box *secretbox.Box) *DB {
+	d.secrets = box
+	return d
+}
+
+// SealSecret encrypts a credential for storage.
+func (d *DB) SealSecret(plaintext string) (string, error) {
+	return d.secrets.Seal(plaintext)
+}
+
+// OpenSecret decrypts a stored credential. Plaintext legacy values pass through.
+func (d *DB) OpenSecret(stored string) (string, error) {
+	return d.secrets.Open(stored)
+}
 
 // ensureDatabase connects to the postgres system database and creates the target
 // database if it does not exist. dsn must be a postgres:// URL.
@@ -179,7 +199,7 @@ func Open(dsn string) (*DB, error) {
 		sqlDB.Close()
 		return nil, fmt.Errorf("ping postgres (%s): %w", config.Redact(dsn), err)
 	}
-	d := &DB{sqlDB}
+	d := &DB{DB: sqlDB}
 	// pgx runs multi-statement Exec via the simple protocol when there are no args.
 	// Keep the dedicated lock connection checked out until both DDL and seeding
 	// finish so concurrent application instances cannot initialize out of order.
@@ -246,6 +266,10 @@ var builtinAgents = []builtinAgent{
 	// full pentest chain alone from recon to wrap-up, planning, executing and
 	// verifying by itself. Interactive shell is on by default.
 	{"pentest", "Penetration Testing", "assistant", "Solo pentest agent: single-handedly walks the full chain from recon → attack surface → deep exploitation → verification → wrap-up, with its own planning, execution, and adversarial verification.", nil, true, intp(0)},
+	// Chatbot: fast, lightweight general-purpose AI assistant for everyday chat,
+	// Thai/English writing & polishing, quick web research, and document/security
+	// Q&A without heavy pentest tool schemas or playbook-memory bloat.
+	{"chatbot", "General Assistant", "assistant", "Fast general-purpose assistant for everyday chat, Thai/English writing & polishing, quick research, and document/security Q&A without heavy pentest tool overhead.", nil, false, nil},
 }
 
 // seedBuiltins inserts the fixed built-in agents and their variable catalog (idempotent).
@@ -325,7 +349,47 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedTargetGateExemptions(); err != nil {
 		return fmt.Errorf("seed target-gate exemptions: %w", err)
 	}
+	if err := d.seedChatbotDefaultsV1(); err != nil {
+		return fmt.Errorf("seed chatbot defaults: %w", err)
+	}
 	return nil
+}
+
+// seedChatbotDefaultsV1 initializes the lightweight General Assistant (`chatbot`)
+// agent once: enables web_search, keeps interactive_shell off, grants ONLY the
+// 5 curated general/writing/reporting skills, and adds read-only `list_findings`
+// binding so existing DBs get a fast general chat profile without altering user
+// customizations on subsequent restarts.
+func (d *DB) seedChatbotDefaultsV1() error {
+	if v, _, _ := d.GetSetting("chatbot_defaults_v1"); v == "done" {
+		return nil
+	}
+	if _, err := d.Exec(`UPDATE agents SET web_search = true, interactive_shell = false WHERE key = 'chatbot'`); err != nil {
+		return fmt.Errorf("configure chatbot flags: %w", err)
+	}
+	curatedSkills := []string{
+		"thai-clear-technical-writing",
+		"ncsa-tlp-report",
+		"thai-cyber-report",
+		"report-generation",
+		"security-awareness-training",
+	}
+	for _, sk := range curatedSkills {
+		if _, err := d.Exec(`
+INSERT INTO agent_skill_visibility(agent_id, skill_name)
+SELECT id, $1 FROM agents WHERE key = 'chatbot'
+ON CONFLICT DO NOTHING`, sk); err != nil {
+			return fmt.Errorf("chatbot skill %s: %w", sk, err)
+		}
+	}
+	// Grant read-only list_findings so the assistant can summarize existing
+	// findings on demand without loading heavy scan/mutation tools.
+	_, _ = d.Exec(`
+UPDATE tools
+SET agents = agents || '["chatbot"]'::jsonb
+WHERE key = 'list_findings'
+  AND NOT (agents @> '["chatbot"]'::jsonb)`)
+	return d.SetSetting("chatbot_defaults_v1", "done")
 }
 
 // seedDefaultAssetInterceptRules inserts the built-in asset blocklist (fuzzy
@@ -365,16 +429,42 @@ ON CONFLICT DO NOTHING`, r.kind, r.pattern, r.note); err != nil {
 // declares `mcps: ScopeSentry`, which only takes effect once it's made visible and
 // that MCP is enabled/configured.
 var builtinSkillVisibility = map[string][]string{
-	"api-recon":      {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
-	"api-security":   {"mainagent", "worker", "auto", "pentest", "retester"},
-	"bbot-recon":     {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
-	"codeaudit":      {"mainagent", "worker", "auto", "pentest", "retester"},
-	"edr-bypass-re":  {"mainagent", "worker", "auto", "pentest", "retester"},
-	"patch-diff":     {"mainagent", "worker", "auto", "pentest", "retester"},
-	"php2shell":      {"mainagent", "worker", "auto", "pentest", "retester"},
-	"playwright-cli": {"mainagent", "worker", "auto", "pentest", "retester"},
-	"rea":            {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
-	"scopesentry":    {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"api-recon":                    {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"api-security":                 {"mainagent", "worker", "auto", "pentest", "retester"},
+	"api-security-testing":         {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"bbot-recon":                   {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"business-logic-testing":       {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"cloud-security-audit":         {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"codeaudit":                    {"mainagent", "worker", "auto", "pentest", "retester"},
+	"command-injection-testing":    {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"container-security-testing":   {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"csrf-testing":                 {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"deserialization-testing":      {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"edr-bypass-re":                {"mainagent", "worker", "auto", "pentest", "retester"},
+	"file-upload-testing":          {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"idor-testing":                 {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"incident-response":            {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"ldap-injection-testing":       {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"mobile-app-security-testing":  {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"ncsa-tlp-report":              {"mainagent", "worker", "auto", "pentest", "retester", "planner", "reporter", "chatbot"},
+	"network-penetration-testing":  {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"patch-diff":                   {"mainagent", "worker", "auto", "pentest", "retester"},
+	"php2shell":                    {"mainagent", "worker", "auto", "pentest", "retester"},
+	"playwright-cli":               {"mainagent", "worker", "auto", "pentest", "retester"},
+	"report-generation":            {"mainagent", "worker", "auto", "pentest", "retester", "planner", "reporter", "chatbot"},
+	"scopesentry":                  {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"secure-code-review":           {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"security-automation":          {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"security-awareness-training":  {"mainagent", "worker", "auto", "pentest", "retester", "planner", "chatbot"},
+	"sql-injection-testing":        {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"ssrf-testing":                 {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"thai-clear-technical-writing": {"mainagent", "worker", "auto", "pentest", "retester", "planner", "reporter", "chatbot"},
+	"thai-cyber-report":            {"mainagent", "worker", "auto", "pentest", "retester", "planner", "reporter", "chatbot"},
+	"vulnerability-assessment":     {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"xpath-injection-testing":      {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"xss-testing":                  {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"xxe-testing":                  {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"zword":                        {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
 }
 
 // seedProjectMalariaDefaults seeds the Project-Malaria MCP servers, default
@@ -402,7 +492,7 @@ WHERE name = 'browser'`); err != nil {
 		name, url string
 	}{
 		{"hexstrike", "http://hexstrike-mcp:8001/mcp"},
-		{"rea", "http://rea-mcp:8007/mcp"},
+		{"zword", "http://zword-mcp:8007/mcp"},
 		{"memory", "http://memory-mcp:8002/mcp"},
 		{"cve", "http://cve-mcp:8009/mcp"},
 		{"search", "http://search-mcp:8004/mcp"},

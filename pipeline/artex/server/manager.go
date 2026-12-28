@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/ed25519"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,10 @@ import (
 	"github.com/Autumn-27/artex/enrich"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/security/audit"
+	"github.com/Autumn-27/artex/security/policy"
+	"github.com/Autumn-27/artex/security/release"
+	"github.com/Autumn-27/artex/security/secretbox"
 	"github.com/Autumn-27/artex/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -249,7 +254,14 @@ type Manager struct {
 	assets      *pgdb.AssetStore
 	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
 	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
-	interceptor *intercept.Interceptor // user-configured tool-call interception rules
+	interceptor        *intercept.Interceptor // user-configured tool-call interception rules
+	audit              *audit.Recorder        // hash-chained behaviour-event recorder (Ultra C03)
+	taint              *policy.Taint          // untrusted-content tracker (Ultra §2.4)
+	releaseKey         ed25519.PrivateKey     // signs policy/rule release packages (Ultra C06)
+	releaseNextKey     ed25519.PrivateKey     // announced successor, promoted on rotation
+	releaseKeyPath     string
+	releaseNextKeyPath string
+	releaseKeyMu       sync.RWMutex
 
 	companyMu sync.Mutex // serializes task/company-scope commits with live handle registration
 	// taskStateMu preserves commit order between PostgreSQL lifecycle writes and
@@ -401,7 +413,34 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err := pg.EnsureLLMUsageTable(); err != nil {
 		log.Printf("[llmusage] create table: %v", err)
 	}
-	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+	secretBox, err := secretbox.LoadOrCreateKey(filepath.Join(dir, "secrets"))
+	if err != nil {
+		pg.Close()
+		return nil, fmt.Errorf("load secret encryption key: %w", err)
+	}
+	pg.WithSecrets(secretBox)
+	releaseKeyPath := filepath.Join(dir, "release-signing.key")
+	releaseNextKeyPath := filepath.Join(dir, "release-signing.next.key")
+	releaseKey, err := release.LoadOrCreateKey(releaseKeyPath)
+	if err != nil {
+		pg.Close()
+		return nil, fmt.Errorf("load release signing key: %w", err)
+	}
+	releaseNextKey, err := release.LoadOrCreateKey(releaseNextKeyPath)
+	if err != nil {
+		pg.Close()
+		return nil, fmt.Errorf("load next release signing key: %w", err)
+	}
+	m := &Manager{
+		dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{},
+		interceptor:        intercept.New(pg),
+		audit:              audit.NewRecorder(pg, 2048),
+		taint:              policy.NewTaint(15*time.Minute, 256),
+		releaseKey:         releaseKey,
+		releaseNextKey:     releaseNextKey,
+		releaseKeyPath:     releaseKeyPath,
+		releaseNextKeyPath: releaseNextKeyPath,
+	}
 	// Behind the global egress proxy a target approval is name-only.
 	m.interceptor.SetUpstreamProxyCheck(func() bool { return m.GlobalProxy() != "" })
 	// The platform's own endpoints need no target approval.
@@ -431,6 +470,20 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		}
 		if tr != nil {
 			m.traffic = tr
+			tr.OnEgressBlock(func(host, method, rawURL string) {
+				if m.audit == nil {
+					return
+				}
+				m.audit.Emit(context.Background(), &audit.Event{
+					Type: audit.TypeToolBlocked, Severity: audit.SeverityHigh,
+					Attributes: map[string]any{
+						"tool": "egress", "host": host, "method": method, "url": rawURL,
+						"reason": "host not in egress allowlist",
+					},
+				})
+			})
+			pol := pg.GetRuntimePolicy()
+			tr.SetEgressPolicy(pol.EgressMode, pol.EgressAllow)
 			go func() {
 				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
 				if err := tr.Start(); err != nil {
@@ -835,10 +888,67 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.audit != nil {
+		m.audit.Close()
+	}
 	if m.traffic != nil {
 		m.traffic.Close()
 	}
 	return m.pg.Close()
+}
+
+// guardForTask builds the guard a task's agent sessions use: intercept rules +
+// target gate + Ultra runtime risk evaluator, audit timeline, taint tracker,
+// egress policy, and live emergency-stop switch.
+func (m *Manager) guardForTask() *guard.Guard {
+	g := guard.NewWithInterceptor(m.interceptor)
+	if m.pg != nil {
+		g.WithRisk(guard.NewRiskEvaluator(m.pg).WithTaint(m.taint))
+	}
+	g.WithAudit(m.audit).WithTaint(m.taint)
+	if m.pg != nil {
+		pol := m.pg.GetRuntimePolicy()
+		g.WithEgressPolicy(pol.EgressMode == "enforce", strings.Contains(pol.EgressAllow, "*"))
+		g.WithEmergencyStopFunc(func() bool { return m.pg.GetRuntimePolicy().EmergencyStop })
+	}
+	return g
+}
+
+func (m *Manager) releaseSigningKeys() (ed25519.PrivateKey, string) {
+	m.releaseKeyMu.RLock()
+	defer m.releaseKeyMu.RUnlock()
+	return m.releaseKey, release.PublicKeyHex(m.releaseNextKey)
+}
+
+func (m *Manager) releaseKeyStatus() (current, next string) {
+	m.releaseKeyMu.RLock()
+	defer m.releaseKeyMu.RUnlock()
+	return release.PublicKeyHex(m.releaseKey), release.PublicKeyHex(m.releaseNextKey)
+}
+
+func (m *Manager) rotateReleaseKey(actor string) (current, next string, err error) {
+	m.releaseKeyMu.Lock()
+	defer m.releaseKeyMu.Unlock()
+	previous := release.PublicKeyHex(m.releaseKey)
+	promoted := m.releaseNextKey
+	_, newNext, err := release.GenerateKey()
+	if err != nil {
+		return "", "", err
+	}
+	if err := release.WriteKey(m.releaseKeyPath, promoted); err != nil {
+		return "", "", fmt.Errorf("write current signing key: %w", err)
+	}
+	if err := release.WriteKey(m.releaseNextKeyPath, newNext); err != nil {
+		return "", "", fmt.Errorf("write next signing key: %w", err)
+	}
+	m.releaseKey = promoted
+	m.releaseNextKey = newNext
+	current = release.PublicKeyHex(m.releaseKey)
+	next = release.PublicKeyHex(m.releaseNextKey)
+	if _, err := m.pg.RecordReleaseKeyRotation(previous, current, next, actor); err != nil {
+		return current, next, fmt.Errorf("record key rotation: %w", err)
+	}
+	return current, next, nil
 }
 
 // isTerminalStatus reports whether a task status is terminal (done/failed/timeout).
@@ -972,6 +1082,7 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 		return nil, err
 	}
 	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+	t.Guard = m.guardForTask()
 	m.mu.Lock()
 	m.tasks[t.ID] = t
 	m.active = t.ID
@@ -1171,6 +1282,7 @@ func (m *Manager) LoadExisting() []*Task {
 			continue
 		}
 		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+	t.Guard = m.guardForTask()
 		m.tasks[id] = t
 		loaded = append(loaded, t)
 	}

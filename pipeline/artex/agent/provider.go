@@ -12,10 +12,12 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -24,6 +26,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/artex/security/policy"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
@@ -91,6 +94,10 @@ type Config struct {
 	// LLM request built from this config. Empty = don't set it, leaving the Go/Norma
 	// default UA untouched (the historical behavior). Validated by ValidateUserAgent.
 	UserAgent string
+	// SkipSSLVerify disables TLS certificate verification (-k) on outbound HTTPS
+	// LLM requests built from this config (for self-signed internal endpoints).
+	// Scoped strictly to this client's cloned http.Transport.
+	SkipSSLVerify bool
 	// Retry holds the retry parameters resolved for this config (profile override →
 	// global policy → built-in default, resolved server-side). See RetryConfig for
 	// the per-layer semantics; zero values = fully inherit the built-in defaults.
@@ -288,13 +295,37 @@ func (c Config) CompactionWindow() int {
 // compactionConfig builds the agent-core compaction config for a context window
 // in tokens. agentcore.NewSession wires the summarizer (same provider) when this
 // is set on Options.Compaction.
-func compactionConfig(windowTokens int) *compaction.Config {
+//
+// Capping MaxOutputTokens prevents norma/compaction from reserving the full
+// 20,000-token Claude-scale summary budget on smaller local windows (e.g. 42K
+// on llama-server -c 131072 -np 3), which otherwise collapses autoThreshold to
+// ~9K tokens and triggers multi-minute 50KB compaction summaries every turn.
+func compactionConfig(windowTokens int, maxOutput ...int) *compaction.Config {
 	if windowTokens <= 0 {
 		windowTokens = defaultWindowK * 1000
 	}
+	maxOut := 0
+	if len(maxOutput) > 0 && maxOutput[0] > 0 {
+		maxOut = maxOutput[0]
+	}
+	switch {
+	case windowTokens <= 64000:
+		if maxOut <= 0 || maxOut > 4096 {
+			maxOut = 4096
+		}
+	case windowTokens <= 128000:
+		if maxOut <= 0 || maxOut > 8192 {
+			maxOut = 8192
+		}
+	default:
+		if maxOut > 12000 {
+			maxOut = 12000
+		}
+	}
 	return &compaction.Config{
-		ContextWindow: windowTokens,
-		KeepRecent:    8,
+		ContextWindow:   windowTokens,
+		MaxOutputTokens: maxOut,
+		KeepRecent:      8,
 	}
 }
 
@@ -308,9 +339,9 @@ func compactionConfig(windowTokens int) *compaction.Config {
 func FromEnv() (Config, bool) {
 	// Case- and space-insensitive: "Ollama" used to miss every case below and
 	// fall through to anthropic, sending ANTHROPIC_API_KEY to the Ollama base URL.
-	prov := strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_LLM_PROVIDER")))
-	anthKey := os.Getenv("ANTHROPIC_API_KEY")
-	oaiKey := os.Getenv("OPENAI_API_KEY")
+	prov := strings.ToLower(strings.TrimSpace(policy.LookupNonEmpty("ARTEX_LLM_PROVIDER")))
+	anthKey := policy.LookupNonEmpty("ANTHROPIC_API_KEY")
+	oaiKey := policy.LookupNonEmpty("OPENAI_API_KEY")
 
 	if prov == "" {
 		switch {
@@ -444,7 +475,7 @@ func (c Config) Provider() string {
 // limiter lives on the single provider instance — so planner + all workers +
 // main agent (which share this provider) are bounded by one shared rate limit.
 func (c Config) NewProvider() (llm.Provider, error) {
-	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey, c.UserAgent, c.IsLocalEndpoint())
+	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey, c.UserAgent, c.IsLocalEndpoint(), c.SkipSSLVerify)
 	if err != nil {
 		return nil, err
 	}
@@ -490,7 +521,11 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	if c.RatePerSecond > 0 || c.RatePerMinute > 0 {
 		lc.RateLimit = &llm.RateLimit{PerSecond: c.RatePerSecond, PerMinute: c.RatePerMinute}
 	}
-	return llm.NewProvider(lc)
+	prov, err := llm.NewProvider(lc)
+	if err != nil {
+		return nil, err
+	}
+	return wrapResilientStreamProvider(prov, c), nil
 }
 
 // IsQuotaExhaustedMessage deliberately recognizes only explicit balance,
@@ -626,6 +661,17 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 		capt.SetRequest(rawSnap)
 	}
 
+	// Honor any pending Retry-After cooldown recorded by a prior 429 attempt on
+	// this turn before opening a new connection (covers both norma's internal
+	// doStream retries and resilientStreamProvider retries).
+	if hint := streamRetryHintFrom(req.Context()); hint != nil {
+		if wait := hint.pendingWait(time.Now()); wait > 0 {
+			if !streamRetrySleepFunc(req.Context(), wait) {
+				return nil, req.Context().Err()
+			}
+		}
+	}
+
 	resp, err := t.base.RoundTrip(req)
 	if err != nil || resp == nil {
 		return resp, err
@@ -656,6 +702,13 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// the capture before being replaced.
 	resp.Body = capt.TeeResponse(resp.StatusCode, resp.Body)
 
+	// Guard SSE streams against silent TCP FIN / clean EOF truncation without
+	// finish_reason or data: [DONE], converting it to io.ErrUnexpectedEOF so
+	// resilientStreamProvider discards partial output and retries cleanly.
+	if resp.StatusCode == http.StatusOK && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		resp.Body = wrapSSETruncationCheck(resp.Body)
+	}
+
 	// Normalize llama-server / local gateway context-overflow 400 errors (e.g.
 	// "exceed_context_size_error" / "exceeds the available context size") so
 	// norma's compaction.IsOverflow(err) recognizes them and triggers Reactive()
@@ -684,6 +737,20 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if IsQuotaExhaustedMessage(string(body)) {
 		resp.StatusCode = http.StatusPaymentRequired
 		resp.Status = "402 Payment Required"
+		return resp, nil
+	}
+	// Transient 429 (e.g., gateway `user_busy` while releasing an aborted -np
+	// slot lease, or ordinary rate limiting): record Retry-After on the request
+	// context so subsequent retry attempts wait cleanly before redialing.
+	if hint := streamRetryHintFrom(req.Context()); hint != nil {
+		now := time.Now()
+		ra := parseRetryAfter(resp.Header.Get("Retry-After"), now)
+		if ra == 0 && strings.Contains(strings.ToLower(string(body)), "user_busy") {
+			ra = minSessionSlotReleaseWait
+		}
+		if ra > 0 {
+			hint.recordRetryAfter(ra, now)
+		}
 	}
 	return resp, nil
 }
@@ -891,9 +958,38 @@ func cloneRequestWithBody(req *http.Request, body []byte) *http.Request {
 	return cloned
 }
 
-func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string, localEndpoints ...bool) (*http.Client, error) {
+func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string, opts ...bool) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	localEndpoint := len(localEndpoints) > 0 && localEndpoints[0]
+	// Fresh TCP connection per LLM request (DisableKeepAlives: true) prevents
+	// multi-turn loops from reusing an aging Wi-Fi/NAT socket that a middlebox
+	// or gateway with Connection: close silently dropped. Aggressive 15s TCP
+	// keepalive probes keep the active socket alive during long silent prefill
+	// windows (20–90s+), and ResponseHeaderTimeout: 0 ensures prefill never
+	// times out waiting for the first byte.
+	dialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 15 * time.Second,
+		KeepAliveConfig: net.KeepAliveConfig{
+			Enable:   true,
+			Idle:     15 * time.Second,
+			Interval: 5 * time.Second,
+			Count:    6,
+		},
+	}
+	transport.DialContext = dialer.DialContext
+	transport.DisableKeepAlives = true
+	transport.ResponseHeaderTimeout = 0
+	transport.ExpectContinueTimeout = 1 * time.Second
+	localEndpoint := len(opts) > 0 && opts[0]
+	skipSSLVerify := len(opts) > 1 && opts[1]
+	if skipSSLVerify {
+		if transport.TLSClientConfig != nil {
+			transport.TLSClientConfig = transport.TLSClientConfig.Clone()
+			transport.TLSClientConfig.InsecureSkipVerify = true
+		} else {
+			transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+		}
+	}
 	proxy = strings.TrimSpace(proxy)
 	if proxy == "" {
 		transport.Proxy = nil // empty = direct; no fallback to the HTTP_PROXY/HTTPS_PROXY env vars

@@ -846,6 +846,11 @@ export function UnifiedModelsView({
                     <Switch checked={c.enabled} onCheckedChange={(v) => void toggleCloud(c, v)} />
                   </div>
                   <div className="w-full truncate font-mono text-[11px] text-muted-foreground">{c.target_model}</div>
+                  {c.ssl_verify === false && (
+                    <Badge variant="outline" className="w-fit font-mono text-[10px] text-muted-foreground">
+                      Skip SSL (-k)
+                    </Badge>
+                  )}
                   <div className="flex items-center justify-end gap-1 pt-0.5">
                     <Button
                       size="icon"

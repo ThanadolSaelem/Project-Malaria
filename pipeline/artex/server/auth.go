@@ -32,6 +32,7 @@ const (
 	// it. The upper bound is bcrypt's hard limit: past 72 bytes GenerateFromPassword returns ErrPasswordTooLong; rejecting early beats a cryptic "password encryption failed".
 	// Both apply to new passwords only (init, change-password); login never checks
 	// length, so passwords set under the old 8-character minimum still log in.
+	minPasswordLen   = 8
 	minPasswordRunes = 12
 	maxPasswordBytes = 72
 )
@@ -220,7 +221,71 @@ func extractToken(r *http.Request) string {
 	return r.URL.Query().Get("token")
 }
 
-// requireAuth wraps h with JWT validation.
+// signJWTAs issues a 7-day HS256 token carrying username, role, and session epoch.
+func signJWTAs(key []byte, username, role string, epoch int64) (string, error) {
+	if strings.TrimSpace(username) == "" {
+		username = "ARTEX"
+	}
+	if strings.TrimSpace(role) == "" {
+		role = "admin"
+	}
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub":  username,
+		"role": role,
+		"ep":   epoch,
+		"exp":  jwt.NewNumericDate(time.Now().Add(jwtTTL)),
+		"iat":  jwt.NewNumericDate(time.Now()),
+	}).SignedString(key)
+}
+
+// identityForToken validates tok against the current session epoch (for
+// Emergency Stop revocation) and resolves either the built-in ARTEX admin, a
+// named sec_users RBAC account, or an existing RBAC/SAML subject.
+func (s *Server) identityForToken(tok string) (authIdentity, bool) {
+	if tok == "" {
+		return authIdentity{}, false
+	}
+	if !verifyJWT(tok, s.jwtKey) {
+		return authIdentity{}, false
+	}
+	parsed, _, err := jwt.NewParser().ParseUnverified(tok, jwt.MapClaims{})
+	if err != nil {
+		return authIdentity{}, false
+	}
+	claims, ok := parsed.Claims.(jwt.MapClaims)
+	if !ok {
+		return authIdentity{}, false
+	}
+	sub, _ := claims["sub"].(string)
+	if sub == "" {
+		sub = "ARTEX"
+	}
+	if s.m != nil && s.m.pg != nil {
+		current := s.m.pg.SessionEpoch()
+		epoch, has := claims["ep"].(float64)
+		if (!has && current != 1) || (has && int64(epoch) != current) {
+			return authIdentity{}, false
+		}
+	}
+	if strings.EqualFold(sub, "ARTEX") {
+		return authIdentity{Username: "ARTEX", Role: "admin"}, true
+	}
+	if s.m != nil && s.m.pg != nil {
+		if u, err := s.m.pg.GetSecurityUser(strings.ToLower(sub)); err == nil && u != nil {
+			if !u.Enabled {
+				return authIdentity{}, false
+			}
+			return authIdentity{Username: u.Username, Role: u.Role}, true
+		}
+	}
+	role, _ := claims["role"].(string)
+	if role == "" {
+		role = "admin"
+	}
+	return authIdentity{Username: sub, Role: role}, true
+}
+
+// requireAuth wraps h with JWT validation and attaches RBAC authIdentity.
 // /api/auth/* and /api/health are exempt.
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -241,11 +306,12 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 			writeErr(w, 401, "Unauthorized")
 			return
 		}
-		if !verifyJWT(tok, s.jwtKey) {
+		id, ok := s.identityForToken(tok)
+		if !ok {
 			writeErr(w, 401, "token is invalid or expired")
 			return
 		}
-		h.ServeHTTP(w, r)
+		h.ServeHTTP(w, r.WithContext(withAuthIdentity(r.Context(), id)))
 	})
 }
 
@@ -436,18 +502,34 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, getSetting func(s
 		return
 	}
 	if req.Username != "ARTEX" {
-		// Multi-User RBAC login (AntiFox-merged)
+		// 1. Check Ultra sec_users RBAC accounts first
+		if s.m != nil && s.m.pg != nil {
+			if su, serr := s.m.pg.GetSecurityUser(strings.ToLower(strings.TrimSpace(req.Username))); serr == nil && su != nil && su.Enabled {
+				if bcrypt.CompareHashAndPassword([]byte(su.PasswordHash), []byte(req.Password)) == nil {
+					s.loginLimit.reset(ip)
+					tok, err := signJWTAs(s.jwtKey, su.Username, su.Role, s.m.pg.SessionEpoch())
+					if err != nil {
+						writeErr(w, 500, "token generation failed")
+						return
+					}
+					s.m.pg.RecordAudit(su.Username, "auth", "login", "success", ip, "Security RBAC user logged in", map[string]any{"user_id": su.ID, "role": su.Role})
+					writeJSON(w, 200, map[string]any{"token": tok, "username": su.Username, "role": su.Role, "display_name": su.Username})
+					return
+				}
+			}
+		}
+		// 2. Multi-User RBAC login (AntiFox-merged)
 		if s.m != nil && s.m.pg != nil {
 			u, uerr := s.m.pg.AuthenticateRBACUser(req.Username, req.Password)
 			if uerr == nil && u != nil {
 				s.loginLimit.reset(ip)
-				tok, err := signJWTForSubject(s.jwtKey, u.Username)
+				tok, err := signJWTAs(s.jwtKey, u.Username, "admin", s.m.pg.SessionEpoch())
 				if err != nil {
 					writeErr(w, 500, "token generation failed")
 					return
 				}
 				s.m.pg.RecordAudit(u.Username, "auth", "login", "success", ip, "RBAC user logged in", map[string]any{"user_id": u.ID})
-				writeJSON(w, 200, map[string]any{"token": tok, "username": u.Username, "display_name": u.DisplayName})
+				writeJSON(w, 200, map[string]any{"token": tok, "username": u.Username, "role": "admin", "display_name": u.DisplayName})
 				return
 			}
 			s.m.pg.RecordAudit(req.Username, "auth", "login", "failed", ip, "Invalid RBAC credentials", nil)
@@ -472,7 +554,11 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, getSetting func(s
 		return
 	}
 	s.loginLimit.reset(ip)
-	tok, err := signJWT(s.jwtKey)
+	epoch := int64(1)
+	if s.m != nil && s.m.pg != nil {
+		epoch = s.m.pg.SessionEpoch()
+	}
+	tok, err := signJWTAs(s.jwtKey, "ARTEX", "admin", epoch)
 	if err != nil {
 		writeErr(w, 500, "token generation failed")
 		return
@@ -480,5 +566,5 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, getSetting func(s
 	if s.m != nil && s.m.pg != nil {
 		s.m.pg.RecordAudit("ARTEX", "auth", "login", "success", ip, "Platform admin logged in", nil)
 	}
-	writeJSON(w, 200, map[string]any{"token": tok, "username": "ARTEX", "display_name": "Platform Admin"})
+	writeJSON(w, 200, map[string]any{"token": tok, "username": "ARTEX", "role": "admin", "display_name": "Platform Admin"})
 }

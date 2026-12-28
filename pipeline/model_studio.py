@@ -1697,6 +1697,7 @@ def get_full_state(force_refresh: bool = False) -> dict[str, Any]:
                 "target_model": m.get("target_model") or "",
                 "supports_vision": bool(m.get("supports_vision", False)),
                 "sensitive_safe": bool(m.get("sensitive_safe", False)),
+                "ssl_verify": bool(m.get("ssl_verify", True)),
                 "has_key": has_key,
             })
 
@@ -2263,6 +2264,7 @@ def save_cloud_model(body: dict[str, Any]) -> dict[str, Any]:
         "dsh_display_name": str(body.get("label") or key),
         "supports_vision": bool(body.get("supports_vision", False)),
         "sensitive_safe": bool(body.get("sensitive_safe", False)),
+        "ssl_verify": bool(body.get("ssl_verify", existing.get("ssl_verify", True))),
     }
     if not entry["api_base"]:
         entry.pop("api_base", None)

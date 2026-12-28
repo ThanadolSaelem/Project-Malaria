@@ -109,6 +109,7 @@ export function buildProfileUpdatePayload(
     max_tokens_field: p.max_tokens_field ?? "",
     session_header_key: p.session_header_key ?? "",
     user_agent: p.user_agent ?? "",
+    skip_ssl_verify: p.skip_ssl_verify ?? false,
     retry: p.retry,
   };
 }

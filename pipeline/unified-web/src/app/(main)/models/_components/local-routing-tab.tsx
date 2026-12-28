@@ -185,6 +185,7 @@ export function LocalRoutingTab({
         base_url: baseUrl.trim(),
         proxy: profile.proxy ?? "",
         api_key: apiKey,
+        skip_ssl_verify: profile.skip_ssl_verify ?? false,
         rate_per_second: Number(rps) || 0,
         rate_per_minute: Number(rpm) || 0,
         // Always lock compaction window to Local Slot's Context Length (Single Source of Truth)

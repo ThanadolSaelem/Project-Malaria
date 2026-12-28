@@ -64,8 +64,20 @@ func (s *Server) authMe(w http.ResponseWriter, r *http.Request) {
 	if s.pg(w) == nil {
 		return
 	}
-	acc := s.m.pg.ResolveRBACAccess(s.requestActor(r))
-	writeJSON(w, 200, map[string]any{"ok": true, "access": acc})
+	tok := extractToken(r)
+	id, ok := s.identityForToken(tok)
+	if !ok {
+		writeErr(w, 401, "Unauthorized")
+		return
+	}
+	acc := s.m.pg.ResolveRBACAccess(id.Username)
+	writeJSON(w, 200, map[string]any{
+		"ok":       true,
+		"username": id.Username,
+		"role":     id.Role,
+		"builtin":  id.isBuiltinAdmin(),
+		"access":   acc,
+	})
 }
 
 func (s *Server) rbacPermissions(w http.ResponseWriter, r *http.Request) {

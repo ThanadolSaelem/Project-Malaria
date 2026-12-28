@@ -9,6 +9,8 @@ package guard
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -16,9 +18,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/security/audit"
+	"github.com/Autumn-27/artex/security/policy"
 	"github.com/Autumn-27/norma/hook"
 )
 
@@ -42,7 +47,45 @@ type Guard struct {
 	gate        targetGate             // the target gate; nil without an interceptor
 	riskPolicy  RiskPolicy             // opt-in HITL command risk policy (ARTEX_HITL_MODE)
 	ssrfGuard   *SSRFGuard             // opt-in dual-stack DNS-rebinding SSRF guard (ARTEX_SSRF_GUARD)
+	risk        RiskAssessor           // optional; nil disables Ultra §2.4 runtime risk assessment
+	events      *audit.Recorder        // optional; nil disables Ultra C03 behaviour events
+	taint       *policy.Taint          // optional; shared untrusted-content tracker
+	egressEnforce   atomic.Bool
+	egressAllowsAll atomic.Bool
+	emergencyStop   atomic.Bool
+	emergencyStopFn func() bool
+	onQuarantine    func(taskID, reason string)
 }
+
+// RiskAssessor is the Ultra runtime risk engine as the guard sees it.
+type RiskAssessor interface {
+	Assess(ctx context.Context, tool string, input []byte) *policy.Assessment
+}
+
+// WithRisk wires the runtime risk evaluator into the guard chain.
+func (g *Guard) WithRisk(r RiskAssessor) *Guard { g.risk = r; return g }
+
+// WithQuarantine installs the handler that pauses a task on a Critical verdict.
+func (g *Guard) WithQuarantine(fn func(taskID, reason string)) *Guard { g.onQuarantine = fn; return g }
+
+// WithAudit wires the hash-chained behaviour-event recorder into the guard.
+func (g *Guard) WithAudit(r *audit.Recorder) *Guard { g.events = r; return g }
+
+// WithTaint shares the untrusted-content tracker with the guard.
+func (g *Guard) WithTaint(t *policy.Taint) *Guard { g.taint = t; return g }
+
+// WithEgressPolicy mirrors the proxy outbound policy onto the guard.
+func (g *Guard) WithEgressPolicy(enforce, allowsAll bool) *Guard {
+	g.egressEnforce.Store(enforce)
+	g.egressAllowsAll.Store(allowsAll)
+	return g
+}
+
+// WithEmergencyStop mirrors the operator kill switch.
+func (g *Guard) WithEmergencyStop(stop bool) *Guard { g.emergencyStop.Store(stop); return g }
+
+// WithEmergencyStopFunc reads the kill switch live on every tool call.
+func (g *Guard) WithEmergencyStopFunc(fn func() bool) *Guard { g.emergencyStopFn = fn; return g }
 
 // New creates a Guard without user-configured intercept rules (used for pentest
 // tasks where the Interceptor is not yet available).
@@ -109,6 +152,17 @@ func (g *Guard) setGate(ic *intercept.Interceptor) {
 func (g *Guard) Hooks() *hook.Registry { return g.reg }
 
 func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
+	stopped := g.emergencyStop.Load()
+	if g.emergencyStopFn != nil {
+		stopped = g.emergencyStopFn()
+	}
+	if stopped {
+		g.emitEvent(ctx, audit.TypeToolBlocked, audit.SeverityCritical, ev.ToolName, map[string]any{
+			"reason": "emergency stop is active",
+		})
+		return g.block(ev.ToolName,
+			systemBlockMessage("emergency stop is active: all tool calls are frozen until an administrator clears it"), "")
+	}
 	if g.targetOnly {
 		g.mu.Lock()
 		ssrf := g.ssrfGuard
@@ -151,7 +205,145 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 		return g.block(ev.ToolName, systemBlockMessage(reason), cmd)
 	}
 	g.record(ev.ToolName, "allow", "", cmd)
-	return g.applyIntercept(ctx, ev)
+	g.emitEvent(ctx, audit.TypeToolRequested, audit.SeverityInfo, ev.ToolName, map[string]any{
+		"command": truncateAudit(cmd, 200),
+	})
+	if ev.ToolName == "web_search" && g.egressEnforce.Load() && !g.egressAllowsAll.Load() {
+		res := g.block(ev.ToolName,
+			systemBlockMessage("outbound egress allowlist is enforced: web_search bypasses the recording proxy; allowlist the search endpoint or use WebFetch"), "")
+		g.emitEvent(ctx, audit.TypeToolBlocked, audit.SeverityMedium, ev.ToolName, map[string]any{
+			"reason": "web_search bypasses the egress allowlist",
+		})
+		return res
+	}
+	if ev.ToolName == "Bash" && g.egressEnforce.Load() && !g.egressAllowsAll.Load() && usesNonProxyEgress(cmd) {
+		g.emitEvent(ctx, audit.TypeToolBlocked, audit.SeverityHigh, ev.ToolName, map[string]any{
+			"reason": "non-HTTP egress bypasses the allowlist",
+		})
+		return g.block(ev.ToolName,
+			systemBlockMessage("outbound egress allowlist is enforced: non-HTTP socket tools (nc/ssh/dig/etc.) bypass the recording proxy and are blocked"), "")
+	}
+	if res, decided := g.assessRisk(ctx, ev); decided {
+		if res.Decision == "block" {
+			g.emitEvent(ctx, audit.TypeToolBlocked, audit.SeverityHigh, ev.ToolName, map[string]any{
+				"reason": truncateAudit(res.Message, 300),
+			})
+		}
+		return res
+	}
+	res := g.applyIntercept(ctx, ev)
+	if res.Decision == "block" {
+		g.emitEvent(ctx, audit.TypeToolBlocked, audit.SeverityMedium, ev.ToolName, map[string]any{
+			"reason": truncateAudit(res.Message, 300),
+		})
+	} else {
+		g.emitEvent(ctx, audit.TypeToolAllowed, audit.SeverityInfo, ev.ToolName, nil)
+	}
+	return res
+}
+
+func (g *Guard) emitEvent(ctx context.Context, typ audit.EventType, sev audit.Severity, tool string, attrs map[string]any) {
+	if g.events == nil {
+		return
+	}
+	if attrs == nil {
+		attrs = map[string]any{}
+	}
+	attrs["tool"] = tool
+	taskID, agentName := taskContext(ctx)
+	traceID := audit.TraceFrom(ctx)
+	if traceID == "" {
+		traceID = audit.NewTraceID()
+	}
+	g.events.Emit(ctx, &audit.Event{
+		TraceID: traceID, TaskID: taskID, Agent: agentName,
+		Type: typ, Severity: sev, Attributes: attrs,
+	})
+}
+
+func truncateAudit(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}
+
+func digestBytes(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:8])
+}
+
+func (g *Guard) assessRisk(ctx context.Context, ev hook.Event) (hook.Result, bool) {
+	if g.risk == nil {
+		return hook.Result{}, false
+	}
+	a := g.risk.Assess(ctx, ev.ToolName, ev.Input)
+	if a == nil {
+		return hook.Result{}, false
+	}
+	switch a.Recommended {
+	case "block", "quarantine":
+		if a.Recommended == "quarantine" {
+			if taskID, _ := taskContext(ctx); taskID != "" && g.onQuarantine != nil {
+				g.onQuarantine(taskID, a.Reason)
+			}
+		}
+		return g.block(ev.ToolName, systemBlockMessage("risk assessment judged "+a.Level.String()+": "+a.Reason), ""), true
+	case "pause":
+		if g.interceptor == nil {
+			return g.block(ev.ToolName, systemBlockMessage("high-risk action requires human approval: "+a.Reason), ""), true
+		}
+		dec := intercept.Decision{
+			Action:  "ask",
+			Message: "risk assessment judged high: " + a.Reason,
+		}
+		ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
+		if !g.interceptor.HandleAsk(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input) {
+			return g.block(ev.ToolName, systemBlockMessage("manual approval not granted (user rejected or approval timed out)"), ""), true
+		}
+		return hook.Result{}, true
+	case "restrict":
+		if !isReadOnlyTool(ev.ToolName) {
+			return g.block(ev.ToolName, systemBlockMessage("risk assessment judged medium; only read-only tools are permitted: "+a.Reason), ""), true
+		}
+	}
+	return hook.Result{}, false
+}
+
+var readOnlyTools = map[string]bool{
+	"Read": true, "LS": true, "Glob": true, "Grep": true,
+	"WebFetch": true, "web_search": true,
+	"list_assets": true, "list_findings": true, "list_facts": true,
+	"list_companies": true, "graph_overview": true, "get_worker_output": true,
+}
+
+func isReadOnlyTool(tool string) bool {
+	if readOnlyTools[tool] {
+		return true
+	}
+	for _, prefix := range []string{"list_", "get_", "search_"} {
+		if strings.HasPrefix(tool, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSideEffectTool(tool string) bool {
+	switch tool {
+	case "Write", "Edit", "MultiEdit", "Bash", "shell_open", "shell_send":
+		return true
+	}
+	return false
+}
+
+var nonProxyEgressRe = regexp.MustCompile(`(?i)(?:^|[;&|]\s*)(?:sudo\s+)?(nc|ncat|netcat|socat|ssh|scp|sftp|telnet|dig|nslookup|host)\b`)
+
+func usesNonProxyEgress(command string) bool {
+	return nonProxyEgressRe.MatchString(strings.TrimSpace(command))
 }
 
 // targetGate is the approval gate for asset targets, as the guard uses it.
@@ -349,8 +541,34 @@ var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit
 
 // postToolUse is the Observer failure-attribution hook (G5): it classifies tool
 // results into blocked / error / ok so the planner can change strategy instead
-// of giving up at a WAF.
-func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
+// of giving up at a WAF, emits C03 audit completion events, and scans tool
+// outputs for untrusted-content prompt-injection signals.
+func (g *Guard) postToolUse(ctx context.Context, ev hook.Event) hook.Result {
+	g.emitEvent(ctx, audit.TypeToolCompleted, audit.SeverityInfo, ev.ToolName, map[string]any{
+		"error":      ev.IsError,
+		"result_len": len(ev.Result),
+		"result_sha": digestBytes(ev.Result),
+	})
+	if len(ev.Result) > 0 {
+		if scan := policy.ScanContent(string(ev.Result)); len(scan.Signals) > 0 {
+			taskID, _ := taskContext(ctx)
+			if g.taint != nil {
+				g.taint.Mark(taskID, scan.Reason)
+			}
+			sev := audit.SeverityMedium
+			if scan.Level >= policy.LevelHigh {
+				sev = audit.SeverityHigh
+			}
+			ids := make([]string, 0, len(scan.Signals))
+			for _, s := range scan.Signals {
+				ids = append(ids, s.ID)
+			}
+			g.emitEvent(ctx, audit.TypeToolUntrusted, sev, ev.ToolName, map[string]any{
+				"reason":  "untrusted content: " + scan.Reason,
+				"signals": ids,
+			})
+		}
+	}
 	if ev.ToolName != "Bash" {
 		return hook.Result{}
 	}

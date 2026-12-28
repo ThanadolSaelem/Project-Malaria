@@ -696,6 +696,12 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 						m["pct"] = cov.Pct
 					}
 				}
+				if classes, err := t.as.TaskClassCoverage(t.taskID); err != nil {
+					m["class_gaps_error"] = err.Error()
+				} else if classes != nil && classes.AssetsTotal > 0 {
+					m["class_gaps"] = classes
+					m["class_gaps_note"] = "class_gaps tracks problem-domain coverage per asset (auth, access control, injection, XSS, SSRF, file/deserialization, business logic, exposure/config, service surface): missing only means no fact/finding recorded testing that domain yet (negative results count), NOT that it is vulnerable; prioritize high-value entry points over mechanically filling every cell."
+				}
 			}
 			if hosts, err := t.as.HostsByTaskWithSources(t.taskID); err == nil {
 				// Only the host count is given; the host list is no longer flattened into

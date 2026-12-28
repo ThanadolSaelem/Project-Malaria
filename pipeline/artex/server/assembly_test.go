@@ -2,11 +2,15 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -94,5 +98,52 @@ func TestAssembleVisibleSkill(t *testing.T) {
 	defer c2()
 	if !hasSkillTool(combined) {
 		t.Fatalf("AugmentTools should surface the Skill meta-tool")
+	}
+}
+
+func containsCJK(s string) bool {
+	for _, r := range s {
+		if unicode.In(r, unicode.Han) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestLocalizedShellSessionTools_ZeroCJK(t *testing.T) {
+	tools := localizedShellSessionTools()
+	if len(tools) != 5 {
+		t.Fatalf("expected 5 shell session tools, got %d", len(tools))
+	}
+	for _, tl := range tools {
+		if containsCJK(tl.Description()) {
+			t.Errorf("tool %s description still contains CJK: %q", tl.Name(), tl.Description())
+		}
+		rawSchema, err := json.Marshal(tl.InputSchema())
+		if err != nil {
+			t.Fatalf("marshal schema for %s: %v", tl.Name(), err)
+		}
+		if containsCJK(string(rawSchema)) {
+			t.Errorf("tool %s schema still contains CJK: %s", tl.Name(), string(rawSchema))
+		}
+	}
+}
+
+func TestBuildSkillGuidance_UTF8AndScriptGuard(t *testing.T) {
+	reg := skill.NewRegistry()
+	longThaiDesc := strings.Repeat("คู่มือการเขียนภาษาไทยที่ชัดเจนและเป็นทางการ ", 12)
+	reg.Add(skill.Skill{
+		Name:        "thai-clear-technical-writing",
+		Description: longThaiDesc,
+	})
+	guidance := buildSkillGuidance(reg)
+	if !utf8.ValidString(guidance) {
+		t.Fatalf("buildSkillGuidance produced invalid UTF-8 string")
+	}
+	if containsCJK(guidance) {
+		t.Fatalf("buildSkillGuidance must not contain CJK characters")
+	}
+	if !strings.Contains(guidance, "Strict Script Purity Rule") {
+		t.Fatalf("expected Strict Script Purity Rule in SkillGuidance")
 	}
 }

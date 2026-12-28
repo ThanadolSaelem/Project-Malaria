@@ -154,6 +154,7 @@ export function AgentProfilePanel({
   const [maxTokensField, setMaxTokensField] = React.useState(NONE);
   const [sessionHeaderKey, setSessionHeaderKey] = React.useState("");
   const [userAgent, setUserAgent] = React.useState("");
+  const [skipSslVerify, setSkipSslVerify] = React.useState(false);
   const [retry, setRetry] = React.useState<LLMRetryOverride>(ZERO_OVERRIDE);
   const [dirty, setDirty] = React.useState(false);
 
@@ -212,6 +213,7 @@ export function AgentProfilePanel({
     setMaxTokensField(fromStore(profile?.max_tokens_field));
     setSessionHeaderKey(profile?.session_header_key ?? "");
     setUserAgent(profile?.user_agent ?? "");
+    setSkipSslVerify(profile?.skip_ssl_verify ?? false);
     setRetry(profile?.retry ?? ZERO_OVERRIDE);
     setApiKey("");
     setKeyHint(profile?.api_key_hint ?? "");
@@ -244,7 +246,7 @@ export function AgentProfilePanel({
     setLoadingModels(true);
     setModels([]);
     try {
-      const r = await api.fetchLLMModels(format, baseUrl, apiKey, proxy, profileId);
+      const r = await api.fetchLLMModels(format, baseUrl, apiKey, proxy, profileId, skipSslVerify);
       if (r.ok && r.models && r.models.length > 0) {
         setModels(r.models);
         setModelsOpen(true);
@@ -276,6 +278,7 @@ export function AgentProfilePanel({
         streaming,
         sessionHeaderKey.trim(),
         userAgent.trim(),
+        skipSslVerify,
       );
       if (r.ok) {
         const summary = `Connected · ${r.latency_ms ?? "?"}ms · ${r.model ?? model}`;
@@ -323,6 +326,7 @@ export function AgentProfilePanel({
         max_tokens_field: format === "openai" ? toStore(maxTokensField) : "",
         session_header_key: sessionHeaderKey.trim(),
         user_agent: userAgent.trim(),
+        skip_ssl_verify: skipSslVerify,
         retry,
       });
       dirtyRef.current = false;
@@ -608,6 +612,25 @@ export function AgentProfilePanel({
                     }}
                   />
                 </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 rounded-lg border bg-muted/20 px-3 py-2.5">
+                <div className="grid gap-0.5">
+                  <Label htmlFor="ap-skip-ssl" className="text-xs font-medium">
+                    ข้ามการตรวจ SSL Certificate (-k)
+                  </Label>
+                  <span className="text-[11px] text-muted-foreground">
+                    สำหรับ self-signed HTTPS endpoint — มีผลทันทีทั้งตอนกด Test, โหลดรายชื่อโมเดล และตอน Agent ใช้งานจริง (เฉพาะโปรไฟล์นี้)
+                  </span>
+                </div>
+                <Switch
+                  id="ap-skip-ssl"
+                  checked={skipSslVerify}
+                  onCheckedChange={(v) => {
+                    setSkipSslVerify(v);
+                    markDirty();
+                  }}
+                />
               </div>
             </CardContent>
           </Card>

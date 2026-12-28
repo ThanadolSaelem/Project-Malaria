@@ -200,24 +200,39 @@ services:
       start_period: 60s
     restart: unless-stopped
 
-  # ── ชั้น reverse engineering (REA — MCP over HTTP) ───────────────────────
-  # ให้ Tiel แกะ binary/APK/firmware/JS/Electron/.NET/WASM/เว็บ ผ่าน REA (rea-agents)
-  # REA พูด MCP แบบ stdio → ครอบด้วย supergateway เป็น streamable-HTTP บน :8007
-  #   ลงทะเบียนใน HarnessRouter ด้วย url:  http://rea-mcp:8007/mcp
-  # image ใหญ่/build นาน (Ghidra+JDK+Chromium+unblob) → profile "full" (opt-in)
-  # เป้าหมายที่จะแกะ: วางไฟล์ใน pipeline/rea-targets/ → คอนเทนเนอร์เห็นที่ /work/targets
-  rea-mcp:
+  # ── ชั้น reverse engineering (Zword v0.2.4 — Native Rust MCP over HTTP) ────
+  # แทนที่ REA เดิม (4.7 GB Ghidra/JDK/Node) ด้วย Zword v0.2.4:
+  #   - Decompiler ในตัว (ELF/PE/Mach-O/IPSW/kernelcache/dyld/APK-DEX/JAR/.NET/WASM)
+  #   - 15+ ISAs, IR emulator (emulate_function ไม่รันไฟล์จริง), binary diff (diff_binaries)
+  #   - หุ้มด้วย zword_mcp_router.py (3 meta-tools บน :8007/mcp) + alias `rea-mcp` กันของเก่าพัง
+  # เป้าหมายที่จะแกะ: วางไฟล์ใน pipeline/rea-targets/ → เห็นที่ targets/<file>
+  #   หรือไฟล์ใน ARTEX (/app/data/...) → เห็นที่ artex-data/... (auto-translate ใน router)
+  zword-mcp:
     profiles: ["full"]
     build:
-      context: ./rea
+      context: ./zword
       dockerfile: Dockerfile
+    image: pipeline-zword-mcp:latest
     volumes:
+      - ./zword_mcp_router.py:/app/zword_mcp_router.py:ro
+      - ./node-config.json:/app/node-config.json:ro
       - ./rea-targets:/work/targets
-      # รูปหลักฐานสำหรับรายงาน: REA เซฟ screenshot เว็บ (headless Chromium) ลง /evidence
-      - ./evidence:/evidence
+      - ./artex/data:/work/artex-data:ro
+      - ./dsh-workspace:/work/workspace:ro
+      - ./evidence:/work/evidence:ro
+      - zword-store:/var/lib/zword-store
+    environment:
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: 8007
+      ZWORD_IMPORT_ROOT: /work
+      ZWORD_MCP_CMD: "zword-mcp --store /var/lib/zword-store --import-root /work --tools all --call-budget-ms 15000 --max-output-bytes 65536"
     ports:
       - "127.0.0.1:8007:8007"
-    mem_limit: 4g
+    networks:
+      default:
+        aliases:
+          - rea-mcp
+    mem_limit: 2g
     restart: unless-stopped
 
   # หมายเหตุ: php2shell toolkit (CVE-2026-109618/109619) ไม่ใช่ service แยกแล้ว —
@@ -313,7 +328,7 @@ services:
     depends_on:
       - litellm
       - hexstrike-mcp
-      - rea-mcp
+      - zword-mcp
       - memory-mcp
       - specialist-mcp
       - cve-mcp
@@ -539,4 +554,5 @@ volumes:
   artex-pgdata:
   scopesentry-mongodb-data:
   scopesentry-redis-data:
+  zword-store:
 

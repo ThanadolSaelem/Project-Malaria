@@ -3,85 +3,6 @@
 # =============================================================================
 
 model_list:
-  # ---- Orchestrator (Coding & Agent) ----
-  - model_name: orchestrator
-    litellm_params:
-      model: openai/cybermodel
-      api_base: http://host.docker.internal:8090/v1
-      api_key: "sk-local"
-
-  - model_name: inkling
-    litellm_params:
-      model: openai/cybermodel
-      api_base: http://host.docker.internal:8090/v1
-      api_key: "sk-local"
-
-  - model_name: inkling2
-    litellm_params:
-      model: openai/cybermodel
-      api_base: http://host.docker.internal:8090/v1
-      api_key: "sk-local"
-
-  - model_name: inkling-2-mini
-    litellm_params:
-      model: openai/cybermodel
-      api_base: http://host.docker.internal:8090/v1
-      api_key: "sk-local"
-
-  - model_name: Inkling-2-Mini
-    litellm_params:
-      model: openai/cybermodel
-      api_base: http://host.docker.internal:8090/v1
-      api_key: "sk-local"
-
-  - model_name: cybermodel
-    litellm_params:
-      model: openai/cybermodel
-      api_base: http://host.docker.internal:8090/v1
-      api_key: "sk-local"
-
-  - model_name: qwen2.5-coder-32b
-    litellm_params:
-      model: openai/cybermodel
-      api_base: http://host.docker.internal:8090/v1
-      api_key: "sk-local"
-
-  - model_name: qwen2.5-coder-14b
-    litellm_params:
-      model: openai/cybermodel
-      api_base: http://host.docker.internal:8090/v1
-      api_key: "sk-local"
-
-  - model_name: qwen2.5-coder
-    litellm_params:
-      model: openai/cybermodel
-      api_base: http://host.docker.internal:8090/v1
-      api_key: "sk-local"
-
-  - model_name: gpt-oss-120b
-    litellm_params:
-      model: openai/cybermodel
-      api_base: http://host.docker.internal:8090/v1
-      api_key: "sk-local"
-
-  - model_name: big-brain
-    litellm_params:
-      model: openai/cybermodel
-      api_base: http://host.docker.internal:8090/v1
-      api_key: "sk-local"
-
-  - model_name: local-cybertiel
-    litellm_params:
-      model: openai/cybermodel
-      api_base: http://host.docker.internal:8090/v1
-      api_key: "sk-local"
-
-  - model_name: flint
-    litellm_params:
-      model: openai/cybermodel
-      api_base: http://host.docker.internal:8090/v1
-      api_key: "sk-local"
-
   # ---- Cyber-Model (Security Specialist) ----
   - model_name: cyber-model
     litellm_params:
@@ -154,11 +75,17 @@ model_list:
       api_base: http://host.docker.internal:8094/v1
       api_key: "sk-local"
 
-  # ---- Qwen3.5-9B-UD-Q4_K_XL ----
-  - model_name: qwen3-5-9b-ud-q4-k-xl
+  # ---- Ternary-Bonsai-2.5-27B (PQ2_0 + MTP) ----
+  - model_name: ternary-bonsai-2-5-27b
     litellm_params:
-      model: openai/qwen3-5-9b-ud-q4-k-xl
-      api_base: http://host.docker.internal:8096/v1
+      model: openai/ternary-bonsai-2-5-27b
+      api_base: http://host.docker.internal:8097/v1
+      api_key: "sk-local"
+
+  - model_name: bonsai-2.5-27b
+    litellm_params:
+      model: openai/ternary-bonsai-2-5-27b
+      api_base: http://host.docker.internal:8097/v1
       api_key: "sk-local"
 
 general_settings:

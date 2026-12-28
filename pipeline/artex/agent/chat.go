@@ -87,8 +87,15 @@ func chatWorkDirSpec(workDir string) string {
 // WebFetch or Bash, so all of them get the code-owned untrusted-content tail
 // after the editable body.
 func chatSystem(agentKey, dataDir, workDir string) string {
-	body := renderSystem(agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()})
+	fallback := DefaultAssistantPrompt
+	if agentKey == "chatbot" {
+		fallback = chatbotDefaultTmpl
+	}
+	body := renderSystem(agentKey, fallback, chatVars{DataDir: dataDir, Now: nowStr()})
 	body += untrustedContentTail(body)
+	if agentKey == "chatbot" {
+		return body
+	}
 	return body + chatWorkDirSpec(workDir)
 }
 
@@ -123,10 +130,26 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// Pure assistant: DefaultTools as the base (with multimodal image Read support);
 	// AugmentTools layers in the key's visible skills/MCP and lets the DB tools table
 	// filter/override. DefaultTools have no tools-table rows, so they always pass through.
-	base := withMultimodalRead(actool.DefaultTools())
+	// Exception: the lightweight `chatbot` profile keeps ONLY read-only `Read` so it
+	// avoids shipping 16+ heavy shell/file-edit/task schemas on everyday chat turns.
+	var base []actool.CoreTool
+	if agentKey == "chatbot" {
+		for _, t := range withMultimodalRead(actool.DefaultTools()) {
+			if t.Name() == "Read" {
+				base = append(base, t)
+			}
+		}
+	} else {
+		base = withMultimodalRead(actool.DefaultTools())
+	}
 	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID})
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	defer cleanup()
+
+	var todos *actool.TodoStore
+	if agentKey != "chatbot" {
+		todos = actool.NewTodoStore()
+	}
 
 	system, boundary := deferredSystem(chatSystem(agentKey, c.workDir, sessionWorkDir), def)
 	opts := agentcore.Options{
@@ -151,8 +174,8 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		WorkingDir:            sessionWorkDir,
 		MaxTurns:              maxTurns,
 		MaxDuration:           maxDuration,
-		Compaction:            compactionConfig(c.window),
-		Todos:                 actool.NewTodoStore(),
+		Compaction:            compactionConfig(c.window, c.maxTokens()),
+		Todos:                 todos,
 		// large tool output spills to cmd-output/ under the session dir.
 		// the truncation cap uses the SDK default (30000 chars of tool.Capture).
 		ToolOutputDir: filepath.Join(sessionWorkDir, "cmd-output"),

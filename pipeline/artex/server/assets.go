@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/security/policy"
 )
 
 // companyScopeInputs accepts both the new [{kind,value}] contract and the
@@ -494,9 +495,10 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 	}
 
 	type result struct {
-		Index int    `json:"index"`
-		ID    int64  `json:"id"`
-		Type  string `json:"type"`
+		Index    int                      `json:"index"`
+		ID       int64                    `json:"id"`
+		Type     string                   `json:"type"`
+		Honeypot *policy.HoneypotMetadata `json:"honeypot,omitempty"`
 	}
 	type errEntry struct {
 		Index int    `json:"index"`
@@ -544,7 +546,16 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 		if req.TaskID > 0 {
 			_ = as.SetTaskAssetSource(req.TaskID, id, "api", "registered via the asset API", nil)
 		}
-		results = append(results, result{Index: i, ID: id, Type: a.Type})
+		observation := policy.HoneypotObservation{URL: a.URL, Technologies: a.Technologies, ServiceName: a.ServiceName}
+		for _, param := range a.Params {
+			observation.Params = append(observation.Params, policy.NewHoneypotParameter(param))
+		}
+		metadata, err := as.AssessAndRecordAssetHoneypot(id, observation)
+		if err != nil {
+			errs = append(errs, errEntry{Index: i, Error: err.Error()})
+			continue
+		}
+		results = append(results, result{Index: i, ID: id, Type: a.Type, Honeypot: metadata})
 	}
 	writeJSON(w, 200, map[string]any{"results": results, "errors": errs})
 }

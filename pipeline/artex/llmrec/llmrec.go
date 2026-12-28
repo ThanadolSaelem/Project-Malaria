@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/security/audit"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 )
@@ -73,6 +74,27 @@ type Recorder struct {
 	thinkingType    string
 	reasoningEffort string
 	enabled         func() bool // reports whether recording is currently on; nil = always record
+	auditor         Auditor
+}
+
+// Auditor is the C03 event sink as llmrec sees it (avoids importing the server).
+type Auditor interface {
+	Emit(ctx context.Context, ev *audit.Event)
+}
+
+// SetAuditor installs the behaviour-event sink. nil disables model.call events.
+func (r *Recorder) SetAuditor(a Auditor) {
+	if r != nil {
+		r.auditor = a
+	}
+}
+
+// WithAuditor attaches the C03 hash-chained behaviour-event recorder to this LLM recorder.
+func (r *Recorder) WithAuditor(a Auditor) *Recorder {
+	if r != nil {
+		r.auditor = a
+	}
+	return r
 }
 
 // Wrap returns a Provider that records calls to pg when enabled() reports true.
@@ -168,7 +190,9 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				status = "error"
 			}
 			// Lightweight metering row — always written.
-			r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
+			latency := int(time.Since(start).Milliseconds())
+			r.recordUsage(taskID, expID, worker, usage, latency, status)
+			r.emitModelCall(ctx, taskID, worker, usage, latency, status)
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
 				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
@@ -246,7 +270,9 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	if err != nil {
 		status = "error"
 	}
-	r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
+	latency := int(time.Since(start).Milliseconds())
+	r.recordUsage(taskID, expID, worker, usage, latency, status)
+	r.emitModelCall(ctx, taskID, worker, usage, latency, status)
 	if recordBodies {
 		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
 	}
@@ -289,6 +315,31 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage 
 	if err != nil {
 		log.Printf("[llmusage] insert: %v", err)
 	}
+}
+
+// emitModelCall records a model.call event. It carries dimensions only — model
+// name, worker, latency, token counts, status — never prompt or response bodies,
+// which stay in the separately-gated LLM recording.
+func (r *Recorder) emitModelCall(ctx context.Context, taskID, worker string, usage llm.Usage, latencyMs int, status string) {
+	if r.auditor == nil {
+		return
+	}
+	sev := audit.SeverityInfo
+	if status != "ok" {
+		sev = audit.SeverityLow
+	}
+	r.auditor.Emit(ctx, &audit.Event{
+		TraceID: audit.TraceFrom(ctx), TaskID: taskID, Agent: worker,
+		Type: audit.TypeModelCall, Severity: sev,
+		Attributes: map[string]any{
+			"model":         r.model,
+			"profile":       r.prof,
+			"latency_ms":    latencyMs,
+			"input_tokens":  usage.InputTokens,
+			"output_tokens": usage.OutputTokens,
+			"status":        status,
+		},
+	})
 }
 
 // record persists one LLM call to PostgreSQL before the provider stream returns.

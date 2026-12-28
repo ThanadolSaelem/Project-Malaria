@@ -76,8 +76,8 @@ Record sha256 for every artifact; the report cites hashes, not filenames.
 
 **Step 3: diff.**
 
-- Preferred in this environment: `ghidriff old_build new_build -o out/` (Ghidra headless, pip-installable, markdown report).
-- BinDiff or Diaphora only where an IDA/Ghidra toolchain with exports already exists.
+- Preferred in this environment: use Zword MCP (`mcp__zword__zword_run` with `name: "diff_binaries"`, `arguments: {"old_path": "...", "new_path": "...", "view": "changed"}`, then `view: "pair"` with `function` to inspect changed functions, plus `decompile` on both builds). Works natively for x86-64, i386, and AArch64 ELF/PE/Mach-O with zero external Ghidra/Java dependency.
+- `ghidriff`, BinDiff, or Diaphora only where an external IDA/Ghidra toolchain already exists.
 
 **Step 4: locate the change.** Filter to functions with similarity roughly 0.5 to 0.95: identical functions are noise, completely different ones are usually new or renamed. Read the added conditions, loop bounds, and deleted blocks (a deletion is also a clue). Judge by control flow and data flow, not token-level diffs; patches carry unrelated cleanup and renames.
 
@@ -99,8 +99,7 @@ Run the same harness against the patched build and confirm the clean result; an 
 
 ## Environment notes for this platform
 
-- The rea MCP server (`mcp__rea__*`) opens files read-only on the host and never executes targets. Use it for structure, strings, and symbol questions on either build; files must live under the shared data mount and rea takes host-side paths.
-- `ghidriff` needs Java plus a Ghidra install. Verify availability before promising a diff; if no diff toolchain exists, say so and stop.
+- The Zword MCP server (`mcp__zword__*`) opens files read-only inside the shared mounts (`/app/data/...`, `targets/...`, `/workspace/...`) and never executes targets. Use `diff_binaries`, `decompile`, `find_function`, `callers`, and `xrefs` directly on before/after builds.
 - PoC execution belongs in an authorized lab VM, never in the task container.
 
 ## Completion self-check

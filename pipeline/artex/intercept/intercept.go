@@ -72,6 +72,12 @@ func taskInfoFromCtx(ctx context.Context) (taskID, agentName string) {
 	return "", ""
 }
 
+// TaskInfo exposes the task id and agent name WithTaskContext attached, for
+// other layers (the guard's risk evaluator and audit timeline) that inspect the call.
+func TaskInfo(ctx context.Context) (taskID, agentName string) {
+	return taskInfoFromCtx(ctx)
+}
+
 // TaskIDFromContext extracts the numeric task ID bound to ctx via either
 // WithTaskContext or WithTargetScope (returns 0 if absent or non-numeric).
 // Using this prevents concurrent task workers from ever falling back to the
@@ -615,7 +621,11 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 	if err != nil || len(rules) == 0 {
 		return Decision{}, false
 	}
+	now := time.Now()
 	for _, r := range rules {
+		if r.ExpiresAt != nil && !r.ExpiresAt.After(now) {
+			continue
+		}
 		if ruleMatches(r, toolName, input) {
 			msg := r.Message
 			if msg == "" {

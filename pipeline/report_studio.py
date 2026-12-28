@@ -28,6 +28,8 @@ import json
 import os
 import re
 import shutil
+import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -45,6 +47,8 @@ HERE = Path(__file__).resolve().parent
 REPORTING_DIR = HERE / "reporting"
 NCSA_SKILL_DIR = HERE / "skills" / "ncsa-tlp-report"
 NCSA_PROFILE_FILE = NCSA_SKILL_DIR / "tlp_amber_profile.json"
+THAI_WRITING_SKILL_FILE = HERE / "skills" / "thai-clear-technical-writing" / "SKILL.md"
+_THAI_WRITING_SKILL_CACHE: tuple[float, str] = (0.0, "")
 DEFAULT_DOCX_SHELL = REPORTING_DIR / "template.docx"
 TEMPLATES_DIR = REPORTING_DIR / "templates"
 TEMPLATES_INDEX = TEMPLATES_DIR / "index.json"
@@ -198,8 +202,8 @@ def _load_ncsa_tlp_amber_profile() -> dict[str, Any]:
                 "ยึดโครงสร้างมาตรฐาน สกมช. (NCSA TLP:AMBER) แบบ 3 หัวข้อหลักเท่านั้น ห้ามสร้างหัวข้อหลักข้อ 4 หรือภาคผนวกแยกนอกหัวข้อที่ 2",
                 "ห้ามเอ่ยถึงชื่อระบบ เครื่องมือ หรือรหัสภารกิจภายในของแพลตฟอร์มอัตโนมัติ (เช่น ARTEX, Task #N, Finding ID, Control Plane, TestOnly, Project-Malaria, Report Studio, Dossier) ให้เขียนอ้างอิงจากเรื่องราวการแจ้งเหตุ อีเมลประสานงาน หรือหลักฐานที่ได้รับมอบหมายจริงเท่านั้น",
                 "หัวข้อที่ 1 (1. ขอบเขตและลักษณะการตรวจสอบ) ต้องเขียนเป็นความเรียงทางการจากเหตุการณ์หรือหลักฐานที่ได้รับ เช่น 'ฝ่ายปฏิบัติการทางไซเบอร์ได้รับแจ้งเหตุ / ได้รับชุดไฟล์ ...' ระบุวิธีตรวจสอบและการปกปิด credential จริง ปิดด้วย '... มีดังนี้' ตามด้วยรายการ bullet สรุปเป้าหมาย/ระบบจริง",
-                "เขียนด้วยประโยคราชการไทยสมบูรณ์ ชัดเจน ไม่ย่อเป็นโน้ตสั้นๆ",
-                "คำศัพท์เทคนิคภาษาอังกฤษให้เขียน Proper Case ในวงเล็บหลังคำไทย",
+                "เขียนด้วยประโยคราชการไทยสมบูรณ์ ชัดเจน ไม่ย่อเป็นโน้ตสั้นๆ และปฏิบัติตามหลักการ thai-clear-technical-writing อย่างครบถ้วนทุกข้อ",
+                "เลือกใช้คำศัพท์เทคนิคภาษาอังกฤษมาตรฐานโดยตรงตามหลัก Terminology Decision Matrix (ไม่ต้องแปลตรงตัวแข็งทื่อหรือใส่วงเล็บคำแปลซ้ำซ้อน) และใช้ภาษาไทยทางการสำหรับกริยาและการดำเนินงาน",
                 "ห้ามใช้เครื่องหมาย em-dash (—) ทุกที่ในรายงาน ให้ใช้คำเชื่อม วงเล็บ หรือเครื่องหมายยัติภังค์ (-) แทน",
                 "ห้ามใส่อักขระ CJK เปล่าๆ ลงในข้อความภาษาไทย ให้ทับศัพท์ละติน/ไทยแทน",
                 "ต้องอ้างอิงทุกภาพและแผนผังในย่อหน้าก่อนหน้าด้วยคำว่า 'ตามรูปภาพที่ N'",
@@ -4393,88 +4397,418 @@ def _has_free_llama_slot(port: int, host: str = "127.0.0.1") -> bool:
         return True
 
 
-def _call_litellm_json(model: str, system_prompt: str, user_prompt: str, max_tokens: int = 4096, timeout: int = 150) -> str:
-    chosen_model = (model or "cyber-model").strip()
-    lower_m = chosen_model.lower()
-    is_cloud = lower_m in {"nim", "or-nemo", "or-glm", "openrouter", "openai", "anthropic", "gemini"} or lower_m.startswith(("nim", "or-", "cloud-"))
-    is_nim = lower_m == "nim" or lower_m.startswith("nim-") or "nemotron" in lower_m
-    is_reasoning = is_cloud and any(k in lower_m for k in ("inkling", "deepseek", "r1", "qwq"))
-    effective_max_tokens = max(max_tokens, 8192) if is_reasoning else max_tokens
+_AUX_MODEL_RE = re.compile(r"(?i)(^|[-_.\s/])(embed|embedding|rerank|whisper|tts|vision|summarizer)([-_.\s/]|$)")
+_ARTEX_PROFILES_CACHE: dict[str, Any] = {"ts": 0.0, "rows": []}
+
+
+def _is_auxiliary_model(alias: str = "", label: str = "", role: str = "") -> bool:
+    r = (role or "").strip().lower()
+    if r in ("vision", "summarizer", "embedding", "rerank", "audio", "tts"):
+        return True
+    for text in (alias, label):
+        if text and _AUX_MODEL_RE.search(text):
+            return True
+    return False
+
+
+def _rewrite_host_url(raw_url: str) -> str:
+    url = (raw_url or "").strip()
+    if not url:
+        return ""
+    url = re.sub(r"^(https?://)litellm(?=[:/]|$)", r"\g<1>127.0.0.1", url, flags=re.IGNORECASE)
+    url = re.sub(r"^(https?://)(host\.docker\.internal|host\.containers\.internal)(?=[:/]|$)", r"\g<1>127.0.0.1", url, flags=re.IGNORECASE)
+    return url
+
+
+def _is_litellm_base_url(raw_url: str) -> bool:
+    u = _rewrite_host_url(raw_url).lower()
+    return u.startswith("http://127.0.0.1:4000") or u.startswith("http://localhost:4000")
+
+
+def _find_artex_db_container() -> str:
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        return ""
+    try:
+        out = subprocess.check_output(
+            [docker_bin, "ps", "--filter", "name=artex-db", "--format", "{{.Names}}"],
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        ).decode("utf-8", errors="replace").strip().splitlines()
+        return out[0].strip() if out else ""
+    except Exception:
+        return ""
+
+
+def _load_artex_llm_profiles(include_keys: bool = False, profile_id: Optional[int] = None) -> list[dict[str, Any]]:
+    """Dynamically load LLM profiles from ARTEX Postgres (zero hardcoding)."""
+    now = time.time()
+    if not include_keys and profile_id is None and (now - float(_ARTEX_PROFILES_CACHE["ts"])) < 5.0:
+        return list(_ARTEX_PROFILES_CACHE["rows"])
+
+    container = _find_artex_db_container()
+    if not container:
+        return []
+    pg_user = os.environ.get("ARTEX_PG_USER") or "artex"
+    pg_db = os.environ.get("ARTEX_PG_DB") or "artex"
+
+    cols = (
+        "'id', id, 'name', COALESCE(name,''), 'format', COALESCE(format,'openai'), "
+        "'model', COALESCE(model,''), 'base_url', COALESCE(base_url,''), "
+        "'is_default', COALESCE(is_default,false), "
+        "'skip_ssl_verify', COALESCE(skip_ssl_verify,false), "
+        "'has_key', (COALESCE(api_key,'') <> '')"
+    )
+    if include_keys:
+        cols += ", 'api_key', COALESCE(api_key,'')"
+    where = f"WHERE id = {int(profile_id)}" if profile_id is not None else ""
+    sql = f"SELECT COALESCE(json_agg(json_build_object({cols}) ORDER BY is_default DESC, id DESC), '[]'::json) FROM llm_profiles {where};"
+
+    try:
+        raw = subprocess.check_output(
+            [shutil.which("docker") or "docker", "exec", container, "psql", "-U", pg_user, "-d", pg_db, "-t", "-A", "-c", sql],
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        ).decode("utf-8", errors="replace").strip()
+        rows = json.loads(raw) if raw else []
+        if not isinstance(rows, list):
+            rows = []
+    except Exception:
+        rows = []
+
+    if not include_keys and profile_id is None:
+        _ARTEX_PROFILES_CACHE["ts"] = now
+        _ARTEX_PROFILES_CACHE["rows"] = rows
+    return rows
+
+
+def list_report_models() -> dict[str, Any]:
+    """Unified, dynamic model list for Report Studio (ARTEX profiles + LiteLLM cloud + Local slots)."""
+    import model_studio
+
+    opts: list[dict[str, Any]] = []
+    seen_aliases: set[str] = set()
+    known_litellm_models: set[str] = set()
+    known_local_ports: set[int] = set()
+
+    state = {}
+    try:
+        state = model_studio.get_full_state() or {}
+    except Exception:
+        state = {}
+
+    cloud_list = state.get("cloud_models") or []
+    slot_list = state.get("slots") or []
+
+    for cm in cloud_list:
+        for k in (cm.get("id"), cm.get("alias"), *(cm.get("aliases") or [])):
+            if k:
+                known_litellm_models.add(str(k).strip().lower())
+    for sl in slot_list:
+        p = int(sl.get("port") or 0)
+        if p > 0:
+            known_local_ports.add(p)
+        for k in (sl.get("id"), sl.get("alias"), sl.get("target_alias"), *(sl.get("aliases") or [])):
+            if k:
+                known_litellm_models.add(str(k).strip().lower())
+
+    # 1) ARTEX External / Custom Profiles (e.g. OP_Darkfrost on http://10.255.250.125:8443/v1)
+    for prof in _load_artex_llm_profiles(include_keys=False):
+        pid = int(prof.get("id") or 0)
+        pname = str(prof.get("name") or f"Profile #{pid}").strip()
+        pmodel = str(prof.get("model") or "").strip()
+        pbase = str(prof.get("base_url") or "").strip()
+        pfmt = str(prof.get("format") or "openai").strip().lower()
+        is_def = bool(prof.get("is_default"))
+        has_key = bool(prof.get("has_key")) or pfmt == "ollama"
+        if not pid or not pmodel:
+            continue
+        if _is_auxiliary_model(pmodel, pname):
+            continue
+        # Skip profiles that merely alias an already-discovered LiteLLM route or local slot
+        if _is_litellm_base_url(pbase) and pmodel.lower() in known_litellm_models:
+            continue
+        parsed_port = None
+        try:
+            parsed_port = urllib.parse.urlparse(_rewrite_host_url(pbase)).port
+        except Exception:
+            parsed_port = None
+        if parsed_port and parsed_port in known_local_ports and _rewrite_host_url(pbase).startswith("http://127.0.0.1"):
+            continue
+
+        alias = f"profile:{pid}"
+        if alias in seen_aliases:
+            continue
+        seen_aliases.add(alias)
+        status_tag = "Active" if is_def else ("Ready" if has_key else "No Key")
+        opts.append({
+            "alias": alias,
+            "label": pname,
+            "group": "profile",
+            "ready": has_key,
+            "is_default": is_def,
+            "meta": f"{pmodel} · {status_tag}",
+        })
+
+    # 2) LiteLLM Cloud Routes (from node-config.json / Model Studio)
+    for cm in cloud_list:
+        if cm.get("enabled") is False:
+            continue
+        alias = str(cm.get("alias") or cm.get("id") or "").strip()
+        label = str(cm.get("label") or alias).strip()
+        if not alias or alias in seen_aliases or _is_auxiliary_model(alias, label):
+            continue
+        seen_aliases.add(alias)
+        has_key = cm.get("has_key") is not False
+        opts.append({
+            "alias": alias,
+            "label": label,
+            "group": "cloud",
+            "ready": has_key,
+            "is_default": False,
+            "meta": "Cloud · Ready" if has_key else "Cloud · No Key",
+        })
+
+    # 3) Local GGUF Slots (from Model Studio)
+    for sl in slot_list:
+        if sl.get("enabled") is False:
+            continue
+        alias = str(sl.get("alias") or sl.get("id") or "").strip()
+        label = str(sl.get("label") or alias).strip()
+        role = str(sl.get("role") or "")
+        if not alias or alias in seen_aliases or _is_auxiliary_model(alias, label, role):
+            continue
+        seen_aliases.add(alias)
+        live = sl.get("live") or {}
+        live_status = str(live.get("status") or "stopped").lower()
+        running = live_status in ("running", "loading")
+        port = f":{sl.get('port')}" if sl.get("port") else "Local"
+        opts.append({
+            "alias": alias,
+            "label": label,
+            "group": "local",
+            "ready": running,
+            "is_default": False,
+            "meta": f"{port} · {'Running' if running else 'Stopped'}",
+        })
+
+    return {"ok": True, "models": opts}
+
+
+def _resolve_report_endpoints(model: str) -> list[dict[str, Any]]:
+    """Resolve real HTTP endpoint(s) dynamically for any selected model — ZERO hardcoded model names or ports."""
+    import model_studio
+
+    chosen = (model or "").strip()
+    chosen_low = chosen.lower()
+    endpoints: list[dict[str, Any]] = []
+    seen_ep: set[tuple[str, str]] = set()
+
+    def _add(url: str, key: str, target_model: str, fmt: str = "openai", disable_think: bool = True, skip_ssl: bool = False):
+        u = _rewrite_host_url(url).rstrip("/")
+        if not u:
+            return
+        if fmt == "anthropic":
+            if not u.endswith("/v1/messages") and not u.endswith("/messages"):
+                u = u + ("/messages" if u.endswith("/v1") else "/v1/messages")
+        else:
+            if not u.endswith("/chat/completions"):
+                u = u + ("/chat/completions" if u.endswith("/v1") else "/v1/chat/completions")
+        sig = (u, target_model)
+        if sig in seen_ep:
+            return
+        seen_ep.add(sig)
+        endpoints.append({
+            "url": u,
+            "key": key,
+            "model": target_model,
+            "format": fmt,
+            "disable_think": disable_think,
+            "skip_ssl": skip_ssl,
+        })
+
+    # 1) Explicit ARTEX profile (`profile:<id>`) or matching external profile by name/model
+    matched_profile: Optional[dict[str, Any]] = None
+    if chosen_low.startswith("profile:") and chosen_low[8:].isdigit():
+        rows = _load_artex_llm_profiles(include_keys=True, profile_id=int(chosen_low[8:]))
+        if rows:
+            matched_profile = rows[0]
+    elif chosen:
+        for p in _load_artex_llm_profiles(include_keys=True):
+            pname = str(p.get("name") or "").strip().lower()
+            pmodel = str(p.get("model") or "").strip().lower()
+            pbase = str(p.get("base_url") or "").strip()
+            if (chosen_low == pname or chosen_low == pmodel) and pbase and not _is_litellm_base_url(pbase):
+                matched_profile = p
+                break
+
+    if matched_profile:
+        pfmt = str(matched_profile.get("format") or "openai").strip().lower()
+        pbase = str(matched_profile.get("base_url") or "").strip()
+        if not pbase:
+            pbase = "https://api.anthropic.com" if pfmt == "anthropic" else (
+                "http://127.0.0.1:11434/v1" if pfmt == "ollama" else "https://api.openai.com/v1"
+            )
+        pmodel = str(matched_profile.get("model") or chosen).strip()
+        pkey = str(matched_profile.get("api_key") or "").strip() or ("sk-local" if pfmt == "ollama" else "")
+        pskip = bool(matched_profile.get("skip_ssl_verify"))
+        strict_vendor = any(h in pbase.lower() for h in ("api.openai.com", "api.anthropic.com", "generativelanguage.googleapis.com"))
+        _add(pbase, pkey, pmodel, fmt=pfmt, disable_think=(not strict_vendor and pfmt != "anthropic"), skip_ssl=pskip)
+        return endpoints
+
+    # Load live Model Studio config dynamically
+    slots: list[dict[str, Any]] = []
+    cloud_models: list[dict[str, Any]] = []
+    try:
+        st = model_studio.get_full_state() or {}
+        slots = st.get("slots") or []
+        cloud_models = st.get("cloud_models") or []
+    except Exception:
+        pass
 
     p4000 = _is_local_port_open(4000)
-    p8091_open = _is_local_port_open(8091)
-    p8090_open = _is_local_port_open(8090)
-    p8091_free = _has_free_llama_slot(8091) if p8091_open else False
-    p8090_free = _has_free_llama_slot(8090) if p8090_open else False
 
-    if is_cloud:
-        endpoints = [
-            ("http://127.0.0.1:4000/v1/chat/completions", "sk-local-cybertiel-master-key", chosen_model, True),
-        ]
-        if p8091_free:
-            endpoints.append(("http://127.0.0.1:8091/v1/chat/completions", "sk-local", "exploit-specialist", True))
-    else:
-        endpoints = []
-        # 1) Prefer idle local llama-server slot first
-        if p8090_free and lower_m in ("cyber-model", "cybermodel", "local-cybertiel"):
-            endpoints.append(("http://127.0.0.1:8090/v1/chat/completions", "sk-local", "cybermodel", True))
-        if p8091_free:
-            endpoints.append(("http://127.0.0.1:8091/v1/chat/completions", "sk-local", "exploit-specialist", True))
-        if p8090_free and not any(u.startswith("http://127.0.0.1:8090") for u, _, _, _ in endpoints):
-            endpoints.append(("http://127.0.0.1:8090/v1/chat/completions", "sk-local", "cybermodel", True))
-        # 2) Auto-burst to cloud `nim` via LiteLLM when ALL local GPU slots are saturated by a running ARTEX scan!
+    # 2) Match a configured LiteLLM cloud model dynamically
+    matched_cloud = None
+    for cm in cloud_models:
+        if cm.get("enabled") is False:
+            continue
+        names = {str(x).strip().lower() for x in (cm.get("id"), cm.get("alias"), *(cm.get("aliases") or [])) if x}
+        if chosen_low in names:
+            matched_cloud = cm
+            break
+
+    if matched_cloud:
         if p4000:
-            endpoints.append(("http://127.0.0.1:4000/v1/chat/completions", "sk-local-cybertiel-master-key", "nim", True))
-        # 3) Last-resort queued local slot if cloud wasn't available
-        if p8091_open and not p8091_free:
-            endpoints.append(("http://127.0.0.1:8091/v1/chat/completions", "sk-local", "exploit-specialist", True))
-        if p8090_open and not p8090_free:
-            endpoints.append(("http://127.0.0.1:8090/v1/chat/completions", "sk-local", "cybermodel", True))
+            _add("http://127.0.0.1:4000/v1", "sk-local-cybertiel-master-key", str(matched_cloud.get("alias") or chosen), disable_think=True)
+        # Also allow direct api_base fallback if LiteLLM :4000 is down
+        raw_base = str(matched_cloud.get("api_base") or "").strip()
+        if raw_base and not p4000:
+            env_name = str(matched_cloud.get("api_key_env") or "").strip()
+            direct_key = os.environ.get(env_name, "") if env_name else ""
+            raw_target = str(matched_cloud.get("target_model") or chosen)
+            for pfx in ("openai/", "hosted_vllm/"):
+                if raw_target.startswith(pfx):
+                    raw_target = raw_target[len(pfx):]
+            _add(raw_base, direct_key, raw_target, disable_think=True, skip_ssl=(matched_cloud.get("ssl_verify") is False))
+        return endpoints
 
+    # 3) Match a configured Local GGUF slot dynamically (using its ACTUAL configured port!)
+    matched_slot = None
+    for sl in slots:
+        if sl.get("enabled") is False:
+            continue
+        names = {str(x).strip().lower() for x in (sl.get("id"), sl.get("alias"), sl.get("target_alias"), *(sl.get("aliases") or [])) if x}
+        if chosen_low in names:
+            matched_slot = sl
+            break
+
+    if matched_slot:
+        port = int(matched_slot.get("port") or 0)
+        target_name = str(matched_slot.get("target_alias") or matched_slot.get("alias") or chosen)
+        if port > 0 and _is_local_port_open(port):
+            _add(f"http://127.0.0.1:{port}/v1", "sk-local", target_name, disable_think=True)
+        if p4000:
+            _add("http://127.0.0.1:4000/v1", "sk-local-cybertiel-master-key", str(matched_slot.get("alias") or chosen), disable_think=True)
+        return endpoints
+
+    # 4) Generic fallback: route through LiteLLM :4000 first, then any active ARTEX profile or running local slot
+    if p4000 and chosen:
+        _add("http://127.0.0.1:4000/v1", "sk-local-cybertiel-master-key", chosen, disable_think=True)
+    for sl in slots:
+        if sl.get("enabled") is False or _is_auxiliary_model(str(sl.get("alias") or ""), str(sl.get("label") or ""), str(sl.get("role") or "")):
+            continue
+        port = int(sl.get("port") or 0)
+        if port > 0 and _is_local_port_open(port) and _has_free_llama_slot(port):
+            _add(f"http://127.0.0.1:{port}/v1", "sk-local", str(sl.get("target_alias") or sl.get("alias") or "local"), disable_think=True)
     if not endpoints:
-        endpoints = [("http://127.0.0.1:4000/v1/chat/completions", "sk-local-cybertiel-master-key", chosen_model, True)]
+        for p in _load_artex_llm_profiles(include_keys=True):
+            if p.get("is_default") and p.get("base_url"):
+                pfmt = str(p.get("format") or "openai").strip().lower()
+                _add(str(p.get("base_url")), str(p.get("api_key") or ""), str(p.get("model") or chosen), fmt=pfmt, disable_think=(pfmt != "anthropic"), skip_ssl=bool(p.get("skip_ssl_verify")))
+                break
+    return endpoints
+
+
+def _call_litellm_json(model: str, system_prompt: str, user_prompt: str, max_tokens: int = 4096, timeout: int = 150) -> str:
+    chosen_model = (model or "").strip()
+    endpoints = _resolve_report_endpoints(chosen_model)
+    if not endpoints:
+        raise RuntimeError(f"ไม่พบปลายทางที่พร้อมใช้งานสำหรับโมเดล '{chosen_model or 'default'}'")
 
     max_attempts = 2
     last_err = ""
-    for url, key, target_m, disable_think in endpoints:
+    for ep in endpoints:
+        url = ep["url"]
+        key = ep["key"]
+        target_m = ep["model"]
+        fmt = ep.get("format") or "openai"
+        disable_think = bool(ep.get("disable_think", True))
+        skip_ssl = bool(ep.get("skip_ssl", False))
+        lower_t = target_m.lower()
+        is_reasoning = any(k in lower_t for k in ("inkling", "deepseek", "r1", "qwq", "dark-frost"))
+        effective_max_tokens = max(max_tokens, 8192) if is_reasoning else max_tokens
+        ssl_ctx = ssl._create_unverified_context() if (skip_ssl and url.lower().startswith("https://")) else None
+
         for attempt in range(max_attempts):
-            payload: dict[str, Any] = {
-                "model": target_m,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                "temperature": 0.2,
-                "max_tokens": effective_max_tokens,
-            }
-            # Disable hidden <think> token burn on Qwen3 / Cyber-Tiel / NIM so structured JSON responds 10-20x faster
-            if disable_think:
-                payload["chat_template_kwargs"] = {"enable_thinking": False}
+            if fmt == "anthropic":
+                payload: dict[str, Any] = {
+                    "model": target_m,
+                    "system": system_prompt,
+                    "messages": [{"role": "user", "content": user_prompt}],
+                    "temperature": 0.2,
+                    "max_tokens": effective_max_tokens,
+                }
+                headers = {
+                    "Content-Type": "application/json",
+                    "x-api-key": key,
+                    "anthropic-version": "2023-06-01",
+                }
+            else:
+                payload = {
+                    "model": target_m,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "temperature": 0.2,
+                    "max_tokens": effective_max_tokens,
+                }
+                if disable_think:
+                    payload["chat_template_kwargs"] = {"enable_thinking": False}
+                headers = {"Content-Type": "application/json"}
+                if key:
+                    headers["Authorization"] = f"Bearer {key}"
+
             try:
                 req = urllib.request.Request(
                     url,
                     data=json.dumps(payload).encode("utf-8"),
-                    headers={
-                        "Content-Type": "application/json",
-                        "Authorization": f"Bearer {key}",
-                    },
+                    headers=headers,
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
                     data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                choices = data.get("choices") or []
-                if choices:
-                    c0 = choices[0]
-                    msg = c0.get("message") or {}
-                    txt = str(msg.get("content") or "").strip()
+                if fmt == "anthropic":
+                    blocks = data.get("content") or []
+                    txt = "".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text").strip()
                     if txt:
                         return txt
-                    reasoning_txt = str(msg.get("reasoning_content") or "").strip()
-                    if reasoning_txt and ('"blocks"' in reasoning_txt or '"sections"' in reasoning_txt):
-                        return reasoning_txt
-                    last_err = f"empty content (finish_reason={c0.get('finish_reason')}, reasoning_chars={len(reasoning_txt)})"
+                    last_err = f"empty anthropic content: {str(data)[:180]}"
                 else:
-                    last_err = f"empty choices: {str(data)[:180]}"
+                    choices = data.get("choices") or []
+                    if choices:
+                        c0 = choices[0]
+                        msg = c0.get("message") or {}
+                        txt = str(msg.get("content") or "").strip()
+                        if txt:
+                            return txt
+                        reasoning_txt = str(msg.get("reasoning_content") or "").strip()
+                        if reasoning_txt and ('"blocks"' in reasoning_txt or '"sections"' in reasoning_txt):
+                            return reasoning_txt
+                        last_err = f"empty content (finish_reason={c0.get('finish_reason')}, reasoning_chars={len(reasoning_txt)})"
+                    else:
+                        last_err = f"empty choices: {str(data)[:180]}"
             except Exception as e:
                 last_err = str(e)
             if attempt + 1 < max_attempts:
@@ -4683,9 +5017,11 @@ _ACTIVE_REDACT_MODE = threading.local()
 
 
 def _sanitize_block_text(val: str, redact_mode: Optional[str] = None) -> str:
-    # Enforce house style: replace em-dash with hyphen, redact leaked prose secrets per redact_mode,
+    # Enforce house style: replace em-dash with hyphen, remove stray manual soft line breaks
+    # (thai-clear-technical-writing Rule #7), redact leaked prose secrets per redact_mode,
     # fix bad 5-octet CIDRs, scrub glued CJK/Katakana token leaks & internal platform jargon
-    s = str(val or "").replace("—", " - ").strip()
+    s = str(val or "").replace("—", " - ")
+    s = re.sub(r"[\r\n\x0b\u2028\u2029]+", " ", s).strip()
     for bad, good in _KNOWN_CJK_REPLACEMENTS.items():
         if bad in s:
             s = s.replace(bad, good)
@@ -5024,7 +5360,53 @@ def _validate_section_blocks(
     if leftover_ph:
         issues.append(f"ยังมี Placeholder ที่ยังไม่ได้เติมข้อมูลจริงหลงเหลืออยู่: {', '.join(leftover_ph[:5])}")
 
+    # Enforce thai-clear-technical-writing Principle #2 (Zero Colloquial Shorthand) on narrative prose & tables only
+    prose_chunks: list[str] = []
+    for b in blocks:
+        bty = str(b.get("type") or "")
+        if bty in ("heading", "sub", "plain", "bullet", "dash", "numbered", "lead", "note", "callout"):
+            if b.get("text"):
+                prose_chunks.append(str(b["text"]))
+        elif bty == "table":
+            for r in b.get("rows") or []:
+                prose_chunks.extend(str(c) for c in r)
+    prose_blob = "\n".join(prose_chunks)
+    shorthand_hits = _COLLOQUIAL_SHORTHAND_RE.findall(prose_blob)
+    if shorthand_hits:
+        uniq_hits = list(dict.fromkeys(h.strip() for h in shorthand_hits if h.strip()))[:5]
+        issues.append(
+            f"พบภาษาพูดหรือคำย่อกริยาที่ไม่เป็นทางการตามหลัก thai-clear-technical-writing ข้อ 2 ({', '.join(uniq_hits)}) "
+            "— ต้องแก้เป็นคำทางการเต็มรูป เช่น 'ป้องกัน...', 'ตรวจจับ...', 'ตรวจสอบ...', 'สืบค้นด้วย Natural Language', 'ลด Noise'"
+        )
+
     return issues
+
+
+_COLLOQUIAL_SHORTHAND_RE = re.compile(
+    r"(?<![ก-๛])กัน(?:การ|ความเสี่ยง|ไม่ให้|พลาด|รั่ว|หลุด|โจมตี|บุกรุก|\s*(?:Pivot|Storm|Alert|Replay|Bypass))"
+    r"|(?<![ก-๛])จับ(?:ความผิดปกติ|พฤติกรรม|การโจมตี|ผู้บุกรุก|\s*(?:Lateral|C2|มัลแวร์|แพ็กเก็ต))"
+    r"|(?<![ก-๛])เช็ก"
+    r"|ถามด้วยภาษาคน|ภาษาคน|ข้อมูลขยะ",
+    re.IGNORECASE,
+)
+
+
+def _load_thai_clear_writing_skill() -> str:
+    """Load the full, 100% verbatim thai-clear-technical-writing SKILL.md (zero reduction/truncation)."""
+    global _THAI_WRITING_SKILL_CACHE
+    try:
+        if THAI_WRITING_SKILL_FILE.is_file():
+            mtime = THAI_WRITING_SKILL_FILE.stat().st_mtime
+            if _THAI_WRITING_SKILL_CACHE[0] == mtime and _THAI_WRITING_SKILL_CACHE[1]:
+                return _THAI_WRITING_SKILL_CACHE[1]
+            raw = THAI_WRITING_SKILL_FILE.read_text(encoding="utf-8").strip()
+            # Keep 100% of the skill instructions verbatim; strip only leading YAML frontmatter fence
+            body = re.sub(r"^---\s*\n.*?\n---\s*\n?", "", raw, count=1, flags=re.S).strip()
+            _THAI_WRITING_SKILL_CACHE = (mtime, body)
+            return body
+    except Exception:
+        pass
+    return _UNIVERSAL_TERMINOLOGY_RULE
 
 
 _UNIVERSAL_TERMINOLOGY_RULE = (
@@ -5045,6 +5427,12 @@ def _build_section_system_prompt(
     assessment_mode: str = "own_asset",
 ) -> str:
     rules_txt = "\n".join(f"- {r}" for r in style_rules)
+    thai_writing_skill = _load_thai_clear_writing_skill()
+    thai_skill_block = (
+        "\n\n=== MANDATORY WRITING SKILL: thai-clear-technical-writing (APPLY 100% IN FULL — ZERO REDUCTION) ===\n"
+        f"{thai_writing_skill}\n"
+        "=== END OF MANDATORY WRITING SKILL ===\n"
+    )
     today_th = thai_buddhist_date().replace("วันที่จัดทำรายงาน ", "")
     rmode = str(redact_mode or "partial").strip().lower()
     if not has_credentials:
@@ -5113,6 +5501,7 @@ def _build_section_system_prompt(
             "  * `{\"type\": \"pull_image\", \"file\": \"ชื่อไฟล์.png\", \"caption\": \"คำอธิบายภาพหน้าจอหลักฐาน (ไม่ต้องใส่ 'รูปภาพที่ N')\"}`\n"
             "  * `{\"type\": \"note\", \"text\": \"รายงานฉบับนี้จัดทำจาก... ภายใต้ชั้นความลับ TLP:AMBER...\"}`\n"
             f"  * `{{\"type\": \"signature\", \"date\": \"{today_th}\", \"unit\": \"ฝ่ายปฏิบัติการทางไซเบอร์ สำนักปฏิบัติการ\"}}`\n"
+            f"{thai_skill_block}"
         )
     return (
         "คุณคือนักวิเคราะห์ความมั่นคงปลอดภัยไซเบอร์และนิติวิทยาศาสตร์ดิจิทัลอาวุโส (Senior Threat Analyst & Digital Forensics Lead)\n"
@@ -5142,6 +5531,7 @@ def _build_section_system_prompt(
         "  * `{\"type\": \"diagram\", \"caption\": \"เส้นทางการโจมตีที่สรุปจากหลักฐาน\", \"spec\": {\"layers\": [[{\"id\": \"n1\", \"title\": \"...\", \"subtitle\": \"...\", \"tone\": \"red\"}]], \"edges\": [{\"from\": \"n1\", \"to\": \"n2\", \"label\": \"...\", \"dashed\": false}], \"note\": \"หมายเหตุ: ...\"}}`\n"
         "  * `{\"type\": \"pull_image\", \"file\": \"ชื่อไฟล์.png\", \"caption\": \"คำอธิบายภาพหน้าจอหลักฐาน\"}` (เฉพาะภาพหน้าจอจริงที่มีประโยชน์จาก EVIDENCE IMAGE MANIFEST)\n"
         "  * `{\"type\": \"signature\", \"date\": \"...\", \"unit\": \"ฝ่ายปฏิบัติการทางไซเบอร์ สำนักปฏิบัติการ\"}` (เฉพาะท้ายรายงาน)\n"
+        f"{thai_skill_block}"
     )
 
 
@@ -6026,7 +6416,10 @@ def _plan_holistic_report(
         '    ],\n'
         '    "note": "หมายเหตุ: เส้นทึบยืนยันจากหลักฐานจริง ส่วนเส้นประรอตรวจยืนยันจาก log ภายในองค์กร"\n'
         '  }\n'
-        "}"
+        "}\n\n"
+        "=== MANDATORY WRITING SKILL: thai-clear-technical-writing (APPLY 100% IN FULL — ZERO REDUCTION) ===\n"
+        f"{_load_thai_clear_writing_skill()}\n"
+        "=== END OF MANDATORY WRITING SKILL ==="
     )
     planner_notes = bp.get("planner_instructions") or []
     planner_txt = ("\nคำแนะนำเฉพาะของแม่แบบ:\n" + "\n".join(f"- {x}" for x in planner_notes) + "\n") if planner_notes else ""

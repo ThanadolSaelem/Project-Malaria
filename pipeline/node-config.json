@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "updated_at": "2026-12-16T13:33:23.916999+07:00",
+  "updated_at": "2026-12-26T14:40:06.102497+07:00",
   "harnesses": {
     "qwen-code": {
       "enabled": true,
@@ -11,7 +11,7 @@
       "default_model": "orchestrator",
       "connected_mcps": [
         "hexstrike",
-        "rea",
+        "zword",
         "memory",
         "cve",
         "search",
@@ -29,7 +29,7 @@
       "default_model": "cyber-model",
       "connected_mcps": [
         "hexstrike",
-        "rea",
+        "zword",
         "memory",
         "cve",
         "search",
@@ -144,35 +144,6 @@
     }
   },
   "models": {
-    "gpt-oss-120b": {
-      "enabled": true,
-      "label": "Orchestrator (Coding & Agent)",
-      "type": "local_llama",
-      "alias": "orchestrator",
-      "aliases": [
-        "orchestrator",
-        "inkling",
-        "inkling2",
-        "inkling-2-mini",
-        "Inkling-2-Mini",
-        "cybermodel",
-        "qwen2.5-coder-32b",
-        "qwen2.5-coder-14b",
-        "qwen2.5-coder",
-        "gpt-oss-120b",
-        "big-brain",
-        "local-cybertiel",
-        "flint"
-      ],
-      "port": 8090,
-      "api_base": "http://host.docker.internal:8090/v1",
-      "api_key": "sk-local",
-      "target_model": "openai/cybermodel",
-      "expose_in_dsh": true,
-      "dsh_display_name": "Inkling-2-Mini-abliterated-Mix-12G (:8090)",
-      "sensitive_safe": true,
-      "supports_vision": true
-    },
     "cyber-tiel": {
       "enabled": true,
       "label": "Cyber-Model (Security Specialist)",
@@ -287,19 +258,20 @@
       "target_model": "openai/dark-frost-35b-ud-iq4-xs-00001-of-00002",
       "supports_vision": true
     },
-    "qwen3-5-9b-ud-q4-k-xl": {
+    "ternary-bonsai-2-5-27b": {
       "enabled": true,
-      "label": "Qwen3.5-9B-UD-Q4_K_XL",
+      "label": "Ternary-Bonsai-2.5-27B (PQ2_0 + MTP)",
       "type": "local_llama",
-      "alias": "qwen3-5-9b-ud-q4-k-xl",
+      "alias": "ternary-bonsai-2-5-27b",
       "aliases": [
-        "qwen3-5-9b-ud-q4-k-xl"
+        "ternary-bonsai-2-5-27b",
+        "bonsai-2.5-27b"
       ],
-      "port": 8096,
-      "api_base": "http://host.docker.internal:8096/v1",
+      "port": 8097,
+      "api_base": "http://host.docker.internal:8097/v1",
       "api_key": "sk-local",
-      "target_model": "openai/qwen3-5-9b-ud-q4-k-xl",
-      "supports_vision": false
+      "target_model": "openai/ternary-bonsai-2-5-27b",
+      "supports_vision": true
     }
   },
   "mcp_servers": {
@@ -323,18 +295,18 @@
       },
       "disabled_tools": []
     },
-    "rea": {
+    "zword": {
       "enabled": true,
-      "label": "REA MCP (Reverse Engineering 139 Tools)",
-      "service": "rea-mcp",
+      "label": "Zword v0.2.4 MCP (Native Rust Reverse Engineering & Decompiler)",
+      "service": "zword-mcp",
       "port": 8007,
-      "internal_url": "http://rea-mcp:8007/mcp",
+      "internal_url": "http://zword-mcp:8007/mcp",
       "host_url": "http://localhost:8007/mcp",
       "timeout_ms": 300000,
       "tool_rag": true,
       "search_limit": 15,
       "repeat_limit": 3,
-      "max_output_bytes": 20000,
+      "max_output_bytes": 40000,
       "disabled_tools": []
     },
     "cve": {
@@ -525,10 +497,10 @@
       "env": {},
       "headers": {}
     },
-    "rea": {
+    "zword": {
       "enabled": true,
       "transport": "http",
-      "url": "http://rea-mcp:8007/mcp",
+      "url": "http://zword-mcp:8007/mcp",
       "command": "",
       "args": [],
       "env": {},

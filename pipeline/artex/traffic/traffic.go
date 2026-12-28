@@ -31,6 +31,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/security/policy"
 	"github.com/Autumn-27/artex/toon"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -66,6 +67,11 @@ CREATE TABLE IF NOT EXISTS exchange_bodies (
   resp_head TEXT NOT NULL DEFAULT '',
   resp_body BLOB,
   resp_blob TEXT
+);
+
+CREATE TABLE IF NOT EXISTS exchange_waf (
+  exchange_id TEXT PRIMARY KEY,
+  assessment  TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS blob_refs (
@@ -171,6 +177,45 @@ type Traffic struct {
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
 	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
 	upstream atomic.Pointer[url.URL]
+	// egress holds the current outbound allowlist policy (mode + matcher).
+	egress atomic.Pointer[egressPolicy]
+	// onEgressBlock is called for every refused request so the caller can record
+	// it as a policy decision. Nil is fine (tests, capture-only setups).
+	onEgressBlock atomic.Pointer[func(host, method, url string)]
+}
+
+type egressPolicy struct {
+	mode    string
+	allow   string
+	matcher *egressMatcher
+}
+
+// SetEgressPolicy installs the outbound policy. mode is EgressOff or
+// EgressEnforce; allow is a comma/newline separated list of hosts, suffixes,
+// CIDRs or "*".
+func (t *Traffic) SetEgressPolicy(mode string, allow string) {
+	if mode == "" {
+		mode = EgressOff
+	}
+	t.egress.Store(&egressPolicy{mode: mode, allow: allow, matcher: parseEgressAllow([]string{allow})})
+}
+
+// EgressPolicy returns the current mode and allowlist (for the UI).
+func (t *Traffic) EgressPolicy() (string, string) {
+	p := t.egress.Load()
+	if p == nil {
+		return EgressOff, ""
+	}
+	return p.mode, p.allow
+}
+
+// OnEgressBlock installs the callback invoked when a request is refused.
+func (t *Traffic) OnEgressBlock(fn func(host, method, url string)) {
+	if fn == nil {
+		t.onEgressBlock.Store(nil)
+		return
+	}
+	t.onEgressBlock.Store(&fn)
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -390,6 +435,33 @@ type sink struct {
 	t *Traffic
 }
 
+// Request enforces the outbound allowlist before any connection is attempted.
+// Setting f.Response here short-circuits the upstream dial inside go-mitmproxy.
+func (s *sink) Request(f *mproxy.Flow) {
+	if f == nil || f.Request == nil || f.Request.URL == nil {
+		return
+	}
+	pol := s.t.egress.Load()
+	if pol == nil || pol.mode != EgressEnforce {
+		return
+	}
+	host := f.Request.URL.Hostname()
+	if host == "" {
+		host = f.Request.URL.Host
+	}
+	if pol.matcher.Allowed(host) {
+		return
+	}
+	f.Response = &mproxy.Response{
+		StatusCode: 403,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       []byte(egressBlockBody(host)),
+	}
+	if fn := s.t.onEgressBlock.Load(); fn != nil {
+		(*fn)(host, f.Request.Method, f.Request.URL.String())
+	}
+}
+
 func (s *sink) Response(f *mproxy.Flow) {
 	if f.Request == nil || f.Response == nil {
 		return
@@ -450,6 +522,16 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	url := f.Request.URL.String()
 	reqHead := fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
 	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
+	var wafJSON []byte
+	if assessment, detected := policy.AssessWAF(policy.WAFObservation{
+		StatusCode: f.Response.StatusCode,
+		Header:     f.Response.Header,
+		Body:       f.Response.Body,
+	}); detected {
+		if b, marshalErr := json.Marshal(assessment); marshalErr == nil {
+			wafJSON = b
+		}
+	}
 	// Bodies are spilled before the transaction opens: blob writes are filesystem
 	// work and must not sit inside the SQLite write lock.
 	reqB := t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"))
@@ -483,6 +565,16 @@ VALUES(?,?,?,?,?,?,?)`,
 		id, reqHead, reqB.inline, nullIfEmpty(reqB.hash), respHead, respB.inline, nullIfEmpty(respB.hash)); err != nil {
 		log.Printf("[traffic] failed to record %s (writing body): %v", url, err)
 		return
+	}
+	if _, err := tx.Exec(`DELETE FROM exchange_waf WHERE exchange_id=?`, id); err != nil {
+		log.Printf("[traffic] failed to record %s (clearing WAF assessment): %v", url, err)
+		return
+	}
+	if len(wafJSON) > 0 {
+		if _, err := tx.Exec(`INSERT INTO exchange_waf(exchange_id,assessment) VALUES(?,?)`, id, string(wafJSON)); err != nil {
+			log.Printf("[traffic] failed to record %s (writing WAF assessment): %v", url, err)
+			return
+		}
 	}
 
 	for _, h := range []string{reqB.hash, respB.hash} {
@@ -751,16 +843,44 @@ func (t *Traffic) BlobRange(hash string, offset, length int64) (data []byte, tot
 
 // ExchangeMeta is one row of the index (returned by Search).
 type ExchangeMeta struct {
-	ID          string `json:"id"`
-	TS          int64  `json:"ts"`
-	Host        string `json:"host"`
-	Method      string `json:"method"`
-	URLTemplate string `json:"url_template"`
-	URL         string `json:"url"`
-	Status      int    `json:"status"`
-	ContentType string `json:"content_type"`
-	RespLen     int    `json:"resp_len"`
-	Path        string `json:"path"`
+	ID          string                `json:"id"`
+	TS          int64                 `json:"ts"`
+	Host        string                `json:"host"`
+	Method      string                `json:"method"`
+	URLTemplate string                `json:"url_template"`
+	URL         string                `json:"url"`
+	Status      int                   `json:"status"`
+	ContentType string                `json:"content_type"`
+	RespLen     int                   `json:"resp_len"`
+	Path        string                `json:"path"`
+	WAF         *policy.WAFAssessment `json:"waf,omitempty"`
+}
+
+const exchangeMetaSelect = `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,
+	(SELECT assessment FROM exchange_waf WHERE exchange_id=exchanges.id)
+FROM exchanges`
+
+type exchangeMetaScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanExchangeMeta(scanner exchangeMetaScanner) (ExchangeMeta, error) {
+	var m ExchangeMeta
+	var wafJSON sql.NullString
+	if err := scanner.Scan(
+		&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL,
+		&m.Status, &m.ContentType, &m.RespLen, &m.Path, &wafJSON,
+	); err != nil {
+		return ExchangeMeta{}, err
+	}
+	if wafJSON.Valid {
+		var assessment policy.WAFAssessment
+		if err := json.Unmarshal([]byte(wafJSON.String), &assessment); err != nil {
+			return ExchangeMeta{}, fmt.Errorf("decode WAF assessment for exchange %q: %w", m.ID, err)
+		}
+		m.WAF = &assessment
+	}
+	return m, nil
 }
 
 // Search returns paged exchange metadata (never bodies).
@@ -768,7 +888,7 @@ func (t *Traffic) Search(host string, page, size int) ([]ExchangeMeta, error) {
 	if size <= 0 || size > 500 {
 		size = 100
 	}
-	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges`
+	q := exchangeMetaSelect
 	args := []any{}
 	if host != "" {
 		q += ` WHERE host=?`
@@ -783,8 +903,8 @@ func (t *Traffic) Search(host string, page, size int) ([]ExchangeMeta, error) {
 	defer rows.Close()
 	var out []ExchangeMeta
 	for rows.Next() {
-		var m ExchangeMeta
-		if err := rows.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path); err != nil {
+		m, err := scanExchangeMeta(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -926,7 +1046,7 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 	}
 	// id embeds capture timestamp + sequence, so a trailing id DESC makes the order
 	// total and pagination stable even when the sort column has many ties.
-	sel := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges` +
+	sel := exchangeMetaSelect +
 		where + ` ORDER BY ` + col + ` ` + dir + `, id DESC LIMIT ? OFFSET ?`
 	qargs := append(append([]any{}, args...), size, page*size)
 	rs, err := t.db.Query(sel, qargs...)
@@ -935,8 +1055,8 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 	}
 	defer rs.Close()
 	for rs.Next() {
-		var m ExchangeMeta
-		if err := rs.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path); err != nil {
+		m, err := scanExchangeMeta(rs)
+		if err != nil {
 			return nil, 0, err
 		}
 		rows = append(rows, m)
@@ -1189,6 +1309,9 @@ func (t *Traffic) deleteWhere(tx *sql.Tx, where string, args ...any) (int64, err
 	}
 	if _, err := tx.Exec(`DELETE FROM exchange_bodies WHERE id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
 		return 0, fmt.Errorf("delete bodies: %w", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM exchange_waf WHERE exchange_id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
+		return 0, fmt.Errorf("delete WAF assessments: %w", err)
 	}
 	if _, err := tx.Exec(`DELETE FROM blob_refs WHERE exchange_id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
 		return 0, fmt.Errorf("delete blob references: %w", err)
@@ -1905,7 +2028,7 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 	if page < 0 {
 		page = 0
 	}
-	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges WHERE 1=1`
+	q := exchangeMetaSelect + ` WHERE 1=1`
 	args := []any{}
 	if host != "" {
 		hostName, port, err := normalizeSearchHost(host)
@@ -1951,8 +2074,8 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 	defer rows.Close()
 	var out []ExchangeMeta
 	for rows.Next() {
-		var m ExchangeMeta
-		if err := rows.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path); err != nil {
+		m, err := scanExchangeMeta(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, m)

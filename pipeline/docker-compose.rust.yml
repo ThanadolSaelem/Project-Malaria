@@ -84,7 +84,7 @@ services:
     depends_on: !override
       - litellm
       - hexstrike-mcp
-      - rea-mcp
+      - zword-mcp
       - mcp-hub
       - cve-mcp
       - artex

@@ -43,7 +43,9 @@ RUN ARTEX_SKIP_FRONTEND=1 \
     ARTEX_BUILD_VERSION="${ARTEX_VERSION}" \
     bash ./build.sh --target "${TARGETOS:-linux}/${TARGETARCH:-amd64}" && \
     CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" \
-    go build -trimpath -ldflags="-s -w" -o /out/malaria-verify ./cmd/malaria-verify
+    go build -trimpath -ldflags="-s -w" -o /out/malaria-verify ./cmd/malaria-verify && \
+    CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" \
+    go build -trimpath -ldflags="-s -w" -o /out/artex-release ./cmd/artex-release
 
 # ------------------------------------------------------- third-party tools ---
 # Web-recon toolbox (drost-community take 1, #100): pinned release binaries, staged
@@ -211,6 +213,7 @@ WORKDIR /app
 # Binary compiled from source in the build stage above.
 COPY --from=build /out/artex /app/artex
 COPY --from=build /out/malaria-verify /usr/local/bin/malaria-verify
+COPY --from=build /out/artex-release /usr/local/bin/artex-release
 # Daemon startup script: relaunches the process after a crash and forwards SIGTERM
 # to artex — docker stop only signals PID 1; without forwarding, artex never receives it,
 # cannot shut down gracefully, and is hard-killed by SIGKILL after 10 seconds.
@@ -219,6 +222,7 @@ COPY scripts/ /app/scripts/
 COPY iast-sdks/ /app/iast-sdks/
 RUN chmod +x /app/artex /app/start.sh /app/scripts/browser_login.mjs /app/scripts/spa_discover.mjs && mkdir -p /app/keys
 COPY skills/ /app/skills/
+COPY detections/ /app/detections/
 # persistence points: data/ (SQLite, task files) and keys/ (jwt.key, via ARTEX_JWT_KEY_DIR)
 VOLUME ["/app/data", "/app/keys"]
 EXPOSE 8787 8788

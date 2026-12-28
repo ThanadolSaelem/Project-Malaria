@@ -193,6 +193,12 @@ const UNIFIED_WORKSPACE_GROUPS: readonly WorkspaceModeGroup[] = [
         subtitle: "Out-of-Scope Domains, IPs & CIDRs",
         url: "/system/intercept/assets",
       },
+      {
+        id: "threat-intel",
+        label: "Threat Intel & Guard",
+        subtitle: "Threat Feeds, Sigma/STIX Rules, Runtime Risk Guard, Audit Chain, Safety Lab & Signed Releases",
+        url: "/system/threat-intel",
+      },
     ],
   },
   {
@@ -252,6 +258,12 @@ const UNIFIED_WORKSPACE_GROUPS: readonly WorkspaceModeGroup[] = [
         label: "Access & Audit",
         subtitle: "Users, RBAC Roles, Permissions & Audit Trail",
         url: "/system/access",
+      },
+      {
+        id: "security-users",
+        label: "Security Users",
+        subtitle: "7-Role Security RBAC Accounts (admin, security_admin, approver, auditor)",
+        url: "/system/users",
       },
       {
         id: "webhooks",

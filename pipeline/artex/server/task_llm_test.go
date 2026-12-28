@@ -541,6 +541,85 @@ func TestTaskLLMStreamDoesNotRetryDeterministicRejection(t *testing.T) {
 	}
 }
 
+type midStreamEOFProvider struct {
+	calls        int
+	failAttempts int
+	partial      []llm.StreamEvent
+	okEvents     []llm.StreamEvent
+}
+
+func (p *midStreamEOFProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		p.calls++
+		if p.calls <= p.failAttempts {
+			for _, ev := range p.partial {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+			yield(llm.StreamEvent{}, errors.New("unexpected EOF"))
+			return
+		}
+		for _, ev := range p.okEvents {
+			if !yield(ev, nil) {
+				return
+			}
+		}
+	}
+}
+
+func (p *midStreamEOFProvider) Complete(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return llm.Message{}, "", llm.Usage{}, errors.New("unused")
+}
+
+// Background worker/planner/goals turns (bufferTurnOnEOF=true) must discard
+// partial reasoning_content or truncated tool_calls JSON on mid-stream
+// unexpected EOF and transparently replay the turn on the same provider without
+// leaking phantom empty tool calls.
+func TestTaskLLMStreamBufferedTurnRetriesMidStreamEOF(t *testing.T) {
+	defer withZeroRetryBackoff()()
+	provider := &midStreamEOFProvider{
+		failAttempts: 2,
+		partial: []llm.StreamEvent{
+			{Type: llm.SEMessageStart},
+			{Type: llm.SEThinkingDelta, Text: "Checking target chat endpoint..."},
+			{Type: llm.SEToolUseStart, ToolName: "Bash", ToolID: "call_1"},
+			{Type: llm.SEToolInputJSON, Text: `{"command":"curl`},
+		},
+		okEvents: []llm.StreamEvent{
+			{Type: llm.SEMessageStart},
+			{Type: llm.SEThinkingDelta, Text: "Recovered reasoning"},
+			{Type: llm.SEToolUseStart, ToolName: "Bash", ToolID: "call_ok"},
+			{Type: llm.SEToolInputJSON, Text: `{"command":"curl -s http://target"}`},
+			{Type: llm.SEMessageStop},
+		},
+	}
+	hooks := taskLLMStreamHooks{
+		bufferTurnOnEOF: true,
+		current: func(ctx context.Context) (taskLLMSelection, error) {
+			return taskLLMSelection{profileID: 22, provider: provider}, nil
+		},
+		exhaust: func(taskLLMSelection, error) (db.TaskLLMTransition, error) {
+			t.Fatal("mid-stream EOF recovered via retry must not exhaust profile")
+			return db.TaskLLMTransition{}, nil
+		},
+	}
+
+	events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "56", llm.CompletionRequest{}, hooks))
+	if err != nil {
+		t.Fatalf("expected mid-stream EOF to recover via buffered turn retry, got %v", err)
+	}
+	if provider.calls != 3 {
+		t.Fatalf("provider calls=%d, want 3 (2 failed partial streams + 1 clean stream)", provider.calls)
+	}
+	if len(events) != len(provider.okEvents) {
+		t.Fatalf("events=%+v, want clean okEvents only (no leaked partial chunks)", events)
+	}
+	if events[2].ToolID != "call_ok" {
+		t.Fatalf("leaked partial tool call from failed attempt: %+v", events)
+	}
+}
+
 func TestEngineReadyForTaskOverride(t *testing.T) {
 	t.Parallel()
 	e := &Engine{}

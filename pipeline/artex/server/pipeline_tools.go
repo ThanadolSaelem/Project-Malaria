@@ -1083,18 +1083,18 @@ func chatOnlyIntentGuard(intent quickscan.ChatScanIntent, activeMode string) str
 			"CRITICAL SAFETY RULES:\n"+
 			"1. Do NOT create any new Mission Task and do NOT call start_target_assessment, spawn_task, or assign_quick_scan_pipeline.\n"+
 			"2. Do NOT run active vulnerability scanning, directory brute-forcing, nuclei, sqlmap, exploitation, or multi-step TodoWrite pentest loops.\n"+
-			"3. Answer the user directly in Thai. You MAY run ONLY the minimal read-only single check they asked for (e.g., `curl -sI` for HTTP headers, `openssl s_client` for TLS cert, `dig` for DNS) or read-only platform lookups for existing tasks/findings/reports.\n"+
+			"3. Answer the user directly in clean Thai (or English when asked). STRICT SCRIPT PURITY: NEVER mix Chinese/Han (CJK) characters, Japanese Kana, or Lao script into your thinking, drafting, syllable counting, or final reply — verify every line before outputting. You ARE FULLY ALLOWED AND ENCOURAGED to call `Skill(name=\"<skill>\")` for ANY available skill (including `thai-clear-technical-writing`, `ncsa-tlp-report`, `thai-cyber-report`, `report-generation`, and all security/methodology skills) — Chat Only mode NEVER blocks reading or applying skills! Whenever the user asks about Thai phrasing, wording, rewriting, polishing, translating, or layout tightening (even for a short sentence, slide, memo, or quick Q&A without building a full report), ALWAYS call `Skill(name=\"thai-clear-technical-writing\")` first and apply its full rules verbatim without reduction. You MAY also run minimal read-only single checks they explicitly asked for (e.g., `curl -sI` for HTTP headers, `openssl s_client` for TLS cert, `dig` for DNS) or read-only platform lookups for existing tasks/findings/reports.\n"+
 			"4. If the user asked to scan while in `chat` (Chat Only) mode, politely remind them that Chat Only mode is locked ON and they can switch to Quick Scan / Deep Scan or type `/scan <target>` (or `/quickscan` / `/deepscan`) to launch a scan.\n"+
 			"5. If the user mentioned a target URL/IP for a quick check or ambiguous question, briefly add one short note at the end that no Mission Task was created and they can say `เริ่มสแกน <target>` or `/scan <target>` when ready to run a full scan.\n\n",
 		intent.Category, intent.Confidence, modelInfo, intent.Reason, modeLabel,
 	)
 }
 
-// maybeAutoOnboardChatTurn deterministically registers targets/assets/tasks for
-// human /chat messages on auto/pentest ONLY when explicit scan/assessment intent
-// is detected by the fail-safe intent gate (and confirmed by the Quick Scan LLM
-// when Quick Scan is active). Conversational messages and quick read-only checks
-// (e.g., checking HTTP headers) NEVER auto-create a Mission Task.
+// maybeAutoOnboardChatTurn deterministically honors the operator's explicit
+// 3-way mode selector (Chat Only | Quick Scan | Deep Scan) and explicit slash
+// commands (/scan, /quickscan, /deepscan, /pentest, /sast). LLM intent
+// auto-detection is intentionally disabled so the model never confuses modes or
+// misinterprets prompts against the user's explicit UI selection.
 func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversation, userMsg string, atts []chatAttachment) string {
 	if s == nil || s.m == nil || s.m.pg == nil || c == nil {
 		return ""
@@ -1114,34 +1114,30 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 	}
 	fallbackTargets := s.extractUnlinkedChatTargets(c.ID, userMsg)
 
-	// LLM Prompt-First Semantic Intent Router (honors explicit /chat model override directly).
-	intent := s.classifyChatScanIntentWithLLM(ctx, userMsg, scNow.ScanEngine, fallbackTargets, wsPath, len(atts) > 0, convProfileID)
-	if !intent.ShouldCreateTask {
-		return chatOnlyIntentGuard(intent, scNow.ScanEngine)
-	}
-
+	// Deterministic mode check ONLY (no LLM auto-detect classifier):
+	// 1. Explicit slash commands (/scan, /quickscan, /deepscan, /pentest, /sast) always run.
+	// 2. Chat Only mode strictly blocks task creation / active scanning.
+	// 3. Quick Scan & Deep Scan modes act directly when a target/workspace/attachment is present.
 	effEngine := strings.ToLower(strings.TrimSpace(scNow.ScanEngine))
-	if intent.OverrideEngine != "" {
-		effEngine = intent.OverrideEngine
+	if hard, decided := quickscan.CheckHardIntentControls(userMsg, scNow.ScanEngine); decided {
+		if !hard.ShouldCreateTask {
+			return chatOnlyIntentGuard(hard, scNow.ScanEngine)
+		}
+		if hard.OverrideEngine != "" {
+			effEngine = hard.OverrideEngine
+		} else if effEngine == "" || effEngine == "chat" {
+			effEngine = "quick"
+		}
 	}
-	if effEngine == "" || effEngine == "chat" {
-		// Explicit /scan while in Chat-Only mode defaults to fast Quick Scan unless /deepscan or /pentest was used.
-		effEngine = "quick"
+	if effEngine == "" {
+		effEngine = "deep"
 	}
 
 	if effEngine == "quick" {
-		// Run the single Quick Scan LLM dispatcher to extract grounded targets/gates/excludes/auth.
-		if len(fallbackTargets) > 0 || wsPath != "" || strings.Contains(strings.ToLower(userMsg), "sast") || strings.Contains(strings.ToLower(userMsg), "quick scan") || intent.OverrideEngine != "" {
+		// Run the single Quick Scan LLM dispatcher to extract grounded targets/gates/excludes/auth
+		// (parameter extraction only — never vetoes the operator's explicit Quick Scan mode).
+		if len(fallbackTargets) > 0 || wsPath != "" || strings.Contains(strings.ToLower(userMsg), "sast") || strings.Contains(strings.ToLower(userMsg), "quick scan") || strings.HasPrefix(strings.TrimSpace(userMsg), "/") {
 			assigned := s.parseQuickScanDirectiveWithLLM(ctx, userMsg, wsPath, fallbackTargets, scNow.ComplianceTemplate, scNow.ScanMode, convProfileID)
-			// Layer 2 LLM fail-safe veto: unless the user typed an explicit /scan slash command,
-			// respect should_start_scan=false from the Quick Scan model and keep the turn in chat.
-			if intent.OverrideEngine == "" && !strings.HasPrefix(strings.TrimSpace(userMsg), "/") && assigned.ShouldStartScan != nil && !*assigned.ShouldStartScan {
-				return chatOnlyIntentGuard(quickscan.ChatScanIntent{
-					ShouldCreateTask: false,
-					Category:         "llm_intent_veto",
-					Reason:           "Quick Scan dispatcher LLM classified this message as chat / quick read-only check",
-				}, effEngine)
-			}
 			if assigned.TargetURL != "" || assigned.SourcePath != "" {
 				// Ensure the task exists cleanly (paused for Deep Scan) before assigning Quick Scan.
 				var tid int64

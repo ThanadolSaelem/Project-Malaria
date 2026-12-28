@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { Loader2Icon, SaveIcon } from "lucide-react";
+import { Loader2Icon, RadarIcon, SaveIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -10,6 +10,8 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
+import { api } from "@/lib/api";
+import type { LocalGateway } from "@/lib/types";
 
 import { type CloudModelInfo, studioApi } from "./types";
 
@@ -32,8 +34,11 @@ export function CloudProviderModal({
   const [apiKeyEnv, setApiKeyEnv] = React.useState("");
   const [apiKey, setApiKey] = React.useState("");
   const [supportsVision, setSupportsVision] = React.useState(false);
+  const [skipSslVerify, setSkipSslVerify] = React.useState(false);
   const [enabled, setEnabled] = React.useState(true);
   const [saving, setSaving] = React.useState(false);
+  const [gateways, setGateways] = React.useState<LocalGateway[]>([]);
+  const [gatewaysLoading, setGatewaysLoading] = React.useState(false);
 
   React.useEffect(() => {
     if (editing) {
@@ -45,6 +50,7 @@ export function CloudProviderModal({
       setApiKeyEnv(editing.api_key_env);
       setApiKey("");
       setSupportsVision(editing.supports_vision);
+      setSkipSslVerify(editing.ssl_verify === false);
       setEnabled(editing.enabled);
     } else {
       setId("");
@@ -55,9 +61,21 @@ export function CloudProviderModal({
       setApiKeyEnv("");
       setApiKey("");
       setSupportsVision(false);
+      setSkipSslVerify(false);
       setEnabled(true);
     }
+    setGateways([]);
   }, [editing, open]);
+
+  React.useEffect(() => {
+    if (!open || editing || gateways.length > 0 || gatewaysLoading) return;
+    setGatewaysLoading(true);
+    api
+      .localGateways()
+      .then(setGateways)
+      .catch(() => setGateways([]))
+      .finally(() => setGatewaysLoading(false));
+  }, [open, editing, gateways.length, gatewaysLoading]);
 
   async function save(e: React.FormEvent) {
     e.preventDefault();
@@ -74,6 +92,7 @@ export function CloudProviderModal({
           api_key_env: apiKeyEnv,
           api_key: apiKey,
           supports_vision: supportsVision,
+          ssl_verify: !skipSslVerify,
           enabled,
         },
       });
@@ -99,6 +118,40 @@ export function CloudProviderModal({
         </DialogHeader>
 
         <form onSubmit={(e) => void save(e)} className="grid gap-3 pt-2">
+          {!editing && (gatewaysLoading || gateways.length > 0) && (
+            <div className="grid gap-1.5 rounded-lg border bg-muted/25 p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 font-medium text-xs">
+                  <RadarIcon className="size-3.5 text-emerald-500" />
+                  Local / LAN Gateways Auto-Discovery
+                </span>
+                {gatewaysLoading && <Loader2Icon className="size-3 animate-spin text-muted-foreground" />}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {gateways.map((g) => (
+                  <Button
+                    key={`${g.id}-${g.base_url}`}
+                    type="button"
+                    size="sm"
+                    variant={g.detected ? "default" : "outline"}
+                    className="h-7 gap-1.5 px-2 text-xs"
+                    title={g.detected ? `Detected (${g.model_count ?? 0} models) · ${g.base_url}` : g.base_url}
+                    onClick={() => {
+                      setApiBase(g.base_url);
+                      setAlias((cur) => cur.trim() || g.id);
+                      setId((cur) => cur.trim() || g.id);
+                      setLabel((cur) => cur.trim() || g.name);
+                      setTargetModel(g.model_hint ? `openai/${g.model_hint}` : "openai/default");
+                    }}
+                  >
+                    {g.name}
+                    {g.detected && <span className="size-1.5 rounded-full bg-emerald-400" />}
+                  </Button>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="grid grid-cols-2 gap-3">
             <div className="grid gap-1.5">
               <Label className="text-xs">Provider ID / Alias</Label>
@@ -164,6 +217,16 @@ export function CloudProviderModal({
           <div className="flex items-center justify-between rounded-lg border p-2.5">
             <span className="text-xs">รองรับภาพ (Vision)</span>
             <Switch checked={supportsVision} onCheckedChange={setSupportsVision} />
+          </div>
+
+          <div className="flex items-center justify-between gap-3 rounded-lg border p-2.5">
+            <div className="grid gap-0.5">
+              <span className="text-xs">ข้ามการตรวจ SSL Certificate (-k)</span>
+              <span className="text-[11px] text-muted-foreground">
+                สำหรับ self-signed HTTPS (ส่งเฉพาะโมเดลนี้ผ่าน hosted_vllm transport โดยไม่ลด TLS ของ provider อื่น)
+              </span>
+            </div>
+            <Switch checked={skipSslVerify} onCheckedChange={setSkipSslVerify} />
           </div>
 
           <div className="flex items-center justify-between rounded-lg border p-2.5">

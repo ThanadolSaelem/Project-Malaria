@@ -2,6 +2,8 @@ package db
 
 import (
 	"database/sql"
+	"fmt"
+	"strings"
 	"time"
 )
 
@@ -61,6 +63,10 @@ type Conversation struct {
 	// TargetGate is the per-conversation opt-in of the approval gate for asset
 	// targets (a chat has no task). false (default) = no gate.
 	TargetGate bool `json:"target_gate"`
+	// ForkedFromConversationID and ForkedAtSeq record branch lineage when this
+	// conversation was forked from an earlier thread.
+	ForkedFromConversationID *int64 `json:"forked_from_conversation_id,omitempty"`
+	ForkedAtSeq              *int64 `json:"forked_at_seq,omitempty"`
 }
 
 // ConversationPatch updates only the fields whose pointers are non-nil.
@@ -70,15 +76,24 @@ type ConversationPatch struct {
 	TargetGate *bool
 }
 
-const convCols = `id, agent_key, title, llm_profile_id, pinned_at, created_at, updated_at, target_gate`
+const convCols = `id, agent_key, title, llm_profile_id, pinned_at, created_at, updated_at, target_gate, forked_from_conversation_id, forked_at_seq`
 
 func scanConv(row interface{ Scan(...any) error }) (Conversation, error) {
 	var c Conversation
 	var pinnedAt sql.NullTime
-	err := row.Scan(&c.ID, &c.AgentKey, &c.Title, &c.LLMProfileID, &pinnedAt, &c.CreatedAt, &c.UpdatedAt, &c.TargetGate)
+	var forkedFrom, forkedAt sql.NullInt64
+	err := row.Scan(&c.ID, &c.AgentKey, &c.Title, &c.LLMProfileID, &pinnedAt, &c.CreatedAt, &c.UpdatedAt, &c.TargetGate, &forkedFrom, &forkedAt)
 	if pinnedAt.Valid {
 		c.Pinned = true
 		c.PinnedAt = &pinnedAt.Time
+	}
+	if forkedFrom.Valid {
+		v := forkedFrom.Int64
+		c.ForkedFromConversationID = &v
+	}
+	if forkedAt.Valid {
+		v := forkedAt.Int64
+		c.ForkedAtSeq = &v
 	}
 	return c, err
 }
@@ -360,4 +375,408 @@ func (d *DB) ConvActivityDetail(convID, id int64) (string, error) {
 		return "", nil
 	}
 	return s.String, err
+}
+
+// ConversationTurnSummary describes one human-initiated turn in a conversation
+// (anchored by the kind='user' row id) for turn-timeline navigation and slicing.
+type ConversationTurnSummary struct {
+	Ordinal   int       `json:"ordinal"`
+	Seq       int64     `json:"seq"`
+	Summary   string    `json:"summary"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// ConversationUserTurns lists all human-initiated turns in ascending order.
+func (d *DB) ConversationUserTurns(convID int64) ([]ConversationTurnSummary, error) {
+	rows, err := d.Query(`SELECT id, COALESCE(summary,''), created_at
+FROM conversation_activities
+WHERE conversation_id=$1 AND kind='user'
+ORDER BY id ASC`, convID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ConversationTurnSummary{}
+	idx := 0
+	for rows.Next() {
+		var t ConversationTurnSummary
+		if err := rows.Scan(&t.Seq, &t.Summary, &t.CreatedAt); err != nil {
+			return nil, err
+		}
+		t.Ordinal = idx
+		idx++
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// ExportConversationActivities loads every activity row of a conversation with
+// its full detail blob in ascending order (for Markdown/JSON export and
+// transcript fallback reconstruction).
+func (d *DB) ExportConversationActivities(convID int64) ([]Activity, error) {
+	rows, err := d.Query(`SELECT id, COALESCE(worker,''), COALESCE(kind,''), COALESCE(tool,''), COALESCE(tool_use_id,''), is_error, COALESCE(summary,''), COALESCE(detail,''), created_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+FROM conversation_activities
+WHERE conversation_id=$1
+ORDER BY id ASC`, convID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Activity{}
+	for rows.Next() {
+		var a Activity
+		if err := rows.Scan(&a.ID, &a.Worker, &a.Kind, &a.Tool, &a.ToolUseID, &a.IsError, &a.Summary, &a.Detail, &a.CreatedAt,
+			&a.InputTokens, &a.OutputTokens, &a.CacheReadTokens, &a.CacheWriteTokens); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// DeleteConversationTurns removes the activity ranges [U_k, U_{k+1}) for each
+// specified kind='user' turn anchor seq in a single transaction. Returns the
+// 0-based turn indices removed, the total turns before deletion, and the
+// surviving activities (with details) so the caller can synchronize the on-disk
+// JSONL transcript.
+func (d *DB) DeleteConversationTurns(convID int64, turnSeqs []int64) ([]int, int, []Activity, error) {
+	if len(turnSeqs) == 0 {
+		return nil, 0, nil, nil
+	}
+	want := make(map[int64]struct{}, len(turnSeqs))
+	for _, s := range turnSeqs {
+		if s > 0 {
+			want[s] = struct{}{}
+		}
+	}
+	if len(want) == 0 {
+		return nil, 0, nil, nil
+	}
+
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.Query(`SELECT id FROM conversation_activities WHERE conversation_id=$1 AND kind='user' ORDER BY id ASC FOR UPDATE`, convID)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	var userSeqs []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, 0, nil, err
+		}
+		userSeqs = append(userSeqs, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, 0, nil, err
+	}
+
+	var deletedIdx []int
+	for i, startSeq := range userSeqs {
+		if _, ok := want[startSeq]; !ok {
+			continue
+		}
+		deletedIdx = append(deletedIdx, i)
+		if i+1 < len(userSeqs) {
+			if _, err := tx.Exec(`DELETE FROM conversation_activities WHERE conversation_id=$1 AND id >= $2 AND id < $3`, convID, startSeq, userSeqs[i+1]); err != nil {
+				return nil, 0, nil, err
+			}
+		} else {
+			if _, err := tx.Exec(`DELETE FROM conversation_activities WHERE conversation_id=$1 AND id >= $2`, convID, startSeq); err != nil {
+				return nil, 0, nil, err
+			}
+		}
+	}
+	if len(deletedIdx) == 0 {
+		return nil, len(userSeqs), nil, tx.Commit()
+	}
+	if _, err := tx.Exec(`UPDATE conversations SET updated_at=now() WHERE id=$1`, convID); err != nil {
+		return nil, 0, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, 0, nil, err
+	}
+	surviving, err := d.ExportConversationActivities(convID)
+	return deletedIdx, len(userSeqs), surviving, err
+}
+
+// TruncateConversationFromTurn deletes all activity rows from the turn
+// containing fromSeq (inclusive of its kind='user' anchor) through the end of
+// the conversation. Returns (keepTurnCount, totalTurnsBefore, removedUserText,
+// survivingActivities, err).
+func (d *DB) TruncateConversationFromTurn(convID int64, fromSeq int64) (int, int, string, []Activity, error) {
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, 0, "", nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.Query(`SELECT id, COALESCE(detail, COALESCE(summary,'')) FROM conversation_activities WHERE conversation_id=$1 AND kind='user' ORDER BY id ASC FOR UPDATE`, convID)
+	if err != nil {
+		return 0, 0, "", nil, err
+	}
+	type uTurn struct {
+		id   int64
+		body string
+	}
+	var turns []uTurn
+	for rows.Next() {
+		var u uTurn
+		if err := rows.Scan(&u.id, &u.body); err != nil {
+			rows.Close()
+			return 0, 0, "", nil, err
+		}
+		turns = append(turns, u)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, 0, "", nil, err
+	}
+	if len(turns) == 0 {
+		return 0, 0, "", nil, fmt.Errorf("conversation has no user turns")
+	}
+
+	// Resolve which turn contains fromSeq (the greatest user turn id <= fromSeq).
+	targetIdx := -1
+	for i, u := range turns {
+		if u.id <= fromSeq {
+			targetIdx = i
+		} else {
+			break
+		}
+	}
+	if targetIdx < 0 {
+		return 0, len(turns), "", nil, fmt.Errorf("turn not found for seq %d", fromSeq)
+	}
+
+	anchorSeq := turns[targetIdx].id
+	if _, err := tx.Exec(`DELETE FROM conversation_activities WHERE conversation_id=$1 AND id >= $2`, convID, anchorSeq); err != nil {
+		return 0, len(turns), "", nil, err
+	}
+	if _, err := tx.Exec(`UPDATE conversations SET updated_at=now() WHERE id=$1`, convID); err != nil {
+		return 0, len(turns), "", nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, len(turns), "", nil, err
+	}
+	surviving, err := d.ExportConversationActivities(convID)
+	return targetIdx, len(turns), turns[targetIdx].body, surviving, err
+}
+
+// ForkConversation creates a new conversation branched from srcID, copying
+// activities up through the end of the turn containing upToSeq (or the entire
+// conversation when upToSeq <= 0). Returns (newConv, keepTurnCount, totalTurns,
+// copiedActivities, err).
+func (d *DB) ForkConversation(srcID, upToSeq int64, title string) (*Conversation, int, int, []Activity, error) {
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, 0, 0, nil, err
+	}
+	defer tx.Rollback()
+
+	src, err := scanConv(tx.QueryRow(`SELECT `+convCols+` FROM conversations WHERE id=$1`, srcID))
+	if err == sql.ErrNoRows {
+		return nil, 0, 0, nil, nil
+	}
+	if err != nil {
+		return nil, 0, 0, nil, err
+	}
+
+	rows, err := tx.Query(`SELECT id FROM conversation_activities WHERE conversation_id=$1 AND kind='user' ORDER BY id ASC`, srcID)
+	if err != nil {
+		return nil, 0, 0, nil, err
+	}
+	var userSeqs []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, 0, 0, nil, err
+		}
+		userSeqs = append(userSeqs, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, 0, 0, nil, err
+	}
+
+	totalTurns := len(userSeqs)
+	keepTurns := totalTurns
+	var exclusiveUpperSeq int64 // 0 = copy all rows
+	var forkedAtSeq sql.NullInt64
+
+	if upToSeq > 0 && totalTurns > 0 {
+		// Find the turn containing upToSeq (greatest user seq <= upToSeq) and include
+		// that entire turn (everything strictly before the next user turn).
+		turnIdx := -1
+		for i, u := range userSeqs {
+			if u <= upToSeq {
+				turnIdx = i
+			} else {
+				break
+			}
+		}
+		if turnIdx >= 0 {
+			keepTurns = turnIdx + 1
+			if turnIdx+1 < totalTurns {
+				exclusiveUpperSeq = userSeqs[turnIdx+1]
+			}
+			forkedAtSeq = sql.NullInt64{Int64: upToSeq, Valid: true}
+		}
+	}
+
+	forkTitle := strings.TrimSpace(title)
+	if forkTitle == "" {
+		base := strings.TrimSpace(src.Title)
+		if base == "" {
+			base = "New conversation"
+		}
+		if strings.HasSuffix(base, " (Fork)") {
+			forkTitle = base
+		} else {
+			forkTitle = base + " (Fork)"
+		}
+	}
+
+	// Follow the same child-row -> profile-row locking protocol as CreateConversationGated.
+	dst, err := scanConv(tx.QueryRow(`
+INSERT INTO conversations(agent_key, title, llm_profile_id, target_gate, forked_from_conversation_id, forked_at_seq)
+VALUES ($1, $2, NULL, $3, $4, $5)
+RETURNING `+convCols, src.AgentKey, forkTitle, src.TargetGate, src.ID, forkedAtSeq))
+	if err != nil {
+		return nil, 0, 0, nil, err
+	}
+	if src.LLMProfileID != nil {
+		if err := lockLLMProfileForReference(tx, src.LLMProfileID); err == nil {
+			if updated, uerr := scanConv(tx.QueryRow(`UPDATE conversations SET llm_profile_id=$2 WHERE id=$1 RETURNING `+convCols, dst.ID, src.LLMProfileID)); uerr == nil {
+				dst = updated
+			}
+		}
+	}
+
+	if exclusiveUpperSeq > 0 {
+		_, err = tx.Exec(`
+INSERT INTO conversation_activities(conversation_id, worker, kind, tool, tool_use_id, is_error, summary, detail, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at)
+SELECT $1, worker, kind, tool, tool_use_id, is_error, summary, detail, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at
+FROM conversation_activities
+WHERE conversation_id=$2 AND id < $3
+ORDER BY id ASC`, dst.ID, src.ID, exclusiveUpperSeq)
+	} else {
+		_, err = tx.Exec(`
+INSERT INTO conversation_activities(conversation_id, worker, kind, tool, tool_use_id, is_error, summary, detail, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at)
+SELECT $1, worker, kind, tool, tool_use_id, is_error, summary, detail, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at
+FROM conversation_activities
+WHERE conversation_id=$2
+ORDER BY id ASC`, dst.ID, src.ID)
+	}
+	if err != nil {
+		return nil, 0, 0, nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, 0, 0, nil, err
+	}
+	copied, err := d.ExportConversationActivities(dst.ID)
+	return &dst, keepTurns, totalTurns, copied, err
+}
+
+// ConversationSearchHit is one matched message inside a conversation.
+type ConversationSearchHit struct {
+	Seq       int64     `json:"seq"`
+	Kind      string    `json:"kind"`
+	Snippet   string    `json:"snippet"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// SearchConversationActivities searches the entire conversation (including
+// unloaded earlier pages) across user prompts and assistant replies.
+func (d *DB) SearchConversationActivities(convID int64, query string, limit int) ([]ConversationSearchHit, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return []ConversationSearchHit{}, nil
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 80
+	}
+	// Escape LIKE wildcards so literal %, _, \ search cleanly.
+	escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q)
+	pattern := "%" + escaped + "%"
+	rows, err := d.Query(`SELECT id, COALESCE(kind,''), COALESCE(detail, COALESCE(summary,'')), created_at
+FROM conversation_activities
+WHERE conversation_id=$1
+  AND kind IN ('user', 'result', 'text')
+  AND (COALESCE(detail,'') ILIKE $2 ESCAPE '\' OR COALESCE(summary,'') ILIKE $2 ESCAPE '\')
+ORDER BY id ASC
+LIMIT $3`, convID, pattern, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	lowerQ := strings.ToLower(q)
+	out := []ConversationSearchHit{}
+	for rows.Next() {
+		var h ConversationSearchHit
+		var raw string
+		if err := rows.Scan(&h.Seq, &h.Kind, &raw, &h.CreatedAt); err != nil {
+			return nil, err
+		}
+		h.Snippet = buildSearchSnippet(raw, lowerQ)
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+func buildSearchSnippet(raw, lowerNeedle string) string {
+	// Strip JSON wrapper from user messages with attachments if present.
+	text := strings.TrimSpace(raw)
+	text = strings.ReplaceAll(text, "\r\n", " ")
+	text = strings.ReplaceAll(text, "\n", " ")
+	runes := []rune(text)
+	if len(runes) <= 180 {
+		return text
+	}
+	lowerRunes := []rune(strings.ToLower(text))
+	needleRunes := []rune(lowerNeedle)
+	matchAt := -1
+	if len(needleRunes) > 0 && len(needleRunes) <= len(lowerRunes) {
+		for i := 0; i <= len(lowerRunes)-len(needleRunes); i++ {
+			ok := true
+			for j := range needleRunes {
+				if lowerRunes[i+j] != needleRunes[j] {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				matchAt = i
+				break
+			}
+		}
+	}
+	if matchAt < 0 {
+		return string(runes[:180]) + "…"
+	}
+	start := matchAt - 55
+	if start < 0 {
+		start = 0
+	}
+	end := matchAt + len(needleRunes) + 105
+	if end > len(runes) {
+		end = len(runes)
+	}
+	prefix := ""
+	suffix := ""
+	if start > 0 {
+		prefix = "…"
+	}
+	if end < len(runes) {
+		suffix = "…"
+	}
+	return prefix + string(runes[start:end]) + suffix
 }

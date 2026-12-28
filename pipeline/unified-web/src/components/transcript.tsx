@@ -5,12 +5,21 @@ import {
   CheckIcon,
   ChevronDown,
   ChevronRight,
+  CopyIcon,
   CrosshairIcon,
+  EllipsisVerticalIcon,
+  FileCode2Icon,
   Flag,
+  GitForkIcon,
+  Loader2Icon,
   MessageSquare,
   PaperclipIcon,
+  PencilIcon,
+  RotateCcwIcon,
   ShieldAlertIcon,
   Terminal,
+  Trash2Icon,
+  Undo2Icon,
   UserIcon,
   Wrench,
   XIcon,
@@ -20,9 +29,60 @@ import { api } from "@/lib/api";
 import { Markdown } from "@/components/markdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Textarea } from "@/components/ui/textarea";
 import { ApprovalDetail } from "@/components/approval-records";
+import { cn } from "@/lib/utils";
 import type { Activity, InterceptPending } from "@/lib/types";
+
+export interface TranscriptChatActions {
+  disabled?: boolean;
+  deleteMode?: boolean;
+  selectedTurnSeqs?: ReadonlySet<number>;
+  onToggleTurnSelected?: (turnSeq: number) => void;
+  onStartDeleteMode?: (turnSeq: number) => void;
+  onEditTurn?: (turnSeq: number, nextContent: string) => Promise<boolean | void> | void;
+  onRewindToTurn?: (turnSeq: number) => Promise<void> | void;
+  onRegenerateTurn?: (turnSeq: number) => Promise<void> | void;
+  onForkFromSeq?: (seq: number) => Promise<void> | void;
+}
+
+export interface TranscriptViewPrefs {
+  compactMode?: boolean;
+  expandSignal?: { mode: "expanded" | "collapsed"; rev: number };
+}
+
+function useCopiedFlash(durationMs = 1500): [boolean, () => void] {
+  const [copied, setCopied] = React.useState(false);
+  const timerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  React.useEffect(() => () => clearTimeout(timerRef.current), []);
+  const flash = React.useCallback(() => {
+    setCopied(true);
+    clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => setCopied(false), durationMs);
+  }, [durationMs]);
+  return [copied, flash];
+}
+
+function stripMarkdownForCopy(md: string): string {
+  return md
+    .replace(/```[a-zA-Z0-9_-]*\n([\s\S]*?)```/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/(\*\*|__)(.*?)\1/g, "$2")
+    .replace(/(\*|_)(.*?)\1/g, "$2")
+    .trim();
+}
 
 // ---- per-agent lane color (planner + work#1/#2/#3 …) ---------------------------
 const workerColors = [
@@ -356,13 +416,21 @@ function ToolBlock({
   getDetail,
   showWorker,
   focused = false,
+  expandSignal,
 }: {
   group: Extract<Group, { type: "tool" }>;
   getDetail: (seq: number) => Promise<string>;
   showWorker?: boolean;
   focused?: boolean;
+  expandSignal?: { mode: "expanded" | "collapsed"; rev: number };
 }) {
   const [open, setOpen] = React.useState(focused);
+  const lastExpandRevRef = React.useRef(expandSignal?.rev ?? 0);
+  React.useEffect(() => {
+    if (!expandSignal || expandSignal.rev === lastExpandRevRef.current) return;
+    lastExpandRevRef.current = expandSignal.rev;
+    setOpen(expandSignal.mode === "expanded");
+  }, [expandSignal]);
   const targetRef = React.useRef<HTMLElement>(null);
   const [detail, setDetail] = React.useState<string | null>(null);
   // what we last loaded, keyed by the underlying step seqs. When the tool result
@@ -485,12 +553,20 @@ function MessageBlock({
   group,
   getDetail,
   showWorker,
+  expandSignal,
 }: {
   group: Extract<Group, { type: "msg" }>;
   getDetail: (seq: number) => Promise<string>;
   showWorker?: boolean;
+  expandSignal?: { mode: "expanded" | "collapsed"; rev: number };
 }) {
   const [open, setOpen] = React.useState(false);
+  const lastExpandRevRef = React.useRef(expandSignal?.rev ?? 0);
+  React.useEffect(() => {
+    if (!expandSignal || expandSignal.rev === lastExpandRevRef.current) return;
+    lastExpandRevRef.current = expandSignal.rev;
+    setOpen(expandSignal.mode === "expanded");
+  }, [expandSignal]);
   const [detail, setDetail] = React.useState<string | null>(null);
   // like ToolBlock: keyed by the group's step seqs so streamed steps arriving
   // after an early expand re-fetch instead of being cached out.
@@ -579,12 +655,33 @@ function parseUserBody(body: string): { text: string; attachments: MsgAttachment
   return { text: body, attachments: [] };
 }
 
-function UserRow({ step, intent, getDetail }: { step: Activity; intent?: boolean; getDetail: (seq: number) => Promise<string> }) {
+function UserRow({
+  step,
+  intent,
+  getDetail,
+  chatActions,
+  turnSeq,
+  located,
+}: {
+  step: Activity;
+  intent?: boolean;
+  getDetail: (seq: number) => Promise<string>;
+  chatActions?: TranscriptChatActions;
+  turnSeq?: number;
+  located?: boolean;
+}) {
   const Icon = intent ? CrosshairIcon : UserIcon;
   const [ref, inView] = useInView();
   // Optimistic echoes carry their detail inline; persisted rows lazy-load it on scroll.
   const inline = step.detail && step.detail.length > 0 ? step.detail : null;
   const [full, setFull] = React.useState<string | null>(inline);
+  const [copied, flashCopied] = useCopiedFlash();
+  const [editing, setEditing] = React.useState(false);
+  const [draft, setDraft] = React.useState("");
+  const [submittingEdit, setSubmittingEdit] = React.useState(false);
+  const [menuOpen, setMenuOpen] = React.useState(false);
+  const editTextareaRef = React.useRef<HTMLTextAreaElement>(null);
+
   React.useEffect(() => {
     if (inline) return; // already have the body (optimistic echo)
     if (!inView) return; // fetch the full message only when the bubble nears view
@@ -600,10 +697,61 @@ function UserRow({ step, intent, getDetail }: { step: Activity; intent?: boolean
       live = false;
     };
   }, [inView, step.seq, getDetail, step.summary, inline]);
+
   const { text, attachments } = parseUserBody(full ?? step.summary);
+  const effectiveTurnSeq = turnSeq ?? step.seq;
+  const canAct = Boolean(chatActions && !intent && !chatActions.deleteMode);
+  const actionsDisabled = Boolean(chatActions?.disabled);
+
+  const openEditor = React.useCallback(async () => {
+    let bodyText = text;
+    if (full === null) {
+      try {
+        const d = await getDetail(step.seq);
+        const parsed = parseUserBody(d || step.summary);
+        bodyText = parsed.text;
+        setFull(d || step.summary);
+      } catch {
+        /* fallback to current text */
+      }
+    }
+    setDraft(bodyText);
+    setEditing(true);
+    requestAnimationFrame(() => {
+      editTextareaRef.current?.focus();
+      const len = bodyText.length;
+      editTextareaRef.current?.setSelectionRange(len, len);
+    });
+  }, [text, full, getDetail, step.seq, step.summary]);
+
+  const submitEdit = React.useCallback(async () => {
+    const trimmed = draft.trim();
+    if (!trimmed || !chatActions?.onEditTurn || submittingEdit) return;
+    setSubmittingEdit(true);
+    try {
+      const res = await chatActions.onEditTurn(effectiveTurnSeq, trimmed);
+      if (res !== false) setEditing(false);
+    } finally {
+      setSubmittingEdit(false);
+    }
+  }, [draft, chatActions, effectiveTurnSeq, submittingEdit]);
+
+  const handleCopy = React.useCallback(() => {
+    if (!text) return;
+    void navigator.clipboard?.writeText(text).then(flashCopied);
+  }, [text, flashCopied]);
+
   return (
-    <div ref={ref} className="mt-3 mb-2 flex min-w-0 justify-end gap-2">
-      <div className="flex min-w-0 max-w-[85%] flex-col items-end gap-1.5">
+    <div
+      ref={ref}
+      data-activity-seq={step.seq}
+      data-turn-anchor={effectiveTurnSeq}
+      className={cn(
+        "group/user mt-3 mb-2 flex min-w-0 justify-end gap-2 rounded-lg transition-all duration-500",
+        located && "bg-primary/10 px-2 py-1.5 ring-2 ring-primary/60",
+      )}
+    >
+      <div className={cn("flex min-w-0 flex-col items-end gap-1.5", editing ? "w-full max-w-[90%]" : "max-w-[85%]")}>
         {attachments.length > 0 && (
           <div className="flex min-w-0 max-w-full flex-wrap justify-end gap-1.5">
             {attachments.map((a) => (
@@ -619,12 +767,155 @@ function UserRow({ step, intent, getDetail }: { step: Activity; intent?: boolean
             ))}
           </div>
         )}
-        {text && (
-          <div className="min-w-0 max-w-full whitespace-pre-wrap rounded-lg rounded-tr-sm bg-primary px-3 py-1.5 text-sm text-primary-foreground [overflow-wrap:anywhere]">
-            {text}
+        {editing ? (
+          <div className="w-full rounded-xl border bg-background p-2.5 shadow-sm">
+            <Textarea
+              ref={editTextareaRef}
+              value={draft}
+              disabled={submittingEdit}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setEditing(false);
+                } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  void submitEdit();
+                }
+              }}
+              rows={Math.min(10, Math.max(2, draft.split("\n").length + 1))}
+              className="min-h-14 resize-y text-sm"
+              placeholder="แก้ไขข้อความเพื่อย้อนกลับและส่งใหม่…"
+            />
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] text-muted-foreground">
+                การบันทึกจะย้อนประวัติตั้งแต่รอบนี้เป็นต้นไปแล้วส่งคำถามใหม่ (⌘/Ctrl+Enter)
+              </span>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-7 px-2.5 text-xs"
+                  disabled={submittingEdit}
+                  onClick={() => setEditing(false)}
+                >
+                  ยกเลิก
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-7 gap-1 px-2.5 text-xs"
+                  disabled={submittingEdit || !draft.trim()}
+                  onClick={() => void submitEdit()}
+                >
+                  {submittingEdit && <Loader2Icon className="size-3 animate-spin" />}
+                  บันทึก &amp; ส่งใหม่
+                </Button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          text && (
+            <div className="min-w-0 max-w-full whitespace-pre-wrap rounded-lg rounded-tr-sm bg-primary px-3 py-1.5 text-sm text-primary-foreground [overflow-wrap:anywhere]">
+              {text}
+            </div>
+          )
+        )}
+        {!editing && (
+          <div className="flex items-center gap-1">
+            {canAct && (
+              <div
+                className={cn(
+                  "flex items-center gap-0.5 transition-opacity duration-150",
+                  menuOpen
+                    ? "opacity-100"
+                    : "opacity-0 group-hover/user:opacity-100 focus-within:opacity-100",
+                )}
+              >
+                {text && (
+                  <button
+                    type="button"
+                    onClick={handleCopy}
+                    className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                    title="คัดลอกข้อความ"
+                    aria-label="คัดลอกข้อความ"
+                  >
+                    {copied ? (
+                      <CheckIcon className="size-3 text-emerald-600 dark:text-emerald-400" />
+                    ) : (
+                      <CopyIcon className="size-3" />
+                    )}
+                  </button>
+                )}
+                {chatActions?.onEditTurn && (
+                  <button
+                    type="button"
+                    disabled={actionsDisabled}
+                    onClick={() => void openEditor()}
+                    className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
+                    title="แก้ไขและส่งใหม่ (Edit & Resend)"
+                    aria-label="แก้ไขและส่งใหม่"
+                  >
+                    <PencilIcon className="size-3" />
+                  </button>
+                )}
+                <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
+                  <DropdownMenuTrigger asChild>
+                    <button
+                      type="button"
+                      className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                      title="ตัวเลือกเพิ่มเติม"
+                      aria-label="ตัวเลือกเพิ่มเติม"
+                    >
+                      <EllipsisVerticalIcon className="size-3.5" />
+                    </button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="w-52">
+                    {chatActions?.onEditTurn && (
+                      <DropdownMenuItem disabled={actionsDisabled} onSelect={() => void openEditor()}>
+                        <PencilIcon className="size-3.5" />
+                        แก้ไขและส่งใหม่
+                      </DropdownMenuItem>
+                    )}
+                    {chatActions?.onForkFromSeq && (
+                      <DropdownMenuItem
+                        disabled={actionsDisabled}
+                        onSelect={() => void chatActions.onForkFromSeq?.(step.seq)}
+                      >
+                        <GitForkIcon className="size-3.5" />
+                        Fork แชทจากรอบนี้
+                      </DropdownMenuItem>
+                    )}
+                    {chatActions?.onRewindToTurn && (
+                      <DropdownMenuItem
+                        disabled={actionsDisabled}
+                        onSelect={() => void chatActions.onRewindToTurn?.(effectiveTurnSeq)}
+                      >
+                        <Undo2Icon className="size-3.5" />
+                        ย้อนกลับไปก่อนข้อความนี้
+                      </DropdownMenuItem>
+                    )}
+                    {chatActions?.onStartDeleteMode && (
+                      <>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem
+                          variant="destructive"
+                          disabled={actionsDisabled}
+                          onSelect={() => chatActions.onStartDeleteMode?.(effectiveTurnSeq)}
+                        >
+                          <Trash2Icon className="size-3.5" />
+                          ลบข้อความ (เลือกได้หลายรอบ)
+                        </DropdownMenuItem>
+                      </>
+                    )}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </div>
+            )}
+            <ActivityTime ts={step.ts} />
           </div>
         )}
-        <ActivityTime ts={step.ts} />
       </div>
       <div className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full bg-primary/10">
         <Icon className="size-3.5 text-primary" />
@@ -636,9 +927,27 @@ function UserRow({ step, intent, getDetail }: { step: Activity; intent?: boolean
 // AnswerBlock renders the agent's FINAL answer (kind="result") in full — never
 // collapsed. The summary is a truncated first line, so the full text is pulled
 // from the detail and shown inline.
-function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: (seq: number) => Promise<string> }) {
+function AnswerBlock({
+  step,
+  getDetail,
+  chatActions,
+  turnSeq,
+  isLastAnswer,
+  located,
+}: {
+  step: Activity;
+  getDetail: (seq: number) => Promise<string>;
+  chatActions?: TranscriptChatActions;
+  turnSeq?: number;
+  isLastAnswer?: boolean;
+  located?: boolean;
+}) {
   const [ref, inView] = useInView();
   const [full, setFull] = React.useState<string | null>(null);
+  const [copiedText, flashCopiedText] = useCopiedFlash();
+  const [copiedMd, flashCopiedMd] = useCopiedFlash();
+  const [forkPending, setForkPending] = React.useState(false);
+
   React.useEffect(() => {
     if (!inView) return; // fetch the full answer only when it nears view
     let live = true;
@@ -653,8 +962,39 @@ function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: (seq: num
       live = false;
     };
   }, [inView, step.seq, getDetail, step.summary]);
+
+  const content = full ?? step.summary;
+  const showFooter = Boolean(chatActions && !chatActions.deleteMode);
+  const actionsDisabled = Boolean(chatActions?.disabled);
+
+  const handleCopy = React.useCallback(
+    (mode: "text" | "md") => {
+      if (!content) return;
+      const val = mode === "md" ? content : stripMarkdownForCopy(content);
+      void navigator.clipboard?.writeText(val).then(mode === "md" ? flashCopiedMd : flashCopiedText);
+    },
+    [content, flashCopiedMd, flashCopiedText],
+  );
+
+  const handleFork = React.useCallback(async () => {
+    if (!chatActions?.onForkFromSeq || forkPending || actionsDisabled) return;
+    setForkPending(true);
+    try {
+      await chatActions.onForkFromSeq(step.seq);
+    } finally {
+      setForkPending(false);
+    }
+  }, [chatActions, step.seq, forkPending, actionsDisabled]);
+
   return (
-    <div ref={ref} className="mb-2 mt-1 flex min-w-0 flex-col gap-1">
+    <div
+      ref={ref}
+      data-activity-seq={step.seq}
+      className={cn(
+        "group/ans mb-2 mt-1 flex min-w-0 flex-col gap-1 rounded-lg transition-all duration-500",
+        located && "bg-primary/10 p-1.5 ring-2 ring-primary/60",
+      )}
+    >
       <div
         className={
           "min-w-0 flex-1 break-words rounded-lg bg-muted px-3 py-2 " +
@@ -662,14 +1002,115 @@ function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: (seq: num
         }
       >
         {step.is_error ? (
-          <span className="whitespace-pre-wrap">{full ?? step.summary}</span>
+          <span className="whitespace-pre-wrap">{content}</span>
         ) : (
-          <Markdown text={full ?? step.summary} />
+          <Markdown text={content} />
         )}
       </div>
-      <ActivityTime ts={step.ts} />
+      <div className="flex flex-wrap items-center gap-1 px-0.5">
+        <ActivityTime ts={step.ts} />
+        {showFooter && (
+          <div
+            className={cn(
+              "ml-1 flex items-center gap-0.5 transition-opacity duration-150",
+              isLastAnswer
+                ? "opacity-90 hover:opacity-100"
+                : "opacity-0 group-hover/ans:opacity-100 focus-within:opacity-100",
+            )}
+          >
+            <button
+              type="button"
+              onClick={() => handleCopy("text")}
+              className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              title="คัดลอกข้อความ"
+              aria-label="คัดลอกข้อความ"
+            >
+              {copiedText ? (
+                <CheckIcon className="size-3 text-emerald-600 dark:text-emerald-400" />
+              ) : (
+                <CopyIcon className="size-3" />
+              )}
+              <span className="hidden sm:inline">{copiedText ? "คัดลอกแล้ว" : "Copy"}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleCopy("md")}
+              className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              title="คัดลอกเป็น Markdown"
+              aria-label="คัดลอกเป็น Markdown"
+            >
+              {copiedMd ? (
+                <CheckIcon className="size-3 text-emerald-600 dark:text-emerald-400" />
+              ) : (
+                <FileCode2Icon className="size-3" />
+              )}
+              <span className="hidden sm:inline">{copiedMd ? "Copied MD" : "MD"}</span>
+            </button>
+            {chatActions?.onForkFromSeq && (
+              <button
+                type="button"
+                disabled={actionsDisabled || forkPending}
+                onClick={() => void handleFork()}
+                className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
+                title="Fork แชทต่อจากจุดนี้ (คัดลอกประวัติและบริบทโมเดลถึงรอบนี้)"
+                aria-label="Fork แชทต่อจากจุดนี้"
+              >
+                {forkPending ? <Loader2Icon className="size-3 animate-spin" /> : <GitForkIcon className="size-3" />}
+                <span className="hidden sm:inline">Fork</span>
+              </button>
+            )}
+            {turnSeq != null && chatActions?.onRegenerateTurn && (
+              <button
+                type="button"
+                disabled={actionsDisabled}
+                onClick={() => void chatActions.onRegenerateTurn?.(turnSeq)}
+                className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
+                title="สร้างคำตอบรอบนี้ใหม่ (Regenerate)"
+                aria-label="สร้างคำตอบรอบนี้ใหม่"
+              >
+                <RotateCcwIcon className="size-3" />
+                <span className="hidden sm:inline">Retry</span>
+              </button>
+            )}
+            {turnSeq != null && chatActions?.onStartDeleteMode && (
+              <button
+                type="button"
+                disabled={actionsDisabled}
+                onClick={() => chatActions.onStartDeleteMode?.(turnSeq)}
+                className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive disabled:pointer-events-none disabled:opacity-40"
+                title="ลบรอบสนทนานี้ (เข้าโหมดเลือกหลายรอบ)"
+                aria-label="ลบรอบสนทนานี้"
+              >
+                <Trash2Icon className="size-3" />
+              </button>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
+}
+
+interface TurnBucket {
+  turnSeq: number | null; // null = orphan steps before first user message
+  groups: Group[];
+}
+
+function bucketGroupsByTurn(groups: Group[]): TurnBucket[] {
+  const buckets: TurnBucket[] = [];
+  let cur: TurnBucket | null = null;
+  for (const g of groups) {
+    if (g.type === "user" && !g.intent) {
+      cur = { turnSeq: g.step.seq, groups: [g] };
+      buckets.push(cur);
+    } else if (cur) {
+      cur.groups.push(g);
+    } else {
+      cur = { turnSeq: null, groups: [g] };
+      buckets.push(cur);
+    }
+  }
+  return buckets;
 }
 
 // ExecView renders an agent execution replay (planner / worker / main agent) in
@@ -682,12 +1123,18 @@ function ExecView({
   chat,
   fetchDetail,
   focusedSeq,
+  locatedSeq,
+  chatActions,
+  viewPrefs,
 }: {
   activity: Activity[];
   taskId?: string;
   chat?: boolean;
   fetchDetail?: (seq: number) => Promise<string>;
   focusedSeq?: number;
+  locatedSeq?: number | null;
+  chatActions?: TranscriptChatActions;
+  viewPrefs?: TranscriptViewPrefs;
 }) {
   const showWorker = new Set(activity.map((a) => a.worker)).size > 1;
   // default detail fetcher: the task-scoped activity endpoint. The chat page passes
@@ -696,33 +1143,126 @@ function ExecView({
     (seq: number) => (fetchDetail ? fetchDetail(seq) : api.activityDetail(seq, taskId).then((r) => r.detail ?? "")),
     [fetchDetail, taskId],
   );
+  const groups = React.useMemo(() => groupSteps(activity, !!chat), [activity, chat]);
+  const lastAnswerKey = React.useMemo(() => {
+    for (let i = groups.length - 1; i >= 0; i--) {
+      if (groups[i].type === "answer") return groups[i].key;
+    }
+    return -1;
+  }, [groups]);
+
+  const renderGroup = (g: Group, turnSeq?: number) => {
+    if (g.type === "round") {
+      return (
+        <div key={"r" + g.key} className="my-2 flex items-center gap-2 text-[10px] font-medium text-muted-foreground">
+          <span className="h-px flex-1 bg-border" />
+          {g.label}
+          <span className="h-px flex-1 bg-border" />
+        </div>
+      );
+    }
+    if (g.type === "user") {
+      return (
+        <UserRow
+          key={"u" + g.key}
+          step={g.step}
+          intent={g.intent}
+          getDetail={getDetail}
+          chatActions={chatActions}
+          turnSeq={turnSeq}
+          located={locatedSeq != null && g.step.seq === locatedSeq}
+        />
+      );
+    }
+    if (g.type === "answer") {
+      return (
+        <AnswerBlock
+          key={"a" + g.key}
+          step={g.step}
+          getDetail={getDetail}
+          chatActions={chatActions}
+          turnSeq={turnSeq}
+          isLastAnswer={g.key === lastAnswerKey}
+          located={locatedSeq != null && g.step.seq === locatedSeq}
+        />
+      );
+    }
+    if (g.type === "tool") {
+      return (
+        <ToolBlock
+          key={"t" + g.key}
+          group={g}
+          getDetail={getDetail}
+          showWorker={showWorker}
+          focused={focusedSeq != null && g.use?.seq === focusedSeq}
+          expandSignal={viewPrefs?.expandSignal}
+        />
+      );
+    }
+    if (g.type === "intercept") {
+      return <InterceptCard key={"ic" + g.key} step={g.step} getDetail={getDetail} />;
+    }
+    // Compact mode hides pure thinking blocks cleanly while keeping errors & answers visible.
+    if (viewPrefs?.compactMode && g.steps.every((s) => s.kind === "thinking" && !s.is_error)) {
+      return null;
+    }
+    return (
+      <MessageBlock
+        key={"m" + g.key}
+        group={g}
+        getDetail={getDetail}
+        showWorker={showWorker}
+        expandSignal={viewPrefs?.expandSignal}
+      />
+    );
+  };
+
+  if (!chatActions) {
+    return <div className="flex flex-col">{groups.map((g) => renderGroup(g))}</div>;
+  }
+
+  const buckets = bucketGroupsByTurn(groups);
+  const deleteMode = Boolean(chatActions.deleteMode);
+
   return (
     <div className="flex flex-col">
-      {groupSteps(activity, !!chat).map((g) =>
-        g.type === "round" ? (
-          <div key={"r" + g.key} className="my-2 flex items-center gap-2 text-[10px] font-medium text-muted-foreground">
-            <span className="h-px flex-1 bg-border" />
-            {g.label}
-            <span className="h-px flex-1 bg-border" />
+      {buckets.map((bucket, idx) => {
+        const tSeq = bucket.turnSeq;
+        const selected = tSeq != null && Boolean(chatActions.selectedTurnSeqs?.has(tSeq));
+        return (
+          <div
+            key={tSeq != null ? `turn-${tSeq}` : `orphan-${idx}`}
+            data-turn-bucket={tSeq ?? undefined}
+            className={cn(
+              "relative flex min-w-0 items-start gap-2 rounded-xl transition-colors",
+              deleteMode && tSeq != null && "my-1 px-2 py-1",
+              deleteMode && tSeq != null && (selected ? "bg-destructive/6 ring-1 ring-destructive/40" : "hover:bg-muted/30"),
+            )}
+            onClick={
+              deleteMode && tSeq != null
+                ? (e) => {
+                    if ((e.target as HTMLElement).closest("button, a, input, textarea")) return;
+                    chatActions.onToggleTurnSelected?.(tSeq);
+                  }
+                : undefined
+            }
+          >
+            {deleteMode && tSeq != null && (
+              <div className="pt-4">
+                <Checkbox
+                  checked={selected}
+                  disabled={chatActions.disabled}
+                  onCheckedChange={() => chatActions.onToggleTurnSelected?.(tSeq)}
+                  aria-label={`เลือกรอบสนทนา #${tSeq} เพื่อลบ`}
+                />
+              </div>
+            )}
+            <div className="flex min-w-0 flex-1 flex-col">
+              {bucket.groups.map((g) => renderGroup(g, tSeq ?? undefined))}
+            </div>
           </div>
-        ) : g.type === "user" ? (
-          <UserRow key={"u" + g.key} step={g.step} intent={g.intent} getDetail={getDetail} />
-        ) : g.type === "answer" ? (
-          <AnswerBlock key={"a" + g.key} step={g.step} getDetail={getDetail} />
-        ) : g.type === "tool" ? (
-          <ToolBlock
-            key={"t" + g.key}
-            group={g}
-            getDetail={getDetail}
-            showWorker={showWorker}
-            focused={focusedSeq != null && g.use?.seq === focusedSeq}
-          />
-        ) : g.type === "intercept" ? (
-          <InterceptCard key={"ic" + g.key} step={g.step} getDetail={getDetail} />
-        ) : (
-          <MessageBlock key={"m" + g.key} group={g} getDetail={getDetail} showWorker={showWorker} />
-        ),
-      )}
+        );
+      })}
     </div>
   );
 }
@@ -737,6 +1277,9 @@ export function Transcript({
   chat,
   fetchDetail,
   focusedSeq,
+  locatedSeq,
+  chatActions,
+  viewPrefs,
 }: {
   activity: Activity[];
   live?: boolean;
@@ -744,6 +1287,9 @@ export function Transcript({
   chat?: boolean;
   fetchDetail?: (seq: number) => Promise<string>;
   focusedSeq?: number;
+  locatedSeq?: number | null;
+  chatActions?: TranscriptChatActions;
+  viewPrefs?: TranscriptViewPrefs;
 }) {
   const transcriptRef = React.useRef<HTMLDivElement>(null);
   const [focusPadding, setFocusPadding] = React.useState(0);
@@ -759,7 +1305,16 @@ export function Transcript({
   }, [focusedSeq]);
   return (
     <div ref={transcriptRef} className="flex flex-col gap-1" style={focusPadding ? { paddingBlock: focusPadding } : undefined}>
-      <ExecView activity={activity} taskId={taskId} chat={chat} fetchDetail={fetchDetail} focusedSeq={focusedSeq} />
+      <ExecView
+        activity={activity}
+        taskId={taskId}
+        chat={chat}
+        fetchDetail={fetchDetail}
+        focusedSeq={focusedSeq}
+        locatedSeq={locatedSeq}
+        chatActions={chatActions}
+        viewPrefs={viewPrefs}
+      />
       {live && (
         <div className="flex items-center gap-2 pl-2 pt-1 text-xs text-muted-foreground">
           <span className="flex gap-1">

@@ -162,9 +162,10 @@ func llmProfilePinFrom(ctx context.Context) (int64, bool) {
 }
 
 type taskLLMStreamHooks struct {
-	current    func(context.Context) (taskLLMSelection, error)
-	exhaust    func(taskLLMSelection, error) (db.TaskLLMTransition, error)
-	transition func(taskLLMSelection, db.TaskLLMTransition, error)
+	current         func(context.Context) (taskLLMSelection, error)
+	exhaust         func(taskLLMSelection, error) (db.TaskLLMTransition, error)
+	transition      func(taskLLMSelection, db.TaskLLMTransition, error)
+	bufferTurnOnEOF bool
 }
 
 // current resolves the provider this role runs on, by precedence:
@@ -297,8 +298,14 @@ func parseTaskID(id string) (int64, error) {
 // Complete: how to read the current profile selection, how to mark it quota
 // exhausted, and how to emit a failover transition.
 func (r *taskLLMRuntime) streamHooks() taskLLMStreamHooks {
+	// Background autonomous roles (worker/planner/goals) execute tools only AFTER
+	// the entire turn stream finishes cleanly. Buffering the turn until SEMessageStop
+	// lets mid-stream transport EOF (during reasoning_content or tool_calls JSON)
+	// retry the exact turn in-place with zero side effects or phantom empty tool calls.
+	bufferTurn := r.agentKey == "worker" || r.agentKey == "planner" || r.agentKey == "goals"
 	return taskLLMStreamHooks{
-		current: func(ctx context.Context) (taskLLMSelection, error) { return r.currentFor(ctx) },
+		bufferTurnOnEOF: bufferTurn,
+		current:         func(ctx context.Context) (taskLLMSelection, error) { return r.currentFor(ctx) },
 		exhaust: func(selection taskLLMSelection, cause error) (db.TaskLLMTransition, error) {
 			taskNum, _ := parseTaskID(r.taskID)
 			transition, err := r.s.m.pg.MarkTaskLLMProfileQuotaExhaustedAtRevision(taskNum, selection.profileID, selection.revision, cause.Error())
@@ -349,8 +356,9 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 		// fails as a whole — no partially delivered output — so any transient failure can be retried verbatim.
 		retries, backoffOf := sameProviderRetryPolicy(selection.retry)
 		for attempt := 0; ; attempt++ {
-			msg, sr, usage, callErr = selection.provider.Complete(ctx, req)
-			if callErr != nil && ctx.Err() == nil &&
+			callCtx, providerRetried := agent.TrackProviderStreamRetry(ctx)
+			msg, sr, usage, callErr = selection.provider.Complete(callCtx, req)
+			if callErr != nil && ctx.Err() == nil && !providerRetried.Load() &&
 				attempt < retries && isRetryableStreamError(callErr) {
 				backoff := backoffOf(attempt)
 				log.Printf("[task-llm] task %s non-streaming call failed, retrying on the same provider after %v (%d/%d): %v",
@@ -422,10 +430,18 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 				committed = false
 				pending = nil
 				streamErr = nil
-				for event, err := range selection.provider.Stream(ctx, req) {
+				callCtx, providerRetried := agent.TrackProviderStreamRetry(ctx)
+				for event, err := range selection.provider.Stream(callCtx, req) {
 					if err != nil {
 						streamErr = err
 						break
+					}
+					if hooks.bufferTurnOnEOF {
+						// Hold every event in this background turn until the stream completes
+						// without transport error so mid-stream EOF during reasoning or tool_calls
+						// JSON can be cleanly discarded and retried in-place.
+						pending = append(pending, event)
+						continue
 					}
 					if !committed && !streamEventCommitsOutput(event) {
 						pending = append(pending, event)
@@ -444,11 +460,16 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 						return
 					}
 				}
-				if streamErr != nil && !committed && ctx.Err() == nil &&
+				if streamErr != nil && !committed && !providerRetried.Load() && ctx.Err() == nil &&
 					attempt < retries && isRetryableStreamError(streamErr) {
 					backoff := backoffOf(attempt)
-					log.Printf("[task-llm] task %s pre-commit stream failure, retrying on the same provider after %v (%d/%d): %v",
-						taskID, backoff, attempt+1, retries, streamErr)
+					if hooks.bufferTurnOnEOF && len(pending) > 0 {
+						log.Printf("[task-llm] task %s mid-stream turn failure (%d buffered events discarded), retrying on the same provider after %v (%d/%d): %v",
+							taskID, len(pending), backoff, attempt+1, retries, streamErr)
+					} else {
+						log.Printf("[task-llm] task %s pre-commit stream failure, retrying on the same provider after %v (%d/%d): %v",
+							taskID, backoff, attempt+1, retries, streamErr)
+					}
 					if sleepCtx(ctx, backoff) {
 						break // ctx cancelled during backoff → stop retrying
 					}
@@ -491,9 +512,11 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 			// bundle was still in use. Agent/global fallback errors follow the legacy
 			// behavior and never mutate task failover state.
 			if selection.profileID == 0 || !isQuotaExhaustedError(streamErr) {
-				for _, buffered := range pending {
-					if !yield(buffered, nil) {
-						return
+				if !hooks.bufferTurnOnEOF {
+					for _, buffered := range pending {
+						if !yield(buffered, nil) {
+							return
+						}
 					}
 				}
 				yield(llm.StreamEvent{}, streamErr)

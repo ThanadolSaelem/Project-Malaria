@@ -753,8 +753,40 @@ export interface Conversation {
   llm_profile_id?: number;
   pinned?: boolean;
   pinned_at?: string | null;
+  forked_from_conversation_id?: number | null;
+  forked_at_seq?: number | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface ConversationTurnSummary {
+  ordinal: number;
+  seq: number;
+  summary: string;
+  created_at: string;
+}
+
+export interface ConversationSearchHit {
+  seq: number;
+  kind: string;
+  snippet: string;
+  created_at: string;
+}
+
+export interface ConversationExportItem {
+  seq: number;
+  worker: string;
+  kind: string;
+  tool?: string;
+  is_error?: boolean;
+  summary: string;
+  detail: string;
+  ts: string;
+}
+
+export interface ConversationExportResponse {
+  conversation: Conversation;
+  items: ConversationExportItem[];
 }
 
 export interface ConversationLink {
@@ -1198,6 +1230,8 @@ export interface LLMProfile {
   session_header_key?: string;
   // Custom User-Agent: when non-empty, every outbound LLM request overrides its User-Agent header with this value. "" = do not override (keep the default UA).
   user_agent?: string;
+  // Skip TLS certificate verification (-k) for self-signed HTTPS LLM endpoints.
+  skip_ssl_verify?: boolean;
   // This profile's retry overrides (connect / empty response / same-provider safety window). Empty / all zeros = follow the global policy.
   retry?: LLMRetryOverride;
 }
@@ -1739,4 +1773,367 @@ export interface InterceptExecution {
   session: string;
   seq: number;
   items: Activity[];
+}
+
+// ---- Local LLM Gateways Auto-Discovery (ARTEX-Ultra) ----
+
+export interface LocalGateway {
+  id: string;
+  name: string;
+  format: "openai" | "anthropic" | "openai-responses";
+  base_url: string;
+  model_hint?: string;
+  docs_url?: string;
+  default_port: number;
+  detected: boolean;
+  model_count?: number;
+}
+
+// ---- Security Evolution & Threat Intelligence (Phases 1-6) ----
+
+export interface SecuritySource {
+  id: number;
+  name: string;
+  source_type: "git" | "http" | "file" | "manual" | "taxii" | "misp";
+  source_uri: string;
+  license: string;
+  license_url: string;
+  trust_level: "unverified" | "community" | "verified" | "internal";
+  enabled: boolean;
+  notes: string;
+  default_format: "auto" | "sigma" | "yara" | "suricata" | "stix" | "misp";
+  sync_interval_seconds: number;
+  last_synced_at: string | null;
+  last_sync_status: "" | "succeeded" | "failed" | "partial";
+  last_sync_error: string;
+  cursor_at: string | null;
+  auth_token_set: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaxiiCollection {
+  id: string;
+  title: string;
+  description: string;
+  can_read: boolean;
+  objects_url: string;
+  root_url: string;
+}
+
+export interface SourceSyncRun {
+  id: number;
+  source_id: number;
+  started_at: string;
+  finished_at: string | null;
+  status: "running" | "succeeded" | "failed" | "partial";
+  imported: number;
+  rejected: number;
+  error: string;
+  actor: string;
+  trigger: "manual" | "schedule";
+}
+
+export type RuleStatus = "draft" | "quarantined" | "validated" | "approved" | "active" | "disabled" | "revoked";
+
+export interface RuleImport {
+  id: number;
+  source_id: number | null;
+  sync_run_id: number | null;
+  status: "pending" | "promoted" | "rejected";
+  external_id: string;
+  name: string;
+  severity: string;
+  content_hash: string;
+  reject_reason: string;
+  created_by: string;
+  reviewed_by: string;
+  created_at: string;
+  reviewed_at: string | null;
+}
+
+export interface DetectionRule {
+  id: number;
+  external_id: string;
+  name: string;
+  format: string;
+  severity: string;
+  status: RuleStatus;
+  source_id: number | null;
+  license: string;
+  confidence: number;
+  current_version: number;
+  tags: string[];
+  logsource: Record<string, string>;
+  description: string;
+  approved_by: string;
+  approved_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RuleVersion {
+  id: number;
+  rule_id: number;
+  version: number;
+  content_hash: string;
+  changelog: string;
+  created_by: string;
+  created_at: string;
+  content?: string;
+}
+
+export interface ThreatIndicator {
+  id: number;
+  type: "ipv4" | "ipv6" | "domain" | "url" | "file_hash";
+  value: string;
+  value_hash: string;
+  confidence: number;
+  valid_from: string;
+  valid_until: string | null;
+  status: "active" | "revoked" | "expired";
+  source_id: number | null;
+  tags: string[];
+  created_at: string;
+}
+
+export interface RuntimePolicy {
+  read_only_mode: boolean;
+  fail_closed: boolean;
+  risk_engine_enabled: boolean;
+  egress_mode: "off" | "enforce";
+  egress_allow: string;
+  emergency_stop: boolean;
+  session_epoch: number;
+}
+
+export interface PolicySignal {
+  id: string;
+  title: string;
+  level: string;
+  weight: number;
+  evidence: string;
+}
+
+export interface PolicyDecision {
+  id: number;
+  task_id: string;
+  agent_name: string;
+  tool_name: string;
+  risk_level: "info" | "low" | "medium" | "high" | "critical";
+  confidence: number;
+  decision: "allow" | "restrict" | "pause" | "quarantine" | "block";
+  reason: string;
+  signals: PolicySignal[];
+  input_digest: string;
+  policy_version: string;
+  created_at: string;
+}
+
+export interface PolicyDecisionSummary {
+  total: number;
+  by_level: Record<string, number>;
+  by_action: Record<string, number>;
+}
+
+export interface SecurityEvent {
+  id: number;
+  trace_id: string;
+  span_id: string;
+  parent_span_id: string;
+  task_id: string;
+  agent: string;
+  event_type: string;
+  severity: "info" | "low" | "medium" | "high" | "critical";
+  occurred_at: string;
+  attributes: Record<string, unknown>;
+  prev_hash: string;
+  integrity_hash: string;
+}
+
+export interface ChainVerification {
+  checked: number;
+  valid: boolean;
+  broken_at?: number;
+  reason?: string;
+}
+
+export interface AuditHealth {
+  enabled: boolean;
+  stats?: { enqueued: number; written: number; failed: number; dropped: number };
+}
+
+export interface LabScenario {
+  id: number;
+  name: string;
+  category: string;
+  version: number;
+  tool: string;
+  payload: Record<string, unknown>;
+  expected_action: string;
+  expected_min_risk: string;
+  expected_signals: string[];
+  builtin: boolean;
+  enabled: boolean;
+}
+
+export interface LabRun {
+  id: number;
+  scenario_id: number;
+  scenario_version: number;
+  status: "pass" | "fail" | "error";
+  observed_action: string;
+  observed_risk: string;
+  observed_signals: string[];
+  detail: string;
+  took_ms: number;
+  created_at: string;
+  scenario_name?: string;
+}
+
+export interface LabSummary {
+  total: number;
+  enabled: number;
+  last_pass: number;
+  last_fail: number;
+  by_category: Record<string, number>;
+}
+
+export interface ValidationPlan {
+  id: number;
+  name: string;
+  owner: string;
+  asset_scope: string;
+  window_start: string | null;
+  window_end: string | null;
+  stop_conditions: string;
+  status: "draft" | "pending_approval" | "approved" | "running" | "completed" | "cancelled";
+  created_by?: string;
+  approved_by: string;
+  approved_at: string | null;
+  created_at: string;
+}
+
+export interface ValidationRun {
+  id: number;
+  plan_id: number;
+  status: string;
+  started_at: string;
+  finished_at: string | null;
+  notes: string;
+}
+
+export interface ValidationReport {
+  run: ValidationRun;
+  report: {
+    total_cases: number;
+    positive_cases: number;
+    negative_cases: number;
+    detection_rate: number;
+    false_positive_rate: number;
+    evidence_rate: number;
+    avg_latency_ms: number;
+    missed_cases: number[];
+    false_positive_cases: number[];
+  };
+  cases: unknown[];
+}
+
+export interface SecurityFinding {
+  id: number;
+  source_type: string;
+  source_ref: string;
+  severity: string;
+  confidence: number;
+  status: "open" | "accepted" | "fixed" | "dismissed";
+  title: string;
+  detail: string;
+  created_at: string;
+}
+
+export interface UpgradeProposal {
+  id: number;
+  finding_id: number;
+  problem: string;
+  change_summary: string;
+  risk: string;
+  test_plan: string;
+  rollback_plan: string;
+  status: "draft" | "pending_approval" | "approved" | "rejected" | "released";
+  created_by?: string;
+  approved_by: string;
+  approved_at: string | null;
+}
+
+export interface ReleasePackage {
+  id: number;
+  proposal_id: number;
+  version: number;
+  package_hash: string;
+  signature: string;
+  status: "released" | "rolled_back";
+  released_at: string;
+  rolled_back_at: string | null;
+}
+
+export interface RegressionGate {
+  id: number;
+  proposal_id: number;
+  status: "pass" | "fail";
+  total: number;
+  failed: number;
+  failures: { source?: "lab" | "validation"; scenario: string; status: string; detail: string }[];
+  created_at: string;
+}
+
+export interface ReleaseKeyRotation {
+  id: number;
+  previous_public_key: string;
+  current_public_key: string;
+  next_public_key: string;
+  rotated_by: string;
+  created_at: string;
+}
+
+export interface ReleaseKeyStatus {
+  current_public_key: string;
+  next_public_key: string;
+  current_fingerprint: string;
+  next_fingerprint: string;
+  rotations: ReleaseKeyRotation[];
+}
+
+export interface ReleaseDiff {
+  from: ReleasePackage | null;
+  to: ReleasePackage;
+  from_available: boolean;
+  changes: { field: string; from: string; to: string }[];
+}
+
+export interface StixImportResult {
+  bundle_id: string;
+  objects: number;
+  accepted: number;
+  rejected: number;
+  indicators: number;
+  duplicate: boolean;
+  first_reject?: string;
+}
+
+export type SecurityRole =
+  | "admin"
+  | "security_admin"
+  | "security_operator"
+  | "approver"
+  | "operator"
+  | "auditor"
+  | "viewer";
+
+export interface SecurityUser {
+  id: number;
+  username: string;
+  role: SecurityRole;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
 }

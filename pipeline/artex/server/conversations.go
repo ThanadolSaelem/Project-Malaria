@@ -571,9 +571,14 @@ func (s *Server) runConversationTurnWithUser(ctx context.Context, cancel context
 		webSearch = a.WebSearch
 	}
 	sessionID := s.convBusyKey(c.ID) // "conv-<id>" transcript session
+	defer s.convStream().Publish(c.ID, agent.StreamPreviewEvent{Kind: "clear"})
 	emit := func(rec db.Activity) {
 		if _, err := pg.AppendConvActivity(c.ID, rec); err != nil {
 			log.Printf("[conv %d] append activity failed: %v", c.ID, err)
+			return
+		}
+		if rec.Kind == "thinking" || rec.Kind == "text" || rec.Kind == "tool_use" || rec.Kind == "tool_result" || rec.Kind == "result" {
+			s.convStream().Publish(c.ID, agent.StreamPreviewEvent{Kind: "persisted", Delta: rec.Kind})
 		}
 	}
 	// Approval scope of this turn's tool calls for the target gate (chat and retester).
@@ -582,7 +587,10 @@ func (s *Server) runConversationTurnWithUser(ctx context.Context, cancel context
 	gate := c.TargetGate
 	gctx := intercept.WithTargetScope(ctx, intercept.TargetScope{ConversationID: c.ID, Enabled: func() bool { return gate },
 		WaitBound: intercept.DefaultTargetWaitBound, Interceptor: s.m.interceptor})
-	if rawUserMsg != "" || len(atts) > 0 {
+	gctx = agent.WithStreamPreview(gctx, func(ev agent.StreamPreviewEvent) {
+		s.convStream().Publish(c.ID, ev)
+	})
+	if (rawUserMsg != "" || len(atts) > 0) && c.AgentKey != "chatbot" {
 		s.syncSharedContextFromChat(c.ID)
 		if handoff := s.buildDeepAgentHandoffForChat(c.ID); handoff != "" {
 			msg = handoff + "\n\n" + msg

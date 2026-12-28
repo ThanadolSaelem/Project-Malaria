@@ -213,7 +213,7 @@ func buildSkillGuidance(reg *skill.Registry) string {
 		return skills[i].Name < skills[j].Name
 	})
 	var sb strings.Builder
-	sb.WriteString("\n\n**Available Skills (`Skill` tool)**: when a task involves any domain below, call `Skill(name=\"<name>\")` first to load its step-by-step playbook (and unlock any skill-gated tools) instead of improvising:")
+	sb.WriteString("\n\n**Available Skills (`Skill` tool — usable in ALL modes including Chat Only)**: when a user question, writing/polishing request, or task involves any domain below, call `Skill(name=\"<name>\")` first to load its full playbook verbatim (and unlock any skill-gated tools) instead of improvising. In particular, whenever drafting, revising, polishing, or advising on Thai prose, phrasing, terminology, connectors, or Word/PowerPoint line tightening (even for short questions in Chat Only mode), ALWAYS call `Skill(name=\"thai-clear-technical-writing\")` and follow every rule without omission:")
 	for _, s := range skills {
 		name := s.Name
 		if name == "" && s.Dir != "" {
@@ -223,8 +223,8 @@ func buildSkillGuidance(reg *skill.Registry) string {
 			continue
 		}
 		desc := strings.TrimSpace(strings.ReplaceAll(s.Description, "\n", " "))
-		if len(desc) > 160 {
-			desc = desc[:157] + "..."
+		if runes := []rune(desc); len(runes) > 180 {
+			desc = string(runes[:177]) + "..."
 		}
 		sb.WriteString("\n- `")
 		sb.WriteString(name)
@@ -234,6 +234,10 @@ func buildSkillGuidance(reg *skill.Registry) string {
 			sb.WriteString(desc)
 		}
 	}
+	sb.WriteString("\n\n**Strict Script Purity Rule (Thai / English ONLY — NO CJK or Lao Leakage)**:\n" +
+		"- Whenever communicating, drafting, revising, or writing prose/poetry/reports in Thai (or English), NEVER emit Chinese/Han (CJK) characters, Japanese Kana, or Lao script anywhere in your response OR your internal reasoning/drafting.\n" +
+		"- When counting Thai syllables, checking meter, or polishing Thai wording, ALWAYS count and draft strictly in Thai script — NEVER fall back to Chinese characters or mixed Chinese-Thai shorthand.\n" +
+		"- Before sending your final answer, scan every line and replace any stray CJK, Lao, or unintended foreign characters with proper natural Thai (keeping only intentional English technical terms, proper nouns, or identifiers).")
 	return sb.String()
 }
 
@@ -368,7 +372,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		// (planner, reporter) to keep their PentAGI specialist tool surface lean.
 		if !actool.InteractiveShellDisabled() && agentKey != "planner" && agentKey != "reporter" {
 			if a, err := pg.GetAgentByKey(agentKey); err == nil && a != nil && a.InteractiveShell {
-				out = append(out, actool.ShellSessionTools()...)
+				out = append(out, localizedShellSessionTools()...)
 				for i, t := range out {
 					if t.Name() == "Bash" {
 						out[i] = agent.DecorateTool(t, t.Description()+bashInteractiveShellNote, t.InputSchema())
@@ -379,6 +383,122 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		}
 		return out
 	}
+}
+
+// localizedShellSessionTools wraps norma's interactive PTY shell tools with clean
+// English descriptions, parameter schemas, and error messages so zero Chinese/CJK
+// tokens are ever injected into LLM requests (which otherwise prime Qwen-based
+// models into CJK language leakage during Thai conversations).
+func localizedShellSessionTools() []actool.CoreTool {
+	type toolOverride struct {
+		desc   string
+		schema map[string]any
+	}
+	obj := func(props map[string]any, required ...string) map[string]any {
+		m := map[string]any{"type": "object", "properties": props}
+		if len(required) > 0 {
+			m["required"] = required
+		}
+		return m
+	}
+	strProp := func(d string) map[string]any { return map[string]any{"type": "string", "description": d} }
+	boolProp := func(d string) map[string]any { return map[string]any{"type": "boolean", "description": d} }
+	intProp := func(d string) map[string]any { return map[string]any{"type": "integer", "description": d} }
+	arrStr := func(d string) map[string]any {
+		return map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": d}
+	}
+
+	overrides := map[string]toolOverride{
+		"shell_open": {
+			desc: "Open a persistent PTY interactive session for programs that require interactive TTY input (e.g., msfconsole, interactive ssh, mysql/psql/python REPLs, password prompts, nc sessions) and return session_id. Use Bash for one-shot non-interactive commands. Modes: interactive = block until first prompt/quiet and return startup output; hands-free (default) = return immediately and poll with shell_read; dispatch = return immediately and notify on completion; monitor = return immediately and notify in the background when any watch pattern matches. Optionally set prompt_regex (e.g. 'msf6? >\\s*$') to detect command completion accurately. Always call shell_close when finished.",
+			schema: obj(map[string]any{
+				"command":          strProp("Interactive command to launch, e.g. 'msfconsole -q', 'ssh user@host', or 'python3'"),
+				"mode":             strProp("interactive | hands-free (default) | dispatch | monitor"),
+				"watch":            arrStr("Required for monitor mode: keywords/regex patterns to watch in output (each fires once)"),
+				"prompt_regex":     strProp("Optional regex matching the end of output to detect command completion"),
+				"rows":             intProp("Optional PTY height in rows (default 24)"),
+				"cols":             intProp("Optional PTY width in columns (default 80)"),
+				"quiet_ms":         intProp("Optional quiet duration in milliseconds to consider output complete (default 8000)"),
+				"startup_grace_ms": intProp("Optional startup grace period in milliseconds before quiet detection triggers (default 15000)"),
+			}, "command"),
+		},
+		"shell_send": {
+			desc: "Send input to an interactive PTY session: text, submit, keys, hex, and paste may be combined and are written in that order. When wait=true (default), blocks until completion and returns incremental output.",
+			schema: obj(map[string]any{
+				"session_id":   strProp("Session ID returned by shell_open"),
+				"text":         strProp("Text to type into the session (does not append Enter automatically)"),
+				"submit":       boolProp("Whether to append carriage return (Enter) after text"),
+				"keys":         arrStr("Named keys such as ctrl+c, ctrl+d, tab, enter, esc, up, down, left, right"),
+				"hex":          arrStr("Raw byte values in hex, e.g. ['0x1b','0x5b','0x41']"),
+				"paste":        strProp("Multi-line bracketed paste text (avoids line-by-line execution)"),
+				"wait":         boolProp("Whether to wait synchronously for completion (default true)"),
+				"prompt_regex": strProp("Optional regex overriding the session default completion prompt"),
+				"quiet_ms":     intProp("Optional quiet threshold in milliseconds (default 8000)"),
+				"timeout_ms":   intProp("Optional hard wait timeout in milliseconds (default 120000)"),
+			}, "session_id"),
+		},
+		"shell_read": {
+			desc: "Read output from an interactive PTY session without sending input. view=stream (default) reads incremental raw output (supports cursor continuation and drain=true); view=screen returns a full-screen VT snapshot (useful for vim/htop).",
+			schema: obj(map[string]any{
+				"session_id":   strProp("Session ID"),
+				"view":         strProp("stream (default) | screen"),
+				"since_cursor": intProp("stream mode: byte cursor to read after; omit to continue from the session internal cursor"),
+				"max_lines":    intProp("stream mode: maximum lines to return (default 200)"),
+				"max_bytes":    intProp("stream mode: maximum bytes to return (default 8192)"),
+				"drain":        boolProp("stream mode: true to return all unread raw output since the last read (ignores limits)"),
+			}, "session_id"),
+		},
+		"shell_close": {
+			desc:   "Close an interactive PTY session (terminates the process and releases the PTY).",
+			schema: obj(map[string]any{"session_id": strProp("Session ID")}, "session_id"),
+		},
+		"shell_list": {
+			desc:   "List all active interactive PTY sessions and their current states.",
+			schema: obj(map[string]any{}),
+		},
+	}
+
+	raw := actool.ShellSessionTools()
+	out := make([]actool.CoreTool, 0, len(raw))
+	for _, t := range raw {
+		if ov, ok := overrides[t.Name()]; ok {
+			out = append(out, &englishShellTool{CoreTool: agent.DecorateTool(t, ov.desc, ov.schema)})
+		} else {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+type englishShellTool struct{ actool.CoreTool }
+
+var shellErrReplacer = strings.NewReplacer(
+	"交互式 shell 已被全局停用(AGENT_CORE_DISABLE_INTERACTIVE_SHELL)", "interactive shell is globally disabled (AGENT_CORE_DISABLE_INTERACTIVE_SHELL)",
+	"交互式 shell 需要后台任务管理器(未启用)", "interactive shell requires the background task manager (not enabled)",
+	"command 必填", "command is required",
+	"mode 需为 interactive | hands-free | dispatch | monitor", "mode must be one of: interactive | hands-free | dispatch | monitor",
+	"monitor 模式必须给 watch(要盯的关键词/正则)", "monitor mode requires watch patterns",
+	"watch 正则无效 ", "invalid watch regex ",
+	"prompt_regex 无效: ", "invalid prompt_regex: ",
+	"开启会话失败: ", "failed to open session: ",
+	"会话不存在: ", "session not found: ",
+	"会话已结束(", "session has exited (",
+	")，用 shell_read 读取尾部输出或 shell_close", "); use shell_read to fetch trailing output or shell_close to clean up",
+	"未知按键: ", "unknown key: ",
+	"没有可发送的输入(text/submit/keys/hex/paste 至少给一个)", "no input provided (specify at least one of text, submit, keys, hex, or paste)",
+	"写入失败: ", "write failed: ",
+)
+
+func (e *englishShellTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	res, err := e.CoreTool.Call(ctx, in, tc)
+	if res.IsError && len(res.Content) > 0 {
+		for i := range res.Content {
+			if res.Content[i].Text != "" {
+				res.Content[i].Text = shellErrReplacer.Replace(res.Content[i].Text)
+			}
+		}
+	}
+	return res, err
 }
 
 func contains(ss []string, v string) bool {
