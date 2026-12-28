@@ -98,18 +98,24 @@ if command -v python3 >/dev/null 2>&1 && [ -f "$PIPELINE/control_plane.py" ]; th
   fi
 fi
 
-# ── [2/5] สตาร์ท Model Studio API (:8010) บน Host ก่อนเสมอ ─────────────────
-echo "[2/5] Model Studio API & Control Plane (:8010)…"
+# ── [2/5] สตาร์ท Model Studio API & Computer Use Host Bridge (:8010) ──────────
+echo "[2/5] Model Studio API & Computer Use Host Bridge (:8010)…"
 if [ -f "$PIPELINE/control_plane.py" ] && command -v python3 >/dev/null 2>&1; then
-  if wait_http "http://127.0.0.1:${CONTROL_PORT}/healthz" 1 '^200$'; then
-    echo "      [OK] control_plane.py ทำงานอยู่แล้วบน :${CONTROL_PORT}"
+  # ติดตั้ง/อัปเดต macOS LaunchAgent อัตโนมัติ (รันใต้ launchd เพื่อไม่ผูกสิทธิ์ TCC กับ IDE และเริ่มเองเมื่อบูตเครื่อง)
+  if [ "$(uname -s)" = "Darwin" ] && [ -x "$HERE/install-host-bridge.command" ]; then
+    if ! launchctl print "gui/$(id -u)/com.projectmalaria.control-plane" >/dev/null 2>&1 || ! wait_http "http://127.0.0.1:${CONTROL_PORT}/api/computer-use/host/status" 1 '^200$'; then
+      "$HERE/install-host-bridge.command" --quiet || true
+    fi
+  fi
+  if wait_http "http://127.0.0.1:${CONTROL_PORT}/api/computer-use/host/status" 8 '^200$'; then
+    echo "      [OK] control_plane.py + Computer Use Host Bridge พร้อมใช้งานบน :${CONTROL_PORT} (launchd)"
   else
-    nohup python3 "$PIPELINE/control_plane.py" >> "$HERE/logs/control-plane.log" 2>&1 < /dev/null &
+    nohup python3 "$PIPELINE/control_plane.py" >> "$HOME/Library/Logs/Project-Malaria/control-plane.log" 2>&1 < /dev/null &
     disown 2>/dev/null || true
-    if wait_http "http://127.0.0.1:${CONTROL_PORT}/healthz" 15 '^200$'; then
-      echo "      [OK] control_plane.py พร้อมใช้งานบน :${CONTROL_PORT}"
+    if wait_http "http://127.0.0.1:${CONTROL_PORT}/api/computer-use/host/status" 15 '^200$'; then
+      echo "      [OK] control_plane.py + Computer Use Host Bridge พร้อมใช้งานบน :${CONTROL_PORT}"
     else
-      echo "      [WARN] control_plane.py ยังไม่ตอบบน :${CONTROL_PORT} — เช็ค logs/control-plane.log"
+      echo "      [WARN] control_plane.py ยังไม่ตอบบน :${CONTROL_PORT} — เช็ค ~/Library/Logs/Project-Malaria/control-plane.log"
     fi
   fi
 else

@@ -19,6 +19,9 @@ import type {
   AssetInterceptRuleInput,
   AuditHealth,
   ChainVerification,
+  ComputerUseSessionState,
+  ComputerUseSettings,
+  ComputerUseStatus,
   DetectionRule,
   LabRun,
   LabScenario,
@@ -3100,4 +3103,44 @@ export const api = {
       indicators,
       source_id: sourceId ?? null,
     }),
+
+  // ---- Computer Use (Interactive Sandboxed Browser + Host macOS Desktop Bridge) ----
+  computerUseStatus: () => get<ComputerUseStatus>("/computer-use/status"),
+  updateComputerUseSettings: (patch: Partial<ComputerUseSettings>) =>
+    put<{ ok: boolean; settings: ComputerUseSettings }>("/computer-use/settings", patch),
+  computerUseRequestHostPermission: (kind: "screen" | "input") =>
+    post<{ ok: boolean; permissions?: { screen: boolean | null; input: boolean | null } }>(
+      `/computer-use/host/permissions/${kind}`,
+    ),
+  computerUseSessionState: (sessionKey: string, mode?: "browser" | "host") =>
+    get<ComputerUseSessionState>(
+      `/computer-use/session/${encodeURIComponent(sessionKey)}/state${mode ? `?mode=${mode}` : ""}`,
+    ),
+  computerUseFetchScreenshot: async (
+    sessionKey: string,
+    mode?: "browser" | "host",
+    fresh = false,
+  ): Promise<Blob | null> => {
+    const sp = new URLSearchParams();
+    if (mode) sp.set("mode", mode);
+    if (fresh) sp.set("fresh", "1");
+    const q = sp.toString();
+    const token = getToken();
+    const r = await fetch(
+      artexPath(`/computer-use/session/${encodeURIComponent(sessionKey)}/screenshot${q ? `?${q}` : ""}`),
+      {
+        cache: "no-store",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      },
+    );
+    if (r.status === 204 || !r.ok) return null;
+    return await r.blob();
+  },
+  computerUseInteract: (sessionKey: string, body: Record<string, unknown>) =>
+    post<Record<string, unknown>>(`/computer-use/session/${encodeURIComponent(sessionKey)}/interact`, body),
+  computerUseStop: (sessionKey: string, close = false) =>
+    post<{ ok: boolean; paused: boolean; closed: boolean }>(
+      `/computer-use/session/${encodeURIComponent(sessionKey)}/stop`,
+      { close },
+    ),
 };

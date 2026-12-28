@@ -220,7 +220,7 @@ COPY --from=build /out/artex-release /usr/local/bin/artex-release
 COPY start.sh /app/start.sh
 COPY scripts/ /app/scripts/
 COPY iast-sdks/ /app/iast-sdks/
-RUN chmod +x /app/artex /app/start.sh /app/scripts/browser_login.mjs /app/scripts/spa_discover.mjs && mkdir -p /app/keys
+RUN chmod +x /app/artex /app/start.sh /app/scripts/browser_login.mjs /app/scripts/spa_discover.mjs /app/scripts/computer_use_browser.mjs && mkdir -p /app/keys
 COPY skills/ /app/skills/
 COPY detections/ /app/detections/
 # persistence points: data/ (SQLite, task files) and keys/ (jwt.key, via ARTEX_JWT_KEY_DIR)

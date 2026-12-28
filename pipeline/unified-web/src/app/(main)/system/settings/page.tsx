@@ -16,6 +16,7 @@ import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
 import type { Settings } from "@/lib/types";
+import { ComputerUseSettingsCard } from "@/app/(main)/chat/_components/computer-use-panel";
 
 export default function SystemSettingsPage() {
   const [trafficCapture, setTrafficCapture] = React.useState(false);
@@ -662,6 +663,8 @@ export default function SystemSettingsPage() {
             </div>
           </CardContent>
         </Card>
+
+        <ComputerUseSettingsCard />
 
         <Card className="mb-4 break-inside-avoid md:mb-6">
           <CardHeader>

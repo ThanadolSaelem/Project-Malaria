@@ -2137,3 +2137,63 @@ export interface SecurityUser {
   created_at: string;
   updated_at: string;
 }
+
+// ---- Computer Use (Interactive Sandboxed Browser + Host macOS Bridge) ----
+
+export interface ComputerUseSettings {
+  enabled: boolean;
+  mode: "browser" | "host";
+  approval_policy: "risky" | "always" | "auto";
+  coordinates: "auto" | "pixels" | "grid";
+  host_url: string;
+  allowed_domains: string[];
+  blocked_domains: string[];
+  allowed_apps: string[];
+  blocked_apps: string[];
+}
+
+export interface ComputerUseStatus {
+  settings: ComputerUseSettings;
+  browser: {
+    available: boolean;
+    proxy?: string;
+    viewport?: { width: number; height: number };
+    active_sessions?: number;
+    error?: string;
+  };
+  host: {
+    available: boolean;
+    url?: string;
+    platform?: string;
+    reason?: string;
+    permissions?: { screen: boolean | null; input: boolean | null };
+    display?: { width: number; height: number };
+    front_window?: { app: string; title: string };
+    idle_seconds?: number | null;
+  };
+}
+
+export interface ComputerUseTab {
+  index: number;
+  url: string;
+  title: string;
+  active: boolean;
+}
+
+export interface ComputerUseSessionState {
+  session: string;
+  mode: "browser" | "host";
+  active: boolean;
+  paused: boolean;
+  url?: string;
+  title?: string;
+  viewport?: { width: number; height: number };
+  display?: { width: number; height: number };
+  front_window?: { app: string; title: string };
+  tabs?: ComputerUseTab[];
+  version?: number;
+  frame_version?: number;
+  has_frame?: boolean;
+  last_used_at?: number;
+  error?: string;
+}

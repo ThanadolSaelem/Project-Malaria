@@ -437,6 +437,7 @@ var builtinSkillVisibility = map[string][]string{
 	"cloud-security-audit":         {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
 	"codeaudit":                    {"mainagent", "worker", "auto", "pentest", "retester"},
 	"command-injection-testing":    {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
+	"computer-use":                 {"mainagent", "worker", "auto", "pentest", "retester", "planner", "chatbot"},
 	"container-security-testing":   {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
 	"csrf-testing":                 {"mainagent", "worker", "auto", "pentest", "retester", "planner"},
 	"deserialization-testing":      {"mainagent", "worker", "auto", "pentest", "retester", "planner"},

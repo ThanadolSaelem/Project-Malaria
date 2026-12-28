@@ -139,6 +139,7 @@ func (s *Server) orchestrationTools() []actool.CoreTool {
 		s.toolSearchExploitsAndWeb(),
 		s.toolGetComplianceChecklist(),
 		s.toolUpdateComplianceChecklist(),
+		s.toolComputerUse(),
 	}
 }
 
@@ -645,6 +646,8 @@ func (s *Server) seedOrchestrationTools() {
 			bindings = json.RawMessage(`["reporter"]`)
 		case "start_target_assessment", "sync_scopesentry_assets":
 			bindings = pipelineAgents
+		case "computer_use":
+			bindings = json.RawMessage(`["auto","pentest","mainagent","worker","retester","chatbot"]`)
 		}
 		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings)
 	}
@@ -669,6 +672,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedWorkerReadToolsUnbind()  // list_facts/list_companies/list_worker_traces unbound from worker's defaults (one-time)
 	s.seedWorkerReadbackRebind()   // repairs an old migration's wrong removal: re-binds search_all_worker_traces/get_worker_trace/node_detail back onto worker (one-time)
 	s.seedTaskCredentialBindings() // save/list_task_credential onto worker + pentest (one-time, #3)
+	s.seedComputerUseBindings()    // computer_use onto auto/pentest/mainagent/worker/retester/chatbot (one-time)
 	s.healListTaskCredentialsSchema()
 	s.seedAutoReportFindingBinding()
 	s.unbindGoalMetDefault()

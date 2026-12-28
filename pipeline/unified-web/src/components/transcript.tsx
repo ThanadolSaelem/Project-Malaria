@@ -133,20 +133,27 @@ function useInView(rootMargin = "400px"): [React.RefObject<HTMLDivElement | null
   return [ref, inView];
 }
 
-// A tool group pairs a tool_use with its matching tool_result (by tool_use_id);
-// a run of consecutive conversational steps (text/thinking/result) from the same
-// agent is one "message".
+// A tool group pairs a tool_use with its matching tool_result (by tool_use_id)
+// and any inline intercept_request approvals triggered before execution; a run of
+// consecutive conversational steps (text/thinking/result) from the same agent is
+// one "message".
 type Group =
   | { type: "user"; key: number; step: Activity; intent?: boolean }
   | { type: "answer"; key: number; step: Activity }
   | { type: "round"; key: number; label: string }
-  | { type: "tool"; key: number; worker: string; use?: Activity; result?: Activity }
+  | { type: "tool"; key: number; worker: string; use?: Activity; result?: Activity; intercepts?: Activity[] }
   | { type: "msg"; key: number; worker: string; steps: Activity[] }
   | { type: "intercept"; key: number; step: Activity };
+
+function extractInterceptToolName(step: Activity): string {
+  const m = /tool\s+(\S+)\s+requests/.exec(step.summary);
+  return m ? m[1] : step.tool || "";
+}
 
 function groupSteps(steps: Activity[], chat: boolean): Group[] {
   const out: Group[] = [];
   const byToolId = new Map<string, Extract<Group, { type: "tool" }>>();
+  const toolGroups: Extract<Group, { type: "tool" }>[] = [];
   for (const s of steps) {
     if (s.kind === "usage") continue; // live token-usage marker — not a rendered step
     if (s.kind === "round") {
@@ -154,7 +161,35 @@ function groupSteps(steps: Activity[], chat: boolean): Group[] {
       continue;
     }
     if (s.kind === "intercept_request") {
-      out.push({ type: "intercept", key: s.seq, step: s });
+      // Attach approval card directly to its matching tool_use row so the UI
+      // clearly shows the approval belongs to (and blocks) that exact command.
+      let target = s.tool_use_id ? byToolId.get(s.tool_use_id) : undefined;
+      if (!target) {
+        const reqTool = extractInterceptToolName(s);
+        // 1) Prefer the first unresolved tool call with matching tool (+ worker) that has no approval yet.
+        target = toolGroups.find(
+          (g) =>
+            !g.result &&
+            !(g.intercepts && g.intercepts.length > 0) &&
+            (!reqTool || g.use?.tool === reqTool) &&
+            (!s.worker || !g.worker || g.worker === s.worker),
+        );
+        // 2) Fallback: first unresolved tool call with matching tool (e.g. second approval on same call).
+        if (!target) {
+          target = toolGroups.find(
+            (g) =>
+              !g.result &&
+              (!reqTool || g.use?.tool === reqTool) &&
+              (!s.worker || !g.worker || g.worker === s.worker),
+          );
+        }
+      }
+      if (target) {
+        if (!target.intercepts) target.intercepts = [];
+        target.intercepts.push(s);
+      } else {
+        out.push({ type: "intercept", key: s.seq, step: s });
+      }
       continue;
     }
     if (s.kind === "user" || s.kind === "intent") {
@@ -172,6 +207,7 @@ function groupSteps(steps: Activity[], chat: boolean): Group[] {
     if (s.kind === "tool_use") {
       const g: Extract<Group, { type: "tool" }> = { type: "tool", key: s.seq, worker: s.worker, use: s };
       if (s.tool_use_id) byToolId.set(s.tool_use_id, g);
+      toolGroups.push(g);
       out.push(g);
       continue;
     }
@@ -241,15 +277,21 @@ function toolInputText(tool: string, raw: string): string {
   return raw;
 }
 
+type ApprovalStatus = "pending" | "allowed" | "denied" | "timeout";
+
 // InterceptCard renders an inline intercept_request approval card. The pending_id
 // is extracted from the summary (format: "tool X requests approval (#N)") so buttons are
 // available immediately without waiting for the detail load.
 function InterceptCard({
   step,
   getDetail,
+  nested = false,
+  onStatusChange,
 }: {
   step: Activity;
   getDetail: (seq: number) => Promise<string>;
+  nested?: boolean;
+  onStatusChange?: (seq: number, status: ApprovalStatus) => void;
 }) {
   // extract pending_id from summary: "tool Bash requests approval (#42)"
   const pendingId = React.useMemo(() => {
@@ -269,6 +311,10 @@ function InterceptCard({
   const [pending, setPending] = React.useState<InterceptPending | null>(null);
   const [statusError, setStatusError] = React.useState("");
   const [retry, setRetry] = React.useState(0);
+
+  React.useEffect(() => {
+    onStatusChange?.(step.seq, decided ?? "pending");
+  }, [step.seq, decided, onStatusChange]);
 
   // Load persisted detail JSON + check the real current status from the backend
   // so that a page refresh shows the already-decided state instead of re-offering buttons.
@@ -319,7 +365,17 @@ function InterceptCard({
   const row = pending ? { ...pending, status: decided || pending.status, conv_title: "", conv_agent_key: "", rule_name: "" } : null;
 
   return (
-    <div className="my-2 rounded-lg border border-amber-400/50 bg-amber-50/40 dark:bg-amber-950/15 p-3 text-xs">
+    <div
+      className={cn(
+        "rounded-lg border p-2.5 text-xs",
+        nested ? "ml-6 mt-1 mb-2" : "my-2 p-3",
+        decided === "allowed"
+          ? "border-emerald-400/40 bg-emerald-50/30 dark:bg-emerald-950/10"
+          : decided === "denied"
+            ? "border-red-400/40 bg-red-50/30 dark:bg-red-950/10"
+            : "border-amber-400/50 bg-amber-50/40 dark:bg-amber-950/15",
+      )}
+    >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex items-start gap-2 min-w-0">
           <ShieldAlertIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
@@ -410,21 +466,29 @@ function InterceptCard({
 
 // ToolBlock renders ONE tool call: the command and its result bound into a single
 // row (collapsed shows the command + a status/result preview; expand shows the
-// full input AND output together). Lazy-loads both details on expand.
+// full input AND output together). Any attached approval cards render directly
+// underneath the tool row so users never mistake a pending/queued command for
+// one that already executed.
 function ToolBlock({
   group,
   getDetail,
   showWorker,
   focused = false,
+  queuedAhead = false,
   expandSignal,
 }: {
   group: Extract<Group, { type: "tool" }>;
   getDetail: (seq: number) => Promise<string>;
   showWorker?: boolean;
   focused?: boolean;
+  queuedAhead?: boolean;
   expandSignal?: { mode: "expanded" | "collapsed"; rev: number };
 }) {
   const [open, setOpen] = React.useState(focused);
+  const [approvalMap, setApprovalMap] = React.useState<Record<number, ApprovalStatus>>({});
+  const handleApprovalStatus = React.useCallback((seq: number, status: ApprovalStatus) => {
+    setApprovalMap((prev) => (prev[seq] === status ? prev : { ...prev, [seq]: status }));
+  }, []);
   const lastExpandRevRef = React.useRef(expandSignal?.rev ?? 0);
   React.useEffect(() => {
     if (!expandSignal || expandSignal.rev === lastExpandRevRef.current) return;
@@ -437,21 +501,65 @@ function ToolBlock({
   // arrives after we expanded mid-run (command only), this key changes and the
   // effect below re-fetches — so the output shows up instead of being cached out.
   const loadedKey = React.useRef<string | null>(null);
-  const { use, result } = group;
+  const { use, result, intercepts } = group;
   const toolName = use?.tool || result?.tool || "Tool";
-  const ToolIcon = toolName === "Bash" ? Terminal : Wrench;
-  const running = !result;
+  const hasIntercepts = Boolean(intercepts && intercepts.length > 0);
+  const latestApproval: ApprovalStatus | null = React.useMemo(() => {
+    if (!intercepts || intercepts.length === 0) return null;
+    const statuses = intercepts.map((ic) => approvalMap[ic.seq] ?? "pending");
+    if (statuses.includes("pending")) return "pending";
+    if (statuses.includes("denied")) return "denied";
+    if (statuses.includes("timeout")) return "timeout";
+    return "allowed";
+  }, [intercepts, approvalMap]);
+
+  const waitingApproval = !result && latestApproval === "pending";
+  const deniedBeforeRun = !result && (latestApproval === "denied" || latestApproval === "timeout");
+  const queued = !result && !hasIntercepts && queuedAhead;
+  const running = !result && !waitingApproval && !deniedBeforeRun && !queued;
   const ok = !!result && !result.is_error;
-  const statusTone = running
-    ? "text-muted-foreground"
-    : ok
-      ? "text-emerald-600 dark:text-emerald-400"
-      : "text-red-600 dark:text-red-400";
+  const ToolIcon = waitingApproval ? ShieldAlertIcon : toolName === "Bash" ? Terminal : Wrench;
+  const iconTone = waitingApproval
+    ? "text-amber-500"
+    : deniedBeforeRun
+      ? "text-red-500"
+      : queued
+        ? "text-muted-foreground"
+        : running
+          ? "text-sky-600 dark:text-sky-400"
+          : ok
+            ? "text-emerald-600 dark:text-emerald-400"
+            : "text-red-600 dark:text-red-400";
   const rawCmd =
     use && use.summary.startsWith(toolName) ? use.summary.slice(toolName.length).trimStart() : (use?.summary ?? "");
   const cmd = toolInputText(toolName, rawCmd);
-  // status only — the full result lives behind the expand ([Output]), not previewed inline
-  const statusText = running ? "Running…" : ok ? "✓" : "✕ Failed";
+
+  let statusNode: React.ReactNode;
+  if (waitingApproval) {
+    statusNode = (
+      <span className="ml-auto shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
+        Pending approval
+      </span>
+    );
+  } else if (deniedBeforeRun) {
+    statusNode = (
+      <span className="ml-auto shrink-0 rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-medium text-red-700 dark:bg-red-900/40 dark:text-red-400">
+        {latestApproval === "timeout" ? "Timed out" : "Denied"}
+      </span>
+    );
+  } else if (queued) {
+    statusNode = (
+      <span className="ml-auto shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+        Queued
+      </span>
+    );
+  } else if (running) {
+    statusNode = <span className="ml-auto shrink-0 font-medium text-muted-foreground">Running…</span>;
+  } else if (ok) {
+    statusNode = <span className="ml-auto shrink-0 font-medium text-emerald-600 dark:text-emerald-400">✓</span>;
+  } else {
+    statusNode = <span className="ml-auto shrink-0 font-medium text-red-600 dark:text-red-400">✕ Failed</span>;
+  }
 
   // key over the seqs we'd load; changes when the result (or command) arrives.
   const detailKey = `${use?.seq ?? ""}:${result?.seq ?? ""}`;
@@ -532,12 +640,25 @@ function ToolBlock({
         <span className="mt-0.5 text-muted-foreground">
           {open ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
         </span>
-        <ToolIcon className={"mt-0.5 size-3.5 shrink-0 " + (running ? "text-sky-600 dark:text-sky-400" : statusTone)} />
+        <ToolIcon className={"mt-0.5 size-3.5 shrink-0 " + iconTone} />
         {showWorker && <span className={chip(group.worker)}>{group.worker}</span>}
         <span className="shrink-0 font-medium text-sky-600 dark:text-sky-400">{toolName}</span>
         {cmd && <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{cmd}</span>}
-        <span className={"ml-auto shrink-0 font-medium " + statusTone}>{statusText}</span>
+        {statusNode}
       </button>
+      {intercepts && intercepts.length > 0 && (
+        <div className="flex flex-col">
+          {intercepts.map((ic) => (
+            <InterceptCard
+              key={"ic" + ic.seq}
+              step={ic}
+              getDetail={getDetail}
+              nested
+              onStatusChange={handleApprovalStatus}
+            />
+          ))}
+        </div>
+      )}
       {open && (
         <pre className="ml-7 mb-1 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-2 font-mono text-[11px] leading-relaxed">
           {detail ?? "Loading…"}
@@ -1151,6 +1272,29 @@ function ExecView({
     return -1;
   }, [groups]);
 
+  // Track tool groups that are queued behind an earlier unresolved tool in the
+  // same run (e.g. a 3-tool batch where tool #1 is waiting for human approval
+  // before tools #2 and #3 can even enter preToolUse).
+  const queuedToolKeys = React.useMemo(() => {
+    const set = new Set<number>();
+    let hasUnresolvedAhead = false;
+    for (const g of groups) {
+      if (g.type === "user" || g.type === "round") {
+        hasUnresolvedAhead = false;
+        continue;
+      }
+      if (g.type === "tool") {
+        if (!g.result && !(g.intercepts && g.intercepts.length > 0) && hasUnresolvedAhead) {
+          set.add(g.key);
+        }
+        if (!g.result) {
+          hasUnresolvedAhead = true;
+        }
+      }
+    }
+    return set;
+  }, [groups]);
+
   const renderGroup = (g: Group, turnSeq?: number) => {
     if (g.type === "round") {
       return (
@@ -1195,6 +1339,7 @@ function ExecView({
           getDetail={getDetail}
           showWorker={showWorker}
           focused={focusedSeq != null && g.use?.seq === focusedSeq}
+          queuedAhead={queuedToolKeys.has(g.key)}
           expandSignal={viewPrefs?.expandSignal}
         />
       );

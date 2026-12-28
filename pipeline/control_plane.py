@@ -61,6 +61,7 @@ import skill_crystallizer
 import screenshot_manager
 import pentagi_observability
 import compliance_templates
+import computer_use_host
 _LOCK = threading.Lock()
 
 
@@ -3202,6 +3203,24 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             self.wfile.write(raw_bytes)
             return
 
+        if path == "/api/computer-use/host/status":
+            self._send_json(computer_use_host.host_status())
+            return
+
+        if path == "/api/computer-use/host/screenshot":
+            try:
+                png, _, _ = computer_use_host.capture_screenshot(max_width=1280)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Content-Length", str(len(png)))
+                self.end_headers()
+                self.wfile.write(png)
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, status=500)
+            return
+
         self._send_json({"error": f"Not found: {path}"}, status=404)
 
     def do_POST(self):
@@ -3623,6 +3642,17 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
         if path == "/api/model-studio/web-intel/egress-test":
             res = bugtrace_upgrades.test_egress_proxy(str(body.get("proxy_url") or ""))
             self._send_json(res, status=200)
+            return
+
+        if path == "/api/computer-use/host/permissions":
+            res = computer_use_host.request_permission(str(body.get("kind") or ""))
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/computer-use/host/action":
+            res = computer_use_host.execute_host_actions(body)
+            status = 200 if res.get("ok") else (403 if res.get("blocked") else (409 if res.get("requires_approval") else 400))
+            self._send_json(res, status=status)
             return
 
         if path == "/api/model-studio/web-intel/dedup-mine":

@@ -418,11 +418,30 @@ type bufferedToolCall struct {
 // user_busy), the entire partial buffer is discarded and the exact request is
 // replayed cleanly without ever committing partial text/thinking or dispatching
 // a half-streamed tool call like `Bash {}`.
+// isInternalCompactionRequest detects norma's internal context-compaction
+// summarization calls (which force req.Thinking = "disabled" and pass no tools).
+// Those internal `<analysis>/<summary>` tokens are never persisted as chat text,
+// so streaming them into the user's live preview would leave stale compaction
+// text stuck alongside subsequent turns.
+func isInternalCompactionRequest(req llm.CompletionRequest) bool {
+	return strings.EqualFold(strings.TrimSpace(req.Thinking), "disabled") && len(req.Tools) == 0
+}
+
 func (p *resilientStreamProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	return func(yield func(llm.StreamEvent, error) bool) {
 		markProviderStreamRetryHandled(ctx)
 		ctx, hint := withStreamRetryHint(ctx)
 		preview := streamPreviewFrom(ctx)
+		compactionCall := isInternalCompactionRequest(req)
+		if preview != nil {
+			// Always clear any leftover preview buffer from a previous model call
+			// before streaming a new response.
+			preview(StreamPreviewEvent{Kind: "reset"})
+			if compactionCall {
+				preview(StreamPreviewEvent{Kind: "tool_preparing", Delta: "__compacting__"})
+				defer preview(StreamPreviewEvent{Kind: "reset"})
+			}
+		}
 		maxRetries, backoffOf := p.streamRetryPolicy()
 
 		for attempt := 0; ; attempt++ {
@@ -442,11 +461,11 @@ func (p *resilientStreamProvider) Stream(ctx context.Context, req llm.Completion
 				pending = append(pending, ev)
 				switch ev.Type {
 				case llm.SEThinkingDelta:
-					if preview != nil && ev.Text != "" {
+					if preview != nil && !compactionCall && ev.Text != "" {
 						preview(StreamPreviewEvent{Kind: "thinking", Delta: ev.Text})
 					}
 				case llm.SETextDelta:
-					if preview != nil && ev.Text != "" {
+					if preview != nil && !compactionCall && ev.Text != "" {
 						preview(StreamPreviewEvent{Kind: "text", Delta: ev.Text})
 					}
 				case llm.SEToolUseStart:
@@ -454,7 +473,7 @@ func (p *resilientStreamProvider) Stream(ctx context.Context, req llm.Completion
 						name: ev.ToolName,
 						id:   ev.ToolID,
 					})
-					if preview != nil && ev.ToolName != "" {
+					if preview != nil && !compactionCall && ev.ToolName != "" {
 						preview(StreamPreviewEvent{Kind: "tool_preparing", Delta: ev.ToolName})
 					}
 				case llm.SEToolInputJSON:
@@ -489,7 +508,7 @@ func (p *resilientStreamProvider) Stream(ctx context.Context, req llm.Completion
 				wait := backoffOf(attempt, retryAfter, midStream)
 				log.Printf("[llm-stream] retryable failure on attempt %d/%d (discarded %d buffered events, %d partial tool_calls; backoff %v): %v",
 					attempt+1, maxRetries+1, len(pending), len(toolCalls), wait, streamErr)
-				if preview != nil && midStream {
+				if preview != nil && midStream && !compactionCall {
 					preview(StreamPreviewEvent{Kind: "reset"})
 				}
 				// We are explicitly sleeping `wait` (>= retryAfter) here, so clear
@@ -504,7 +523,7 @@ func (p *resilientStreamProvider) Stream(ctx context.Context, req llm.Completion
 
 			// Retries exhausted or non-retryable error: NEVER flush partial
 			// tool_calls or half-streamed output to the caller.
-			if preview != nil && midStream {
+			if preview != nil && midStream && !compactionCall {
 				preview(StreamPreviewEvent{Kind: "clear"})
 			}
 			yield(llm.StreamEvent{}, streamErr)

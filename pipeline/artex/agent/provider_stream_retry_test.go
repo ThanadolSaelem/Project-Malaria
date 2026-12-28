@@ -533,3 +533,85 @@ func TestResilientStream_DefaultBackoffLadderAndSessionFloor(t *testing.T) {
 		t.Fatalf("Retry-After override backoff=%v, want 6s", got)
 	}
 }
+
+func TestResilientStream_CompactionPreviewIsolatedAndResetBetweenCalls(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Connection", "close")
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "COMPACT_PROMPT") {
+			_, _ = io.WriteString(w, strings.Join([]string{
+				`data: {"id":"c1","choices":[{"index":0,"delta":{"role":"assistant","content":"<analysis>internal summary</analysis>"},"finish_reason":null}]}`,
+				``,
+				`data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+				``,
+				`data: [DONE]`,
+				``,
+				``,
+			}, "\n"))
+			return
+		}
+		_, _ = io.WriteString(w, strings.Join([]string{
+			`data: {"id":"r1","choices":[{"index":0,"delta":{"role":"assistant","content":"Real answer"},"finish_reason":null}]}`,
+			``,
+			`data: {"id":"r1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+			``,
+			`data: [DONE]`,
+			``,
+			``,
+		}, "\n"))
+	}))
+	defer srv.Close()
+
+	cfg := ConfigFrom("openai", "dark-frost", srv.URL, "test-key", "")
+	cfg.Retry.ConnectAttempts = -1
+	prov, err := cfg.NewProvider()
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+
+	var events []StreamPreviewEvent
+	ctx := WithStreamPreview(context.Background(), func(ev StreamPreviewEvent) {
+		events = append(events, ev)
+	})
+
+	// 1) Internal compaction call (Thinking="disabled", Tools=nil): must NOT leak text into preview.
+	for _, serr := range prov.Stream(ctx, llm.CompletionRequest{
+		Thinking: "disabled",
+		Messages: []llm.Message{llm.UserText("COMPACT_PROMPT")},
+	}) {
+		if serr != nil {
+			t.Fatalf("compaction stream error: %v", serr)
+		}
+	}
+	for _, ev := range events {
+		if ev.Kind == "text" {
+			t.Fatalf("compaction leaked internal text into live preview: %+v", events)
+		}
+	}
+	if len(events) < 3 || events[0].Kind != "reset" || events[1].Kind != "tool_preparing" || events[1].Delta != "__compacting__" || events[len(events)-1].Kind != "reset" {
+		t.Fatalf("unexpected compaction preview sequence: %+v", events)
+	}
+
+	// 2) Next normal turn: starts with reset and streams real response text cleanly.
+	events = nil
+	for _, serr := range prov.Stream(ctx, llm.CompletionRequest{
+		Messages: []llm.Message{llm.UserText("hello")},
+	}) {
+		if serr != nil {
+			t.Fatalf("normal stream error: %v", serr)
+		}
+	}
+	if len(events) < 2 || events[0].Kind != "reset" {
+		t.Fatalf("normal turn did not start with reset: %+v", events)
+	}
+	var gotText strings.Builder
+	for _, ev := range events {
+		if ev.Kind == "text" {
+			gotText.WriteString(ev.Delta)
+		}
+	}
+	if gotText.String() != "Real answer" {
+		t.Fatalf("preview text=%q, want %q", gotText.String(), "Real answer")
+	}
+}

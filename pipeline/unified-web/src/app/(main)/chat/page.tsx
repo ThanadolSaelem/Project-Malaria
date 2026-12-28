@@ -20,6 +20,7 @@ import {
   ListChecksIcon,
   Loader2Icon,
   MessageSquareIcon,
+  MonitorIcon,
   MoreHorizontalIcon,
   NetworkIcon,
   PaperclipIcon,
@@ -47,6 +48,7 @@ import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-que
 import { TodoPopover } from "@/components/todo-popover";
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
 import { Transcript, type TranscriptChatActions } from "@/components/transcript";
+import { ComputerUseComposerButton, ComputerUsePanel } from "./_components/computer-use-panel";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -213,6 +215,8 @@ function Composer({
   queuePaused,
   onResumeQueue,
   promptHistory,
+  computerUsePanelOpen,
+  onToggleComputerUsePanel,
 }: {
   value: string;
   onChange: (v: string) => void;
@@ -241,6 +245,8 @@ function Composer({
   queuePaused?: boolean;
   onResumeQueue?: () => void;
   promptHistory?: string[];
+  computerUsePanelOpen?: boolean;
+  onToggleComputerUsePanel?: () => void;
 }) {
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const folderInputRef = React.useRef<HTMLInputElement>(null);
@@ -634,28 +640,40 @@ function Composer({
           ))}
         </div>
       )}
-      <div className="flex flex-wrap items-center gap-1.5">
-        {leftSlot ? <div className="w-full sm:w-auto">{leftSlot}</div> : null}
-        {onPickFiles && (
-          <>
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              className="hidden"
-              onChange={(e) => {
-                // A FileList is live-bound to the input element: snapshot it into an array first, then clear value,
-                // otherwise the async onPickFiles (which may need to create a conversation first in draft mode) resumes with an empty list.
-                const picked = Array.from(e.target.files ?? []);
-                e.target.value = ""; // allow re-picking the same file
-                if (picked.length > 0) onPickFiles(picked);
-              }}
-            />
-            <Button
-              size="icon"
-              variant="ghost"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={disabled || uploading}
+      <div className="rounded-xl border bg-card/60 p-2 shadow-xs transition-shadow focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/40">
+        <MentionTextarea
+          className="max-h-40 min-h-10 w-full resize-none border-0 bg-transparent px-1.5 py-1 text-sm shadow-none focus-visible:ring-0"
+          rows={1}
+          placeholder={placeholder}
+          value={value}
+          disabled={disabled && !canQueueWhileRunning && !(running && allowBtw)}
+          onValueChange={onChange}
+          onKeyDown={onKeyDown}
+        />
+        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 border-t border-border/50 pt-1.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-1">
+            {leftSlot ? <div className="shrink-0">{leftSlot}</div> : null}
+            {onPickFiles && (
+              <>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    // A FileList is live-bound to the input element: snapshot it into an array first, then clear value,
+                    // otherwise the async onPickFiles (which may need to create a conversation first in draft mode) resumes with an empty list.
+                    const picked = Array.from(e.target.files ?? []);
+                    e.target.value = ""; // allow re-picking the same file
+                    if (picked.length > 0) onPickFiles(picked);
+                  }}
+                />
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  className="size-7"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={disabled || uploading}
               title="แนบไฟล์หรือรูปภาพ (Upload files & images — Native Multimodal)"
             >
               {uploading ? <Loader2Icon className="size-4 animate-spin" /> : <PaperclipIcon className="size-4" />}
@@ -683,11 +701,12 @@ function Composer({
             <Button
               size="icon"
               variant="ghost"
+              className="size-7"
               onClick={() => folderInputRef.current?.click()}
               disabled={disabled || uploading}
               title="อัปโหลดทั้งโฟลเดอร์เข้า Shared /workspace"
             >
-              <FolderUpIcon className="size-4" />
+              <FolderUpIcon className="size-3.5" />
             </Button>
           </>
         )}
@@ -703,10 +722,11 @@ function Composer({
               <Button
                 size="icon"
                 variant="ghost"
+                className="size-7"
                 disabled={disabled || uploading}
                 title="เลือกโฟลเดอร์จาก Shared /workspace"
               >
-                <FolderOpenIcon className="size-4" />
+                <FolderOpenIcon className="size-3.5" />
               </Button>
             </PopoverTrigger>
             <PopoverContent align="start" className="w-80 p-2">
@@ -766,7 +786,7 @@ function Composer({
               size="sm"
               variant={scanEngine === "chat" || scanEngine === "quick" || complianceTemplate !== "adaptive_hunter" || scanMode !== "full" || bundleId > 0 ? "secondary" : "outline"}
               disabled={disabled}
-              className="h-9 shrink-0 gap-1.5 px-2.5 text-xs"
+              className="h-7 shrink-0 gap-1.5 px-2 text-[11px]"
               title="Chat Mode / Scan Engine (Chat Only · Quick Scan · Deep Scan), Assessment Template & Context Bundle"
             >
               {scanEngine === "chat" ? (
@@ -781,10 +801,9 @@ function Composer({
               <span className="hidden max-w-[185px] truncate sm:inline">
                 {scanEngine === "chat"
                   ? "Chat Only · ไม่สร้าง Task"
-                  : `${scanEngine === "quick" ? "Quick Scan" : "Deep Scan"} · ${
-                      complianceTemplates.find((t) => t.id === complianceTemplate)?.name ||
-                      (complianceTemplate === "adaptive_hunter" ? "Adaptive Hunter" : complianceTemplate)
-                    }`}
+                  : `${scanEngine === "quick" ? "Quick Scan" : "Deep Scan"} · ${complianceTemplates.find((t) => t.id === complianceTemplate)?.name ||
+                  (complianceTemplate === "adaptive_hunter" ? "Adaptive Hunter" : complianceTemplate)
+                  }`}
               </span>
               <SlidersHorizontalIcon className="size-3 opacity-60" />
             </Button>
@@ -823,7 +842,7 @@ function Composer({
                       void api
                         .setSharedContext({ scan_engine: opt.id, source: "chat_policy" })
                         .then(() => toast.success(`สลับเป็นโหมด ${opt.label} แล้ว`))
-                        .catch(() => {});
+                        .catch(() => { });
                     }}
                     className={cn(
                       "rounded-md px-2 py-1.5 text-left transition-colors",
@@ -865,7 +884,7 @@ function Composer({
                         type="button"
                         onClick={() => {
                           setQuickGates([]);
-                          void api.setSharedContext({ scan_engine: "quick", quick_gates: [], source: "quick_gates_policy" }).catch(() => {});
+                          void api.setSharedContext({ scan_engine: "quick", quick_gates: [], source: "quick_gates_policy" }).catch(() => { });
                         }}
                         className="text-primary hover:underline"
                       >
@@ -892,7 +911,7 @@ function Composer({
                             setQuickGates(next);
                             void api
                               .setSharedContext({ scan_engine: "quick", quick_gates: next, source: "quick_gates_policy" })
-                              .catch(() => {});
+                              .catch(() => { });
                           }}
                           className={cn(
                             "rounded border px-1.5 py-0.5 text-[10px] transition-colors",
@@ -1120,61 +1139,61 @@ function Composer({
             </div>
           </PopoverContent>
         </Popover>
-        <MentionTextarea
-          className="max-h-40 min-h-10 min-w-0 flex-1 resize-none"
-          rows={1}
-          placeholder={placeholder}
-          value={value}
-          disabled={disabled && !canQueueWhileRunning && !(running && allowBtw)}
-          onValueChange={onChange}
-          onKeyDown={onKeyDown}
+        <ComputerUseComposerButton
+          panelOpen={computerUsePanelOpen}
+          onTogglePanel={onToggleComputerUsePanel}
         />
-        {running && allowBtw && isBtwCommand(value) ? (
-          <Button size="icon" onClick={onSend} aria-label="Send side question" title="Send side question">
-            <ArrowUpIcon />
-          </Button>
-        ) : running && onSendImmediate && hasDraft ? (
-          <div className="flex shrink-0 items-center gap-1">
-            <Button
-              type="button"
-              size="sm"
-              variant="secondary"
-              onClick={onSend}
-              title="เข้าคิวส่งอัตโนมัติเมื่อ Agent ทำงานเสร็จ (Enter)"
-              className="h-9 gap-1.5 rounded-lg px-2.5 text-xs font-medium"
-            >
-              <ClockIcon className="size-3.5" />
-              <span className="hidden sm:inline">Queue</span>
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              onClick={onSendImmediate}
-              disabled={interrupting}
-              title="หยุดรอบปัจจุบันแล้วส่งข้อความนี้ทันที (Alt+Enter)"
-              className="h-9 gap-1.5 rounded-lg bg-amber-600 px-2.5 text-xs font-medium text-white hover:bg-amber-700 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400"
-            >
-              {interrupting ? <Loader2Icon className="size-3.5 animate-spin" /> : <ZapIcon className="size-3.5" />}
-              <span className="hidden sm:inline">Send now</span>
-            </Button>
           </div>
-        ) : null}
-        {running ? (
-          // while a run is in flight keep a crisp stop button right beside queue/send-now.
-          <Button size="icon" variant="destructive" onClick={onStop} disabled={stopDisabled} title="Stop this run">
-            <Square className="size-3.5 fill-current" />
-          </Button>
-        ) : (
-          <Button
-            size="icon"
-            onClick={onSend}
-            disabled={disabled || !hasDraft}
-            title="Send message"
-            aria-label="Send message"
-          >
-            <ArrowUpIcon />
-          </Button>
-        )}
+          <div className="ml-auto flex shrink-0 items-center gap-1">
+            {running && allowBtw && isBtwCommand(value) ? (
+              <Button size="icon" className="size-7 rounded-lg" onClick={onSend} aria-label="Send side question" title="Send side question">
+                <ArrowUpIcon className="size-3.5" />
+              </Button>
+            ) : running && onSendImmediate && hasDraft ? (
+              <div className="flex shrink-0 items-center gap-1">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  onClick={onSend}
+                  title="เข้าคิวส่งอัตโนมัติเมื่อ Agent ทำงานเสร็จ (Enter)"
+                  className="h-7 gap-1 rounded-lg px-2 text-[11px] font-medium"
+                >
+                  <ClockIcon className="size-3" />
+                  <span className="hidden sm:inline">Queue</span>
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={onSendImmediate}
+                  disabled={interrupting}
+                  title="หยุดรอบปัจจุบันแล้วส่งข้อความนี้ทันที (Alt+Enter)"
+                  className="h-7 gap-1 rounded-lg bg-amber-600 px-2 text-[11px] font-medium text-white hover:bg-amber-700 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400"
+                >
+                  {interrupting ? <Loader2Icon className="size-3 animate-spin" /> : <ZapIcon className="size-3" />}
+                  <span className="hidden sm:inline">Send now</span>
+                </Button>
+              </div>
+            ) : null}
+            {running ? (
+              // while a run is in flight keep a crisp stop button right beside queue/send-now.
+              <Button size="icon" variant="destructive" className="size-7 rounded-lg" onClick={onStop} disabled={stopDisabled} title="Stop this run">
+                <Square className="size-3 fill-current" />
+              </Button>
+            ) : (
+              <Button
+                size="icon"
+                className="size-7 rounded-lg"
+                onClick={onSend}
+                disabled={disabled || !hasDraft}
+                title="Send message"
+                aria-label="Send message"
+              >
+                <ArrowUpIcon className="size-3.5" />
+              </Button>
+            )}
+          </div>
+        </div>
       </div>
     </div>
   );
@@ -1282,8 +1301,7 @@ function DraftChat({
   const [input, setInput] = React.useState("");
   const [sending, setSending] = React.useState(false);
   const [uploading, setUploading] = React.useState(false);
-
-  // default the agent to Auto once agents load.
+  const [draftComputerUseOpen, setDraftComputerUseOpen] = React.useState(false);
   React.useEffect(() => {
     if (!agentKey && agents.some((a) => a.key === "auto")) setAgentKey("auto");
   }, [agentKey, agents]);
@@ -1377,35 +1395,46 @@ function DraftChat({
   );
 
   return (
-    <>
-      {/* empty / landing state fills the panel */}
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center">
-        <div className="bg-primary/10 flex size-12 items-center justify-center rounded-full">
-          <Bot className="text-primary size-6" />
+    <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {/* empty / landing state fills the panel */}
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center">
+          <div className="bg-primary/10 flex size-12 items-center justify-center rounded-full">
+            <Bot className="text-primary size-6" />
+          </div>
+          <div className="text-sm font-medium">Start a conversation with "{agent?.name ?? "Agent"}"</div>
+          {agent?.description && <p className="text-muted-foreground max-w-md text-xs">{agent.description}</p>}
         </div>
-        <div className="text-sm font-medium">Start a conversation with "{agent?.name ?? "Agent"}"</div>
-        {agent?.description && <p className="text-muted-foreground max-w-md text-xs">{agent.description}</p>}
-      </div>
 
-      <Composer
-        value={input}
-        onChange={setInput}
-        onSend={send}
-        disabled={sending || uploading || !agentKey}
-        placeholder="พิมพ์คำสั่ง URL/IP หรือแนบไฟล์/โฟลเดอร์เพื่อรันครบวงจร (Enter เพื่อส่ง)"
-        leftSlot={agentPicker}
-        onPickFiles={pickFiles}
-        onPickFolder={pickFolder}
-        onAttachWorkspace={attachWorkspace}
-        uploading={uploading}
-      />
-      <LLMProfileRow
-        profiles={profiles}
-        selected={llmProfileId}
-        onChange={setLlmProfileId}
-        disabled={sending || uploading}
-      />
-    </>
+        <Composer
+          value={input}
+          onChange={setInput}
+          onSend={send}
+          disabled={sending || uploading || !agentKey}
+          placeholder="พิมพ์คำสั่ง URL/IP หรือแนบไฟล์/โฟลเดอร์เพื่อรันครบวงจร (Enter เพื่อส่ง)"
+          leftSlot={agentPicker}
+          onPickFiles={pickFiles}
+          onPickFolder={pickFolder}
+          onAttachWorkspace={attachWorkspace}
+          uploading={uploading}
+          computerUsePanelOpen={draftComputerUseOpen}
+          onToggleComputerUsePanel={() => setDraftComputerUseOpen((v) => !v)}
+        />
+        <LLMProfileRow
+          profiles={profiles}
+          selected={llmProfileId}
+          onChange={setLlmProfileId}
+          disabled={sending || uploading}
+        />
+      </div>
+      {draftComputerUseOpen && (
+        <ComputerUsePanel
+          sessionKey="default"
+          agentRunning={sending}
+          onClose={() => setDraftComputerUseOpen(false)}
+        />
+      )}
+    </div>
   );
 }
 
@@ -1844,7 +1873,7 @@ function ChatView({
           setActiveTimelineSeq(null);
         }
       })
-      .catch(() => {});
+      .catch(() => { });
   }, [conv.id]);
 
   React.useEffect(() => {
@@ -1881,6 +1910,24 @@ function ChatView({
     toolPreparing: string;
   }>({ thinking: "", text: "", toolPreparing: "" });
   const [liveThinkingOpen, setLiveThinkingOpen] = React.useState(true);
+
+  // Computer Use interactive side panel state (auto-opens on first live computer_use call unless manually dismissed).
+  const [computerUseOpen, setComputerUseOpen] = React.useState(false);
+  const computerUseDismissedRef = React.useRef(false);
+  const hasComputerUseActivity = React.useMemo(
+    () =>
+      liveStream.toolPreparing === "computer_use" ||
+      messages.some((m) => m.kind === "tool_use" && m.tool === "computer_use"),
+    [liveStream.toolPreparing, messages],
+  );
+  React.useEffect(() => {
+    computerUseDismissedRef.current = false;
+  }, [conv.id]);
+  React.useEffect(() => {
+    if (running && hasComputerUseActivity && !computerUseOpen && !computerUseDismissedRef.current) {
+      setComputerUseOpen(true);
+    }
+  }, [running, hasComputerUseActivity, computerUseOpen]);
 
   // Reset live preview cleanly whenever switching conversations or when a run stops.
   React.useEffect(() => {
@@ -2668,6 +2715,26 @@ function ChatView({
           </button>
         ) : null}
         <SideQuestionButton side={side} />
+        <Button
+          type="button"
+          size="sm"
+          variant={computerUseOpen ? "secondary" : "outline"}
+          className="h-7 shrink-0 gap-1.5 px-2.5 text-xs"
+          onClick={() => {
+            setComputerUseOpen((v) => {
+              const next = !v;
+              if (!next) computerUseDismissedRef.current = true;
+              return next;
+            });
+          }}
+          title="เปิด/ปิดจอ Computer Use แบบสดข้างห้องแชท (เบราว์เซอร์ Sandbox + Host Mac)"
+        >
+          <MonitorIcon className="size-3.5" />
+          <span>Computer Use</span>
+          {hasComputerUseActivity && (
+            <span className="size-1.5 rounded-full bg-emerald-500" />
+          )}
+        </Button>
         <div className="ml-auto flex min-w-0 max-w-full items-center justify-end gap-2 text-xs max-sm:w-full max-sm:flex-wrap">
           {tokenTotal.turns > 0 && (
             <span title="Agent loop turns (model calls)" className="hidden text-muted-foreground tabular-nums lg:inline">
@@ -2691,162 +2758,190 @@ function ChatView({
         </div>
       </div>
 
-      <PipelineMissionStrip convId={conv.id} running={running} messageCount={messages.length} />
+      <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          <PipelineMissionStrip convId={conv.id} running={running} messageCount={messages.length} />
 
-      <ApprovalExecutionFocus focus={approvalFocus} history={focusHistory} />
+          <ApprovalExecutionFocus focus={approvalFocus} history={focusHistory} />
 
-      {/* messages + right-edge turn timeline rail + floating scroll-to-bottom */}
-      <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
-        <ScrollArea type="auto" className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!">
-          <div className="min-w-0 max-w-full px-4 py-3" ref={contentRef}>
-            {messages.length === 0 && !running ? (
-              <div className="text-muted-foreground py-10 text-center text-sm">
-                Start a conversation with "{agent?.name ?? conv.agent_key}"
-              </div>
-            ) : (
-              <>
-                {hasMore && (
-                  <div className="text-muted-foreground/70 pb-2 text-center text-[11px]">Scroll up to load earlier messages…</div>
-                )}
-                <Transcript
-                  activity={messages}
-                  live={running}
-                  chat
-                  fetchDetail={fetchDetail}
-                  focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined}
-                  locatedSeq={locatedSeq}
-                  chatActions={transcriptChatActions}
-                  viewPrefs={{ compactMode, expandSignal }}
-                />
-                {running && (liveStream.thinking || liveStream.text || liveStream.toolPreparing) && (
-                  <div className="mt-3 space-y-2.5 animate-in fade-in duration-150">
-                    {liveStream.thinking && (
-                      <div className="rounded-lg border border-border/70 bg-muted/30 px-3 py-2 text-xs">
-                        <button
-                          type="button"
-                          onClick={() => setLiveThinkingOpen((v) => !v)}
-                          className="flex w-full items-center gap-1.5 text-left font-medium text-muted-foreground hover:text-foreground"
-                        >
-                          {liveThinkingOpen ? (
-                            <ChevronDownIcon className="size-3.5 shrink-0" />
-                          ) : (
-                            <ChevronRightIcon className="size-3.5 shrink-0" />
-                          )}
-                          <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-violet-500" />
-                          <span>Reasoning</span>
-                          <span className="ml-auto font-mono text-[10px] text-muted-foreground/70 tabular-nums">
-                            {liveStream.thinking.length.toLocaleString()} chars
-                          </span>
-                        </button>
-                        {liveThinkingOpen && (
-                          <div className="mt-2 max-h-64 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-muted-foreground/90">
-                            {liveStream.thinking}
-                            {!liveStream.text && !liveStream.toolPreparing && (
-                              <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse align-middle bg-violet-500/80" />
+          {/* messages + right-edge turn timeline rail + floating scroll-to-bottom */}
+          <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
+            <ScrollArea type="auto" className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!">
+              <div className="min-w-0 max-w-full px-4 py-3" ref={contentRef}>
+                {messages.length === 0 && !running ? (
+                  <div className="text-muted-foreground py-10 text-center text-sm">
+                    Start a conversation with "{agent?.name ?? conv.agent_key}"
+                  </div>
+                ) : (
+                  <>
+                    {hasMore && (
+                      <div className="text-muted-foreground/70 pb-2 text-center text-[11px]">Scroll up to load earlier messages…</div>
+                    )}
+                    <Transcript
+                      activity={messages}
+                      live={running}
+                      chat
+                      fetchDetail={fetchDetail}
+                      focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined}
+                      locatedSeq={locatedSeq}
+                      chatActions={transcriptChatActions}
+                      viewPrefs={{ compactMode, expandSignal }}
+                    />
+                    {running && (liveStream.thinking || liveStream.text || liveStream.toolPreparing) && (
+                      <div className="mt-3 space-y-2.5 animate-in fade-in duration-150">
+                        {liveStream.thinking && (
+                          <div className="rounded-lg border border-border/70 bg-muted/30 px-3 py-2 text-xs">
+                            <button
+                              type="button"
+                              onClick={() => setLiveThinkingOpen((v) => !v)}
+                              className="flex w-full items-center gap-1.5 text-left font-medium text-muted-foreground hover:text-foreground"
+                            >
+                              {liveThinkingOpen ? (
+                                <ChevronDownIcon className="size-3.5 shrink-0" />
+                              ) : (
+                                <ChevronRightIcon className="size-3.5 shrink-0" />
+                              )}
+                              <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-violet-500" />
+                              <span>Reasoning</span>
+                              <span className="ml-auto font-mono text-[10px] text-muted-foreground/70 tabular-nums">
+                                {liveStream.thinking.length.toLocaleString()} chars
+                              </span>
+                            </button>
+                            {liveThinkingOpen && (
+                              <div className="mt-2 max-h-64 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-muted-foreground/90">
+                                {liveStream.thinking}
+                                {!liveStream.text && !liveStream.toolPreparing && (
+                                  <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse align-middle bg-violet-500/80" />
+                                )}
+                              </div>
                             )}
+                          </div>
+                        )}
+                        {liveStream.toolPreparing && (
+                          <div className="inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-muted/40 px-2.5 py-1 text-xs text-muted-foreground">
+                            <Loader2Icon className="size-3 animate-spin" />
+                            <span>
+                              {liveStream.toolPreparing === "__compacting__" ? (
+                                "Compacting conversation context…"
+                              ) : (
+                                <>
+                                  Preparing tool <code className="font-mono text-foreground">{liveStream.toolPreparing}</code>…
+                                </>
+                              )}
+                            </span>
+                          </div>
+                        )}
+                        {liveStream.text && (
+                          <div className="rounded-xl border border-border/60 bg-card/60 px-4 py-3 text-sm">
+                            <Markdown text={liveStream.text} />
+                            <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse align-middle bg-foreground/70" />
                           </div>
                         )}
                       </div>
                     )}
-                    {liveStream.toolPreparing && (
-                      <div className="inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-muted/40 px-2.5 py-1 text-xs text-muted-foreground">
-                        <Loader2Icon className="size-3 animate-spin" />
-                        <span>
-                          Preparing tool <code className="font-mono text-foreground">{liveStream.toolPreparing}</code>…
-                        </span>
-                      </div>
-                    )}
-                    {liveStream.text && (
-                      <div className="rounded-xl border border-border/60 bg-card/60 px-4 py-3 text-sm">
-                        <Markdown text={liveStream.text} />
-                        <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse align-middle bg-foreground/70" />
-                      </div>
-                    )}
-                  </div>
+                  </>
                 )}
-              </>
+              </div>
+            </ScrollArea>
+
+            <TurnTimelineRail turns={turns} activeSeq={activeTimelineSeq} onSelectSeq={(seq) => void jumpToSeq(seq)} />
+
+            {showScrollToBottom && (
+              <Button
+                type="button"
+                size="icon-sm"
+                variant="secondary"
+                onClick={scrollToBottomSmooth}
+                title="เลื่อนลงข้อความล่าสุด"
+                aria-label="เลื่อนลงข้อความล่าสุด"
+                className="absolute right-8 bottom-3 z-20 size-8 rounded-full border shadow-md transition-all hover:scale-105"
+              >
+                <ArrowDownIcon className="size-4" />
+              </Button>
             )}
           </div>
-        </ScrollArea>
 
-        <TurnTimelineRail turns={turns} activeSeq={activeTimelineSeq} onSelectSeq={(seq) => void jumpToSeq(seq)} />
+          <MessageDeletionToolbar
+            active={deleteMode}
+            selectedCount={selectedTurnSeqs.size}
+            totalTurns={visibleTurnSeqs.length}
+            busy={deletingTurns}
+            onSelectAll={() => setSelectedTurnSeqs(new Set(visibleTurnSeqs))}
+            onClearSelection={() => setSelectedTurnSeqs(new Set())}
+            onCancel={() => {
+              setDeleteMode(false);
+              setSelectedTurnSeqs(new Set());
+            }}
+            onConfirmDelete={handleConfirmDeleteTurns}
+          />
 
-        {showScrollToBottom && (
-          <Button
-            type="button"
-            size="icon-sm"
-            variant="secondary"
-            onClick={scrollToBottomSmooth}
-            title="เลื่อนลงข้อความล่าสุด"
-            aria-label="เลื่อนลงข้อความล่าสุด"
-            className="absolute right-8 bottom-3 z-20 size-8 rounded-full border shadow-md transition-all hover:scale-105"
-          >
-            <ArrowDownIcon className="size-4" />
-          </Button>
+          <ConversationSearchDialog
+            convId={conv.id}
+            open={searchOpen}
+            onOpenChange={setSearchOpen}
+            onSelectSeq={(seq) => void jumpToSeq(seq)}
+          />
+
+          <Composer
+            value={input}
+            onChange={setInput}
+            onSend={send}
+            onSendImmediate={sendImmediate}
+            disabled={running || sending || deleteMode}
+            allowBtw
+            promptHistory={promptHistory}
+            placeholder={
+              deleteMode
+                ? "กำลังอยู่ในโหมดเลือกข้อความเพื่อลบ — กดยืนยันหรือยกเลิกด้านบน…"
+                : running
+                  ? "Agent กำลังทำงาน — พิมพ์เพื่อเข้าคิว (Enter), ส่งทันที (Alt+Enter), หรือ /btw ถามแทรก…"
+                  : "พิมพ์คำสั่ง, @ อ้างอิงข้อมูล, /fork แยกแชท, ↑↓ ย้อนดูคำสั่งเดิม (Enter เพื่อส่ง)"
+            }
+            running={running}
+            onStop={stop}
+            stopDisabled={stopping}
+            attachments={attachments}
+            onPickFiles={pickFiles}
+            onPickFolder={pickFolder}
+            onAttachWorkspace={attachWorkspace}
+            onRemoveAttachment={(path) => setAttachments((p) => p.filter((x) => x.path !== path))}
+            uploading={uploading}
+            queuedMessages={queuedMessages}
+            onSendQueuedNow={sendQueuedNow}
+            onEditQueued={editQueued}
+            onRemoveQueued={removeQueued}
+            onClearQueue={clearQueue}
+            interrupting={interrupting}
+            queuePaused={queuePaused}
+            onResumeQueue={() => setQueuePaused(false)}
+            computerUsePanelOpen={computerUseOpen}
+            onToggleComputerUsePanel={() => {
+              setComputerUseOpen((v) => {
+                const next = !v;
+                if (!next) computerUseDismissedRef.current = true;
+                return next;
+              });
+            }}
+          />
+          <LLMProfileRow
+            profiles={profiles}
+            selected={currentProfileId}
+            onChange={changeProfile}
+            disabled={running || sending}
+            rightSlot={<TodoPopover seq={latestTodoSeq} fetchDetail={fetchDetail} />}
+          />
+        </div>
+        {computerUseOpen && (
+          <ComputerUsePanel
+            sessionKey={`conv-${conv.id}`}
+            agentRunning={running}
+            onClose={() => {
+              computerUseDismissedRef.current = true;
+              setComputerUseOpen(false);
+            }}
+          />
         )}
       </div>
-
-      <MessageDeletionToolbar
-        active={deleteMode}
-        selectedCount={selectedTurnSeqs.size}
-        totalTurns={visibleTurnSeqs.length}
-        busy={deletingTurns}
-        onSelectAll={() => setSelectedTurnSeqs(new Set(visibleTurnSeqs))}
-        onClearSelection={() => setSelectedTurnSeqs(new Set())}
-        onCancel={() => {
-          setDeleteMode(false);
-          setSelectedTurnSeqs(new Set());
-        }}
-        onConfirmDelete={handleConfirmDeleteTurns}
-      />
-
-      <ConversationSearchDialog
-        convId={conv.id}
-        open={searchOpen}
-        onOpenChange={setSearchOpen}
-        onSelectSeq={(seq) => void jumpToSeq(seq)}
-      />
-
-      <Composer
-        value={input}
-        onChange={setInput}
-        onSend={send}
-        onSendImmediate={sendImmediate}
-        disabled={running || sending || deleteMode}
-        allowBtw
-        promptHistory={promptHistory}
-        placeholder={
-          deleteMode
-            ? "กำลังอยู่ในโหมดเลือกข้อความเพื่อลบ — กดยืนยันหรือยกเลิกด้านบน…"
-            : running
-              ? "Agent กำลังทำงาน — พิมพ์เพื่อเข้าคิว (Enter), ส่งทันที (Alt+Enter), หรือ /btw ถามแทรก…"
-              : "พิมพ์คำสั่ง, @ อ้างอิงข้อมูล, /fork แยกแชท, ↑↓ ย้อนดูคำสั่งเดิม (Enter เพื่อส่ง)"
-        }
-        running={running}
-        onStop={stop}
-        stopDisabled={stopping}
-        attachments={attachments}
-        onPickFiles={pickFiles}
-        onPickFolder={pickFolder}
-        onAttachWorkspace={attachWorkspace}
-        onRemoveAttachment={(path) => setAttachments((p) => p.filter((x) => x.path !== path))}
-        uploading={uploading}
-        queuedMessages={queuedMessages}
-        onSendQueuedNow={sendQueuedNow}
-        onEditQueued={editQueued}
-        onRemoveQueued={removeQueued}
-        onClearQueue={clearQueue}
-        interrupting={interrupting}
-        queuePaused={queuePaused}
-        onResumeQueue={() => setQueuePaused(false)}
-      />
-      <LLMProfileRow
-        profiles={profiles}
-        selected={currentProfileId}
-        onChange={changeProfile}
-        disabled={running || sending}
-        rightSlot={<TodoPopover seq={latestTodoSeq} fetchDetail={fetchDetail} />}
-      />
     </SideQuestionWorkspace>
   );
 }

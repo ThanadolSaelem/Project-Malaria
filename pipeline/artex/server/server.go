@@ -50,6 +50,9 @@ type Server struct {
 	convLiveOnce sync.Once
 	convLive     *convStreamHub
 
+	compUseOnce sync.Once
+	compUse     *computerUseManager
+
 	scrubSecrets bool // drop ARTEX_PG_DSN and the API keys from the environment once read (binary only)
 
 	setupMu    sync.Mutex
@@ -1078,6 +1081,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/enterprise/siem/backfill", s.enterpriseBackfillSIEM)
 	mux.HandleFunc("GET /api/enterprise/siem/health", s.enterpriseSIEMHealth)
 	mux.HandleFunc("GET /api/enterprise/ha/status", s.enterpriseHAStatus)
+
+	// Computer Use (Interactive Sandboxed Browser + Host macOS Desktop Bridge)
+	mux.HandleFunc("GET /api/computer-use/status", s.compUseStatus)
+	mux.HandleFunc("PUT /api/computer-use/settings", s.compUseUpdateSettings)
+	mux.HandleFunc("POST /api/computer-use/host/permissions/{kind}", s.compUseHostRequestPermission)
+	mux.HandleFunc("GET /api/computer-use/session/{key}/state", s.compUseSessionState)
+	mux.HandleFunc("GET /api/computer-use/session/{key}/screenshot", s.compUseSessionScreenshot)
+	mux.HandleFunc("POST /api/computer-use/session/{key}/interact", s.compUseSessionInteract)
+	mux.HandleFunc("POST /api/computer-use/session/{key}/stop", s.compUseSessionStop)
 
 	// Group 3: Central Signed Policy, Committed Suppressions, Git PR Sentinels & Ticket Sync
 	mux.HandleFunc("GET /api/enterprise/central-policy", s.enterpriseGetCentralPolicy)
