@@ -140,6 +140,9 @@ func TestDetectCoordMode(t *testing.T) {
 	if got := detectCoordMode("auto", "Qwen3-VL-32B-Instruct"); got != "grid" {
 		t.Fatalf("expected grid for Qwen3-VL, got %q", got)
 	}
+	if got := detectCoordMode("auto", "model-auto"); got != "grid" {
+		t.Fatalf("expected grid for model-auto router, got %q", got)
+	}
 	if got := detectCoordMode("auto", "google/gemini-2.5-pro"); got != "grid" {
 		t.Fatalf("expected grid for Gemini, got %q", got)
 	}
@@ -148,6 +151,9 @@ func TestDetectCoordMode(t *testing.T) {
 	}
 	if got := detectCoordMode("auto", "claude-sonnet-4-5"); got != "pixels" {
 		t.Fatalf("expected pixels for Claude, got %q", got)
+	}
+	if got := detectCoordMode("auto", "qwen2.5-vl-72b"); got != "pixels" {
+		t.Fatalf("expected pixels for legacy Qwen2.5-VL, got %q", got)
 	}
 	if got := detectCoordMode("pixels", "Qwen3-VL-32B"); got != "pixels" {
 		t.Fatalf("expected explicit pixels override, got %q", got)

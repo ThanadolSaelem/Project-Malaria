@@ -35,6 +35,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from collections import deque
 from typing import Any, Optional
 
 _LOCK = threading.Lock()
@@ -42,18 +43,20 @@ _FRAME_LOCK = threading.Lock()
 _LAST_IMG: bytes = b""
 _LAST_IMG_MIME: str = "image/jpeg"
 _LAST_IMG_SHA: str = ""
-_LAST_IMG_SIZE: tuple[int, int] = (1280, 800)
+_LAST_IMG_SIZE: tuple[int, int] = (1024, 665)
 _LAST_RGBA: bytes = b""  # in-memory RGBA buffer of last frame for <2ms Target-Moved Guard
 _LAST_IMG_DISPLAY: int = 1
 _LAST_IMG_AT: float = 0.0
 _FRAME_VERSION: int = 0
 
-_FW_CACHE: tuple[float, dict[str, str]] = (0.0, {"app": "", "title": ""})
+_FW_CACHE: tuple[float, dict[str, Any]] = (0.0, {"app": "", "title": "", "pid": 0})
 
-# Session safety state (corner failsafe + repeated-miss tracker)
+# Session safety state (corner failsafe + repeated-miss tracker + lenient video guard + AX UI refs)
 _AI_PLACED_CURSOR: Optional[tuple[float, float]] = None
 _LAST_REST_CORNER: Optional[tuple[float, float]] = None
 _SESSION_MISSES: dict[str, tuple[int, float, float, str]] = {}  # session -> (count, x, y, frame_sha)
+_LENIENT_NEXT_CLICK: set[str] = set()  # Unsloth-parity: never abort clicks twice in a row on animated/video UI
+_HOST_UI_REFS: dict[str, dict[str, tuple[float, float]]] = {}  # session -> {"u1": (desktop_x, desktop_y)}
 
 _CORNER_PX = 4.0
 _SAME_SPOT_RATIO = 0.03
@@ -200,6 +203,9 @@ def _ensure_frameworks():
     sig(cg, "CGEventSourceSecondsSinceLastEventType", ctypes.c_double, i32, u32)
     sig(cg, "AXIsProcessTrusted", ctypes.c_bool)
     sig(cg, "AXIsProcessTrustedWithOptions", ctypes.c_bool, ref)
+    sig(cg, "AXUIElementCreateApplication", ref, i32)
+    sig(cg, "AXUIElementCopyAttributeValue", i32, ref, ref, ctypes.POINTER(ref))
+    sig(cg, "AXValueGetValue", ctypes.c_bool, ref, u32, ctypes.c_void_p)
     sig(cg, "CGPreflightScreenCaptureAccess", ctypes.c_bool)
     sig(cg, "CGRequestScreenCaptureAccess", ctypes.c_bool)
     sig(cg, "CGPreflightPostEventAccess", ctypes.c_bool)
@@ -216,6 +222,10 @@ def _ensure_frameworks():
     sig(cf, "CFDataCreateMutable", ref, ref, ctypes.c_long)
     sig(cf, "CFDataGetLength", ctypes.c_long, ref)
     sig(cf, "CFDataGetBytePtr", ctypes.POINTER(ctypes.c_uint8), ref)
+    sig(cf, "CFGetTypeID", ctypes.c_ulong, ref)
+    sig(cf, "CFStringGetTypeID", ctypes.c_ulong)
+    sig(cf, "CFArrayGetTypeID", ctypes.c_ulong)
+    sig(cf, "CFRetain", ref, ref)
     sig(cf, "CFRelease", None, ref)
 
     sig(iio, "CGImageDestinationCreateWithData", ref, ref, ref, sz, ref)
@@ -223,7 +233,12 @@ def _ensure_frameworks():
     sig(iio, "CGImageDestinationFinalize", ctypes.c_bool, ref)
 
     # Pre-allocate constant CFStrings used repeatedly on the hot path
-    for k in ("kCGWindowLayer", "kCGWindowOwnerName", "kCGWindowName", "public.jpeg", "public.png"):
+    for k in (
+        "kCGWindowLayer", "kCGWindowOwnerName", "kCGWindowName", "kCGWindowOwnerPID",
+        "public.jpeg", "public.png",
+        "AXFocusedWindow", "AXWindows", "AXChildren", "AXVisibleChildren",
+        "AXRole", "AXTitle", "AXDescription", "AXHelp", "AXValue", "AXPosition", "AXSize",
+    ):
         _CF_KEYS[k] = cf.CFStringCreateWithCString(None, k.encode("utf-8"), 0x08000100)
 
     _CG, _CF, _IIO = cg, cf, iio
@@ -422,17 +437,22 @@ def request_permission(kind: str) -> dict[str, Any]:
 def _cf_str_to_py(cf, ptr) -> str:
     if not ptr:
         return ""
+    try:
+        if cf.CFGetTypeID(ptr) != cf.CFStringGetTypeID():
+            return ""
+    except Exception:
+        return ""
     buf = ctypes.create_string_buffer(512)
     if cf.CFStringGetCString(ptr, buf, 512, 0x08000100):
         return buf.value.decode("utf-8", "ignore").strip()
     return ""
 
 
-def frontmost_window(force_refresh: bool = False) -> dict[str, str]:
+def frontmost_window(force_refresh: bool = False) -> dict[str, Any]:
     """Fast native CoreGraphics frontmost window lookup (~50ms, cached 0.4s) — 5x faster than osascript."""
     global _FW_CACHE
     if sys.platform != "darwin":
-        return {"app": "", "title": ""}
+        return {"app": "", "title": "", "pid": 0}
     now = time.monotonic()
     if not force_refresh and (now - _FW_CACHE[0]) < 0.4 and _FW_CACHE[1].get("app"):
         return dict(_FW_CACHE[1])
@@ -447,6 +467,7 @@ def frontmost_window(force_refresh: bool = False) -> dict[str, str]:
                     k_layer = _CF_KEYS["kCGWindowLayer"]
                     k_owner = _CF_KEYS["kCGWindowOwnerName"]
                     k_name = _CF_KEYS["kCGWindowName"]
+                    k_pid = _CF_KEYS["kCGWindowOwnerPID"]
                     count = cf.CFArrayGetCount(arr)
                     for i in range(count):
                         d = cf.CFArrayGetValueAtIndex(arr, i)
@@ -456,7 +477,10 @@ def frontmost_window(force_refresh: bool = False) -> dict[str, str]:
                             app = _cf_str_to_py(cf, cf.CFDictionaryGetValue(d, k_owner))
                             if app and app not in ("Window Server", "Dock", "Control Center", "Notification Center"):
                                 title = _cf_str_to_py(cf, cf.CFDictionaryGetValue(d, k_name))
-                                res = {"app": app, "title": title}
+                                pv = cf.CFDictionaryGetValue(d, k_pid)
+                                pnum = ctypes.c_int(0)
+                                pid = pnum.value if (pv and cf.CFNumberGetValue(pv, 3, ctypes.byref(pnum))) else 0
+                                res = {"app": app, "title": title, "pid": int(pid)}
                                 _FW_CACHE = (now, res)
                                 return dict(res)
                 finally:
@@ -464,6 +488,163 @@ def frontmost_window(force_refresh: bool = False) -> dict[str, str]:
         except Exception:
             pass
     return dict(_FW_CACHE[1])
+
+
+_AX_INTERACTIVE_ROLES = frozenset({
+    "AXButton", "AXLink", "AXTextField", "AXTextArea", "AXSearchField",
+    "AXComboBox", "AXPopUpButton", "AXCheckBox", "AXRadioButton", "AXTab", "AXMenuItem",
+})
+
+
+def _ax_copy_attr(cg, el, key_ref):
+    out = ctypes.c_void_p(0)
+    if cg.AXUIElementCopyAttributeValue(el, key_ref, ctypes.byref(out)) == 0 and out.value:
+        return out
+    return None
+
+
+def extract_ax_ui_elements(
+    pid: int,
+    session_key: str,
+    display_index: int = 1,
+    coord_mode: str = "grid",
+    img_w: int = 1024,
+    img_h: int = 665,
+    query: str = "",
+    max_items: int = 45,
+    time_budget: float = 0.13,
+) -> list[dict[str, Any]]:
+    """Read clickable macOS Accessibility UI elements from the frontmost app in ~50-100ms,
+    prioritizing AXWebArea (web page controls like YouTube 'ข้าม'/'Skip') before toolbar chrome!"""
+    if sys.platform != "darwin" or pid <= 0:
+        return []
+    cg, cf = _ensure_frameworks()
+    if cg is None or cf is None or not hasattr(cg, "AXUIElementCreateApplication"):
+        return []
+    if hasattr(cg, "AXIsProcessTrusted") and not bool(cg.AXIsProcessTrusted()):
+        return []
+
+    ox, oy, dw, dh, _ = _display_bounds(display_index)
+    arr_tid = cf.CFArrayGetTypeID()
+    q_low = query.strip().lower()
+    max_visit = 1100 if q_low else 450
+    deadline = time.monotonic() + (0.24 if q_low else time_budget)
+
+    app_el = cg.AXUIElementCreateApplication(int(pid))
+    if not app_el:
+        return []
+
+    win = _ax_copy_attr(cg, app_el, _CF_KEYS["AXFocusedWindow"])
+    if not win:
+        wins = _ax_copy_attr(cg, app_el, _CF_KEYS["AXWindows"])
+        if wins:
+            if cf.CFGetTypeID(wins) == arr_tid and cf.CFArrayGetCount(wins) > 0:
+                w0 = cf.CFArrayGetValueAtIndex(wins, 0)
+                if w0:
+                    cf.CFRetain(w0)
+                    win = w0
+            cf.CFRelease(wins)
+    cf.CFRelease(app_el)
+    if not win:
+        return []
+
+    web_items: list[tuple[str, str, float, float]] = []
+    chrome_items: list[tuple[str, str, float, float]] = []
+    seen_spots: set[tuple[str, int, int]] = set()
+    visited = 0
+    # BFS queue: (element_ref, depth, inside_web_area)
+    queue: deque[tuple[Any, int, bool]] = deque([(win, 0, False)])
+    try:
+        while queue and visited < max_visit and (len(web_items) + len(chrome_items)) < max_items * 2 and time.monotonic() < deadline:
+            el, depth, in_web = queue.popleft()
+            try:
+                if depth > 16:
+                    continue
+                visited += 1
+                role_p = _ax_copy_attr(cg, el, _CF_KEYS["AXRole"])
+                role = _cf_str_to_py(cf, role_p) if role_p else ""
+                if role_p:
+                    cf.CFRelease(role_p)
+                now_web = in_web or (role == "AXWebArea")
+
+                if role in _AX_INTERACTIVE_ROLES:
+                    pos_p = _ax_copy_attr(cg, el, _CF_KEYS["AXPosition"])
+                    sz_p = _ax_copy_attr(cg, el, _CF_KEYS["AXSize"])
+                    pt, sz = _Point(), _Size()
+                    ok_p = bool(pos_p and cg.AXValueGetValue(pos_p, 1, ctypes.byref(pt)))
+                    ok_s = bool(sz_p and cg.AXValueGetValue(sz_p, 2, ctypes.byref(sz)))
+                    if pos_p:
+                        cf.CFRelease(pos_p)
+                    if sz_p:
+                        cf.CFRelease(sz_p)
+                    if ok_p and ok_s and sz.width >= 4 and sz.height >= 4:
+                        cx = pt.x + sz.width / 2.0
+                        cy = pt.y + sz.height / 2.0
+                        if ox <= cx < (ox + dw) and oy <= cy < (oy + dh):
+                            label = ""
+                            for attr in ("AXTitle", "AXDescription", "AXHelp", "AXValue"):
+                                ap = _ax_copy_attr(cg, el, _CF_KEYS[attr])
+                                if ap:
+                                    s = _cf_str_to_py(cf, ap)
+                                    cf.CFRelease(ap)
+                                    if s:
+                                        label = " ".join(s.split())[:64]
+                                        break
+                            if label:
+                                short_role = role[2:].lower() if role.startswith("AX") else role.lower()
+                                if not q_low or q_low in label.lower() or q_low in short_role:
+                                    spot_key = (label.lower(), int(cx // 8), int(cy // 8))
+                                    if spot_key not in seen_spots:
+                                        seen_spots.add(spot_key)
+                                        entry = (short_role, label, cx, cy)
+                                        if now_web:
+                                            web_items.append(entry)
+                                        else:
+                                            chrome_items.append(entry)
+
+                ch = _ax_copy_attr(cg, el, _CF_KEYS["AXVisibleChildren"]) or _ax_copy_attr(cg, el, _CF_KEYS["AXChildren"])
+                if ch:
+                    if cf.CFGetTypeID(ch) == arr_tid:
+                        n = min(cf.CFArrayGetCount(ch), 65)
+                        for i in range(n):
+                            child = cf.CFArrayGetValueAtIndex(ch, i)
+                            if child:
+                                cf.CFRetain(child)
+                                # Prioritize AXWebArea subtrees at the front of the queue!
+                                if now_web:
+                                    queue.appendleft((child, depth + 1, True))
+                                else:
+                                    queue.append((child, depth + 1, False))
+                    cf.CFRelease(ch)
+            finally:
+                cf.CFRelease(el)
+    finally:
+        while queue:
+            rem, _, _ = queue.popleft()
+            cf.CFRelease(rem)
+
+    # Put webpage elements FIRST, followed by essential browser/app chrome controls
+    ordered = (web_items + chrome_items)[:max_items]
+    ref_map: dict[str, tuple[float, float]] = {}
+    out: list[dict[str, Any]] = []
+    for idx, (short_role, label, cx, cy) in enumerate(ordered, start=1):
+        ref_id = f"u{idx}"
+        ref_map[ref_id] = (cx, cy)
+        if coord_mode == "grid":
+            rx = int(round((cx - ox) / float(dw or 1) * 1000.0))
+            ry = int(round((cy - oy) / float(dh or 1) * 1000.0))
+        else:
+            rx = int(round((cx - ox) / float(dw or 1) * float(img_w or dw)))
+            ry = int(round((cy - oy) / float(dh or 1) * float(img_h or dh)))
+        out.append({"ref": ref_id, "role": short_role, "label": label, "x": rx, "y": ry})
+
+    if not q_low:
+        _HOST_UI_REFS[session_key] = ref_map
+    elif ref_map:
+        # Merge find results into session ref map so the model can immediately click them!
+        existing = _HOST_UI_REFS.setdefault(session_key, {})
+        existing.update(ref_map)
+    return out
 
 
 def idle_seconds() -> Optional[float]:
@@ -736,7 +917,8 @@ def capture_screenshot(
 
     mime = "image/png" if fmt == "png" else "image/jpeg"
     rgba = b""
-    native = _capture_native_cg(did, max_width=max_width, fmt=fmt, quality=0.72)
+    jpg_quality = 0.68 if (max_width > 0 and max_width <= 1024) else 0.72
+    native = _capture_native_cg(did, max_width=max_width, fmt=fmt, quality=jpg_quality)
     if native is not None:
         img_bytes, img_w, img_h, rgba = native
     else:
@@ -1105,6 +1287,22 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
                     display_idx = max(1, int(act["display"]))
                 results.append({"ok": True, "op": op, "display": display_idx})
 
+            elif op == "find":
+                q_str = str(act.get("query") or act.get("text") or "").strip()
+                if not q_str:
+                    return {"ok": False, "error": "query is required for find", "permissions": perms}
+                matches = extract_ax_ui_elements(
+                    int(fw.get("pid") or 0),
+                    session_key=session_key,
+                    display_index=display_idx,
+                    coord_mode=coord_mode,
+                    img_w=img_w,
+                    img_h=img_h,
+                    query=q_str,
+                    max_items=25,
+                )
+                results.append({"ok": True, "op": "find", "query": q_str, "matches": matches, "total": len(matches)})
+
             elif op == "zoom":
                 region = act.get("region")
                 try:
@@ -1127,24 +1325,41 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
                 results.append({"ok": True, "op": "navigate", "url": valid_url, "app": app_name or "default_browser"})
 
             elif op in ("click", "double_click", "triple_click", "right_click", "middle_click"):
-                pt, ix, iy = _map_point(act["x"], act["y"], coord_mode, img_w, img_h, display_idx)
-                # Fast Target-Moved Guard (<2ms RGBA comparison!) only when previous screenshot is >2s old
-                if not is_human and not checked_target_moved and prev_rgba and (time.time() - prev_at) > 2.0:
+                ref_id = str(act.get("ref") or "").strip()
+                used_ax_ref = False
+                if ref_id and ref_id in _HOST_UI_REFS.get(session_key, {}):
+                    dx, dy = _HOST_UI_REFS[session_key][ref_id]
+                    pt = _Point(dx, dy)
+                    ix = int(round((dx / float(dw or 1)) * img_w))
+                    iy = int(round((dy / float(dh or 1)) * img_h))
+                    used_ax_ref = True
+                elif act.get("x") is not None and act.get("y") is not None:
+                    pt, ix, iy = _map_point(act["x"], act["y"], coord_mode, img_w, img_h, display_idx)
+                else:
+                    return {"ok": False, "error": f'{op} requires either valid `ref` (e.g. "u1") or `x` and `y`', "permissions": perms}
+
+                # Target-Moved Guard (Unsloth parity with `lenient` flag so video players / ads NEVER loop-block!)
+                is_lenient = used_ax_ref or (session_key in _LENIENT_NEXT_CLICK)
+                if not is_human and not is_lenient and not checked_target_moved and prev_rgba and (time.time() - prev_at) > 2.5:
                     checked_target_moved = True
-                    now_img, nw, nh, now_mime = capture_screenshot(max_width=1280, display_index=display_idx, update_cache=True, fmt="jpeg")
+                    now_img, nw, nh, now_mime = capture_screenshot(max_width=1024, display_index=display_idx, update_cache=True, fmt="jpeg")
                     with _FRAME_LOCK:
                         now_rgba = _LAST_RGBA
                     if nw == img_w and nh == img_h and _rgba_patch_moved(prev_rgba, now_rgba, nw, nh, ix, iy):
+                        # Mark lenient for the next click (exact Unsloth tool.py:372 behavior!)
+                        _LENIENT_NEXT_CLICK.add(session_key)
                         fw_now = frontmost_window(force_refresh=True)
+                        ui_els = extract_ax_ui_elements(int(fw_now.get("pid") or 0), session_key, display_idx, coord_mode, nw, nh)
                         return {
                             "ok": True,
                             "target_moved": True,
                             "steps": results,
                             "notes": [
-                                "The screen around that click point changed after the previous screenshot, so the click was aborted for safety. "
-                                "Inspect this updated screenshot and pick the target again."
+                                "The screen around that point updated since the previous screenshot, so the click paused once for safety. "
+                                "Your next click will proceed immediately (lenient mode active for video/animated content)."
                             ],
                             "front_window": fw_now,
+                            "ui_elements": ui_els,
                             "viewport": {"width": nw, "height": nh},
                             "display": display_idx,
                             "permissions": perms,
@@ -1152,15 +1367,21 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
                             "img_mime": now_mime,
                             "png_base64": base64.b64encode(now_img).decode("ascii"),
                         }
+                _LENIENT_NEXT_CLICK.discard(session_key)
                 btn = "right" if op == "right_click" else ("middle" if op == "middle_click" else "left")
                 cnt = 3 if op == "triple_click" else (2 if op == "double_click" else 1)
                 _click(pt, button=btn, count=cnt, modifiers=act.get("modifiers"))
                 last_click_img_pt = (ix, iy)
-                results.append({"ok": True, "op": op, "x": round(pt.x), "y": round(pt.y)})
+                results.append({"ok": True, "op": op, "ref": ref_id or None, "x": round(pt.x), "y": round(pt.y)})
 
             elif op in ("move", "hover"):
                 cg, _ = _ensure_frameworks()
-                pt, _, _ = _map_point(act["x"], act["y"], coord_mode, img_w, img_h, display_idx)
+                ref_id = str(act.get("ref") or "").strip()
+                if ref_id and ref_id in _HOST_UI_REFS.get(session_key, {}):
+                    dx, dy = _HOST_UI_REFS[session_key][ref_id]
+                    pt = _Point(dx, dy)
+                else:
+                    pt, _, _ = _map_point(act["x"], act["y"], coord_mode, img_w, img_h, display_idx)
                 _post(cg.CGEventCreateMouseEvent(None, _MOUSE_MOVED, pt, 0))
                 _AI_PLACED_CURSOR = (float(pt.x), float(pt.y))
                 results.append({"ok": True, "op": op})
@@ -1179,7 +1400,11 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
                 results.append({"ok": True, "op": op})
 
             elif op in ("type", "fill"):
-                if act.get("x") is not None and act.get("y") is not None:
+                ref_id = str(act.get("ref") or "").strip()
+                if ref_id and ref_id in _HOST_UI_REFS.get(session_key, {}):
+                    dx, dy = _HOST_UI_REFS[session_key][ref_id]
+                    _click(_Point(dx, dy))
+                elif act.get("x") is not None and act.get("y") is not None:
                     pt, _, _ = _map_point(act["x"], act["y"], coord_mode, img_w, img_h, display_idx)
                     _click(pt)
                 if act.get("clear"):
@@ -1256,8 +1481,8 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
                 "png_base64": base64.b64encode(png).decode("ascii"),
             }
 
-        # Use crisp fast JPEG q=72 for action screenshots (3x smaller & faster for both UI & VLM!)
-        img_bytes, w, h, img_mime = capture_screenshot(max_width=1280, display_index=display_idx, update_cache=True, fmt="jpeg")
+        # Use crisp compact 1024px JPEG q=68 for VLM action screenshots (~35-40% fewer vision tokens, faster prefill!)
+        img_bytes, w, h, img_mime = capture_screenshot(max_width=1024, display_index=display_idx, update_cache=True, fmt="jpeg")
         with _FRAME_LOCK:
             after_sha = _LAST_IMG_SHA
         if not is_human and len(actions) == 1 and last_click_img_pt is not None:
@@ -1268,11 +1493,20 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
             _SESSION_MISSES.pop(session_key, None)
 
         fw_after = frontmost_window(force_refresh=True)
+        ui_elements = [] if is_human else extract_ax_ui_elements(
+            int(fw_after.get("pid") or 0),
+            session_key=session_key,
+            display_index=display_idx,
+            coord_mode=coord_mode,
+            img_w=w,
+            img_h=h,
+        )
         return {
             "ok": True,
             "steps": results,
             "notes": notes,
             "front_window": fw_after,
+            "ui_elements": ui_elements,
             "viewport": {"width": w, "height": h},
             "display": display_idx,
             "permissions": perms,

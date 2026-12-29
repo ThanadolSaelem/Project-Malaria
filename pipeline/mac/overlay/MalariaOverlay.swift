@@ -356,14 +356,20 @@ struct FloatingOverlayRootView: View {
     @ObservedObject var store: OverlayStore
     var onFocusChatInput: () -> Void
 
+    // Strictly 4 approved colors: Emerald Green, Crimson Red, Orange/Amber, and Translucent Neutral Gray (ZERO blue!)
+    private let emerald = Color(red: 0.06, green: 0.73, blue: 0.51)
+    private let crimson = Color(red: 0.88, green: 0.22, blue: 0.24)
+    private let amber = Color(red: 0.96, green: 0.62, blue: 0.04)
+    private let orange = Color(red: 0.98, green: 0.45, blue: 0.09)
+
     private var phaseColor: Color {
         switch store.state.status_phase {
         case "acting", "thinking":
-            return Color(red: 0.06, green: 0.73, blue: 0.51) // Emerald
+            return emerald
         case "waiting_approval":
-            return Color(red: 0.96, green: 0.62, blue: 0.04) // Amber
+            return amber
         case "paused":
-            return Color(red: 0.98, green: 0.45, blue: 0.09) // Orange
+            return orange
         default:
             return Color.secondary
         }
@@ -473,28 +479,28 @@ struct FloatingOverlayRootView: View {
                 .frame(height: 18)
                 .opacity(0.35)
 
-            // Quick Controls (Zoom/Teams style)
+            // Quick Controls (Zoom/Teams style — Green / Red / Orange / Translucent Gray only)
             HStack(spacing: 4) {
                 // Toggle Mini-Chat Drawer
                 PillIconButton(
                     icon: store.chatExpanded ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right",
                     label: isActivePhase ? nil : "แชท",
-                    tint: store.chatExpanded ? Color.accentColor : Color.primary.opacity(0.85),
-                    activeBg: store.chatExpanded ? Color.accentColor.opacity(0.22) : Color.clear,
+                    tint: store.chatExpanded ? emerald : Color.primary.opacity(0.85),
+                    activeBg: store.chatExpanded ? emerald.opacity(0.18) : Color.clear,
                     tooltip: "เปิด/ปิด Overlay Chat"
                 ) {
                     store.toggleChat()
                     if store.chatExpanded { onFocusChatInput() }
                 }
 
-                // Takeover / Resume button
+                // Pause / Resume button (using pause.fill icon!)
                 if store.state.running || store.state.paused {
                     PillIconButton(
-                        icon: store.state.paused ? "play.fill" : "hand.raised.fill",
-                        label: store.state.paused ? "ทำต่อ" : "พัก",
-                        tint: store.state.paused ? Color(red: 0.06, green: 0.73, blue: 0.51) : Color(red: 0.96, green: 0.62, blue: 0.04),
-                        activeBg: (store.state.paused ? Color.green : Color.orange).opacity(0.16),
-                        tooltip: store.state.paused ? "คืนการควบคุมให้ AI" : "พัก AI ชั่วคราว (Takeover)"
+                        icon: store.state.paused ? "play.fill" : "pause.fill",
+                        label: store.state.paused ? "ทำต่อ" : "Pause",
+                        tint: store.state.paused ? emerald : orange,
+                        activeBg: (store.state.paused ? emerald : orange).opacity(0.16),
+                        tooltip: store.state.paused ? "คืนการควบคุมให้ AI" : "พัก AI ชั่วคราว (Pause / Takeover)"
                     ) {
                         store.sendControl(action: store.state.paused ? "resume" : "pause")
                     }
@@ -512,7 +518,7 @@ struct FloatingOverlayRootView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5)
-                        .background(Color(red: 0.88, green: 0.22, blue: 0.24))
+                        .background(crimson)
                         .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
@@ -601,7 +607,7 @@ struct FloatingOverlayRootView: View {
             HStack(spacing: 8) {
                 Image(systemName: "desktopcomputer")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(isActivePhase ? phaseColor : .secondary)
                 Text(store.state.conversation_id > 0
                      ? "Chat #\(store.state.conversation_id) · \(store.state.conversation_title.isEmpty ? store.state.agent_key : store.state.conversation_title)"
                      : "Malaria Overlay Chat")
@@ -692,12 +698,16 @@ struct FloatingOverlayRootView: View {
 
             // Mini-Chat Input Bar
             HStack(spacing: 7) {
-                TextField("พิมพ์สั่ง AI ต่อได้เลย (เช่น \"กดวิดีโอแรก\")…", text: $store.draftMessage)
+                TextField("พิมพ์สั่ง AI ต่อได้เลย (เช่น \"กดข้ามโฆษณา\")…", text: $store.draftMessage)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
-                    .background(Color.primary.opacity(0.07))
+                    .background(Color.primary.opacity(0.08))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.8)
+                    )
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .onSubmit { store.sendChatMessage() }
                     .onTapGesture { onFocusChatInput() }
@@ -715,8 +725,8 @@ struct FloatingOverlayRootView: View {
                     .frame(width: 28, height: 28)
                     .background(
                         store.draftMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.sending
-                            ? Color.secondary.opacity(0.35)
-                            : Color.accentColor
+                            ? Color.secondary.opacity(0.32)
+                            : emerald
                     )
                     .clipShape(Circle())
                 }
@@ -742,11 +752,15 @@ struct FloatingOverlayRootView: View {
             HStack {
                 Spacer(minLength: 44)
                 Text(msg.summary)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.white)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
-                    .background(Color.accentColor.opacity(0.88))
+                    .background(Color.primary.opacity(0.14))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.8)
+                    )
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .textSelection(.enabled)
             }

@@ -66,9 +66,10 @@ description: "คู่มือใช้งานเครื่องมือ
    - เปิด URL บนเบราว์เซอร์หลัก: `{"action": "navigate", "url": "https://www.youtube.com/results?search_query=Cat", "why": "เปิดหน้าค้นหา Cat บนเบราว์เซอร์ของเครื่อง Mac"}` (ใส่ `"name": "Google Chrome"` เพิ่มได้หากต้องการเจาะจงเบราว์เซอร์)
    - เปิดหรือสลับแอป: `{"action": "open_app", "name": "Safari", "why": "สลับมาที่ Safari"}`
    - ดูหน้าจอหลายจอ: `{"action": "screenshot", "display": 2, "why": "ดูหน้าจอที่ 2"}`
-2. **คลิกและพิมพ์อย่างแม่นยำ**:
-   - อ่านภาพหน้าจอที่แนบมาในผลลัพธ์ก่อนเลือกพิกัด `(x, y)` หากปุ่มเล็กเกินไปให้ใช้ `{"action": "zoom", "region": [x1, y1, x2, y2]}` ขยายดูก่อน
-   - หากได้รับแจ้งว่า `Accessibility (mouse/keyboard input) is OFF` ให้แจ้งผู้ใช้เปิดสิทธิ์ให้ **`Python`** ใน *System Settings → Privacy & Security → Accessibility* (แต่ `screenshot`, `zoom`, `navigate`, `open_app` ยังใช้งานได้ตามปกติ)
+2. **คลิกและพิมพ์อย่างแม่นยำใน 1 รอบ (ไม่ต้องคำนวณสเกลพิกเซล)**:
+   - **ใช้ macOS UI Ref (`[u1]`, `[u2]`, ...) ก่อนเสมอ!** ทุกคำสั่งในโหมด Host Mac จะแนบรายการปุ่ม/ลิงก์/ช่องกรอกของหน้าต่างที่เปิดอยู่ (เช่น `[u3] button "ข้าม" @(665,702)`) — แค่สั่ง `{"action": "click", "ref": "u3"}` หรือใช้ `{"action": "find", "query": "ข้าม"}` เพื่อหาปุ่มที่ต้องการแล้วคลิก `ref` ได้ทันทีใน 1 รอบ (แม่นยำ 100% และไม่ติดปัญหาหน้าจอวิดีโอเคลื่อนไหว)
+   - หากปุ่มไม่อยู่ในรายการ UI Refs ให้ส่งพิกัดตาม `coords` ที่ระบุไว้ตรง ๆ (โหมด `grid` ใช้เลข `0–1000` โดยตรง **ห้ามเสียเวลาคำนวณแปลงสเกลพิกเซลเอง**) หรือใช้ `{"action": "zoom", "region": [x1, y1, x2, y2]}` ขยายดูก่อน
+   - หากได้รับแจ้งว่า `Accessibility (mouse/keyboard input) is OFF` ให้แจ้งผู้ใช้เปิดสิทธิ์ให้ **`Malaria Host Bridge`** ใน *System Settings → Privacy & Security → Accessibility* (แต่ `screenshot`, `zoom`, `navigate`, `open_app` ยังใช้งานได้ตามปกติ)
 
 ---
 

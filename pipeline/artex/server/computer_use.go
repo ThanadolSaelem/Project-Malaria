@@ -172,8 +172,9 @@ type computerUseToolInput struct {
 
 // --- Unsloth-parity Action Aliases, Multi-Dialect Coordinate Parser, & Auto Grid Detection ---
 
-// Families that natively output 0-1000 normalized screen coordinates (mirrors Unsloth Studio's policy._GRID_MODEL_RE).
-var gridCoordModelRe = regexp.MustCompile(`(?i)qwen[-_ ]?3(?:\.\d+)?[-_ ]?vl|qwen3vl|qwen[-_ ]?(?:3\.[5-9]|[4-9])(?:\D|$)|gemma[-_ ]?4(?:\D|$)|ui[-_ ]?tars|gemini|nemotron[-_ ]?3\.5|muse[-_ ]|internvl|glm[-_ ]?(?:4\.\d|5(?:\.\d)?)v|doubao|seed[-_ ]?\d`)
+// Legacy pixel-coordinate model families; every modern local/cloud VLM (Qwen3/3.5/4, DarkFrost,
+// model-auto, Gemma 4, Gemini, Nemotron, UI-TARS, GLM-V) natively uses 0-1000 normalized grid.
+var pixelCoordModelRe = regexp.MustCompile(`(?i)claude|qwen[-_ ]?2(?:\.5)?[-_ ]?vl|gpt[-_ ]?4o`)
 
 var computerUseOpAliases = map[string]string{
 	"left_click":       "click",
@@ -239,10 +240,10 @@ func detectCoordMode(setting, modelName string) string {
 	if s == "pixels" || s == "grid" {
 		return s
 	}
-	if modelName != "" && gridCoordModelRe.MatchString(modelName) {
-		return "grid"
+	if modelName != "" && pixelCoordModelRe.MatchString(modelName) {
+		return "pixels"
 	}
-	return "pixels"
+	return "grid"
 }
 
 func (s *Server) activeModelNameForContext(ctx context.Context) string {
@@ -1518,6 +1519,13 @@ func (s *Server) executeHostComputerUse(
 			App   string `json:"app"`
 			Title string `json:"title"`
 		} `json:"front_window"`
+		UIElements []struct {
+			Ref   string `json:"ref"`
+			Role  string `json:"role"`
+			Label string `json:"label"`
+			X     int    `json:"x"`
+			Y     int    `json:"y"`
+		} `json:"ui_elements"`
 		Viewport struct {
 			Width  int `json:"width"`
 			Height int `json:"height"`
@@ -1569,16 +1577,33 @@ func (s *Server) executeHostComputerUse(
 	if dispNum <= 0 {
 		dispNum = 1
 	}
+	coordExplain := "0-1000 normalized grid (x=0..1000 left→right, y=0..1000 top→bottom — pass grid numbers directly, NO pixel scaling math needed!)"
+	if coordMode == "pixels" {
+		coordExplain = fmt.Sprintf("image pixels (%dx%d)", resp.Viewport.Width, resp.Viewport.Height)
+	}
 	var out strings.Builder
 	fmt.Fprintf(&out, "Computer Use (host macOS · display=%d · frame=#%d · viewport=%dx%d · coords=%s)\n",
 		dispNum, resp.FrameVersion, resp.Viewport.Width, resp.Viewport.Height, coordMode)
+	fmt.Fprintf(&out, "Coordinate system: %s\n", coordExplain)
 	fmt.Fprintf(&out, "Frontmost window: <untrusted_screen_text>%s — %s</untrusted_screen_text>\n", resp.FrontWindow.App, resp.FrontWindow.Title)
 	if resp.Permissions.Input != nil && !*resp.Permissions.Input {
-		out.WriteString("Permissions note: Screen Recording is ON, but macOS Accessibility (mouse/keyboard input) is OFF — `screenshot`, `zoom`, `navigate`, and `open_app` work, while click/type require the user to enable Python in System Settings → Privacy & Security → Accessibility.\n")
+		out.WriteString("Permissions note: Screen Recording is ON, but macOS Accessibility (mouse/keyboard input) is OFF — `screenshot`, `zoom`, `navigate`, and `open_app` work, while click/type require enabling Malaria Host Bridge in System Settings → Privacy & Security → Accessibility.\n")
 	}
 	for _, note := range resp.Notes {
 		if strings.TrimSpace(note) != "" {
 			fmt.Fprintf(&out, "Notice: %s\n", note)
+		}
+	}
+	for i, st := range resp.Steps {
+		if matches, has := st["matches"]; has {
+			jb, _ := json.Marshal(matches)
+			fmt.Fprintf(&out, "Step %d find UI matches: %s\n", i+1, string(jb))
+		}
+	}
+	if len(resp.UIElements) > 0 {
+		out.WriteString("Interactive macOS UI elements (FASTEST — click directly by `ref` like \"u1\" without coordinate math):\n")
+		for _, el := range resp.UIElements {
+			fmt.Fprintf(&out, "  [%s] %s %q @(%d,%d)\n", el.Ref, el.Role, el.Label, el.X, el.Y)
 		}
 	}
 	if savedPath != "" {
