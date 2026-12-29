@@ -386,13 +386,13 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
           </div>
 
           <div className="grid grid-cols-2 gap-2">
-            <div className="space-y-1">
+            <div className="min-w-0 space-y-1">
               <Label className="text-[11px] text-muted-foreground">Safety Approval Policy</Label>
               <Select
                 value={cfg.approval_policy}
                 onValueChange={(v) => void saveSettingsPatch({ approval_policy: v as ComputerUseSettings["approval_policy"] })}
               >
-                <SelectTrigger className="h-7 text-xs">
+                <SelectTrigger className="h-7 w-full min-w-0 text-xs [&>span]:truncate">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -402,13 +402,13 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
                 </SelectContent>
               </Select>
             </div>
-            <div className="space-y-1">
+            <div className="min-w-0 space-y-1">
               <Label className="text-[11px] text-muted-foreground">Coordinate Mode</Label>
               <Select
                 value={cfg.coordinates}
                 onValueChange={(v) => void saveSettingsPatch({ coordinates: v as ComputerUseSettings["coordinates"] })}
               >
-                <SelectTrigger className="h-7 text-xs">
+                <SelectTrigger className="h-7 w-full min-w-0 text-xs [&>span]:truncate">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -841,10 +841,19 @@ export function ComputerUseComposerButton({
     }
   }
 
-  async function requestPerm(kind: "screen" | "input") {
+  async function requestPerm(kind: "screen" | "input" | "recheck") {
     try {
       await api.computerUseRequestHostPermission(kind);
-      toast.info(kind === "screen" ? "เปิดหน้าต่างขอสิทธิ์ Screen Recording บน macOS แล้ว" : "เปิดหน้าต่างขอสิทธิ์ Accessibility บน macOS แล้ว");
+      if (kind === "recheck") {
+        toast.info("กำลังรีเช็คสิทธิ์ macOS สดจากระบบ…");
+        window.setTimeout(() => void refresh(), 1200);
+        return;
+      }
+      toast.info(
+        kind === "screen"
+          ? "เปิดหน้าต่างขอสิทธิ์ Screen Recording บน macOS แล้ว (หลังปรับสิทธิ์กดปุ่มรีเช็คเพื่ออัปเดตทันที)"
+          : "เปิดหน้าต่างขอสิทธิ์ Accessibility บน macOS แล้ว",
+      );
       window.setTimeout(() => void refresh(), 2000);
     } catch (e) {
       toast.error((e as Error).message);
@@ -855,6 +864,8 @@ export function ComputerUseComposerButton({
   const enabled = cfg?.enabled ?? true;
   const mode = cfg?.mode ?? "browser";
   const hostOnline = Boolean(status?.host?.available);
+  const screenOk = Boolean(status?.host?.permissions?.screen);
+  const inputOk = Boolean(status?.host?.permissions?.input);
 
   return (
     <Popover
@@ -885,12 +896,12 @@ export function ComputerUseComposerButton({
           />
         </Button>
       </PopoverTrigger>
-      <PopoverContent align="start" className="w-80 space-y-3 p-3 text-xs">
+      <PopoverContent align="start" className="w-[336px] max-w-[calc(100vw-2rem)] space-y-3 overflow-hidden p-3.5 text-xs shadow-lg">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 font-medium text-foreground">
-            <MonitorIcon className="size-3.5 text-primary" />
-            <span>Computer Use</span>
-            <Badge variant={enabled ? "default" : "secondary"} className="h-4 px-1.5 text-[10px]">
+          <div className="flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+            <MonitorIcon className="size-3.5 shrink-0 text-primary" />
+            <span className="truncate">Computer Use</span>
+            <Badge variant={enabled ? "default" : "secondary"} className="h-4 shrink-0 px-1.5 text-[10px]">
               {enabled ? "ON" : "OFF"}
             </Badge>
           </div>
@@ -905,75 +916,108 @@ export function ComputerUseComposerButton({
         </div>
 
         <div className="space-y-1.5">
-          <span className="text-[11px] text-muted-foreground">โหมดการทำงาน (Target Mode)</span>
+          <span className="text-[11px] font-medium text-muted-foreground">โหมดการทำงาน (Target Mode)</span>
           <div className="grid grid-cols-2 gap-1 rounded-lg border bg-muted/30 p-1">
             <button
               type="button"
               onClick={() => void patchSettings({ mode: "browser" })}
               className={cn(
-                "flex flex-col items-start rounded-md px-2 py-1.5 text-left transition-colors",
+                "flex min-w-0 flex-col items-start rounded-md px-2.5 py-1.5 text-left transition-colors",
                 mode === "browser" ? "bg-background font-medium text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
               )}
             >
               <span className="inline-flex items-center gap-1 text-[11px]">
-                <GlobeIcon className="size-3" /> Browser
+                <GlobeIcon className="size-3 shrink-0" /> Browser
               </span>
-              <span className="text-[10px] opacity-75">Sandbox · Proxy :8788</span>
+              <span className="w-full truncate text-[10px] opacity-75">Sandbox · Proxy :8788</span>
             </button>
             <button
               type="button"
               onClick={() => void patchSettings({ mode: "host" })}
               className={cn(
-                "flex flex-col items-start rounded-md px-2 py-1.5 text-left transition-colors",
+                "flex min-w-0 flex-col items-start rounded-md px-2.5 py-1.5 text-left transition-colors",
                 mode === "host" ? "bg-background font-medium text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
               )}
             >
               <span className="inline-flex items-center gap-1 text-[11px]">
-                <LaptopIcon className="size-3" /> Host Mac
-                <span className={cn("size-1.5 rounded-full", hostOnline ? "bg-emerald-500" : "bg-amber-500")} />
+                <LaptopIcon className="size-3 shrink-0" /> Host Mac
+                <span className={cn("size-1.5 shrink-0 rounded-full", hostOnline ? "bg-emerald-500" : "bg-amber-500")} />
               </span>
-              <span className="text-[10px] opacity-75">{hostOnline ? "Bridge Online" : "Bridge Offline"}</span>
+              <span className="w-full truncate text-[10px] opacity-75">{hostOnline ? "Bridge Online" : "Bridge Offline"}</span>
             </button>
           </div>
         </div>
 
-        <div className="space-y-1">
-          <Label className="text-[11px] text-muted-foreground">Safety Approval Policy</Label>
+        <div className="min-w-0 space-y-1.5">
+          <Label className="text-[11px] font-medium text-muted-foreground">Safety Approval Policy</Label>
           <Select
             value={cfg?.approval_policy ?? "risky"}
             onValueChange={(v) => void patchSettings({ approval_policy: v as ComputerUseSettings["approval_policy"] })}
           >
-            <SelectTrigger className="h-7 text-xs">
+            <SelectTrigger className="h-8 w-full min-w-0 text-xs [&>span]:truncate">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="risky">Risky only (แนะนำ — ถามเฉพาะ JS/ล็อกอิน/แอปเสี่ยง)</SelectItem>
+              <SelectItem value="risky">Risky only (แนะนำ)</SelectItem>
               <SelectItem value="always">Always ask (ขออนุมัติทุก action)</SelectItem>
-              <SelectItem value="auto">Auto (รันอัตโนมัติตามกฎ Blocklist)</SelectItem>
+              <SelectItem value="auto">Auto (ตามกฎ Blocklist)</SelectItem>
             </SelectContent>
           </Select>
+          <p className="text-[10px] leading-snug text-muted-foreground">
+            {(cfg?.approval_policy ?? "risky") === "risky"
+              ? "ขออนุมัติเฉพาะจุดเสี่ยง เช่น รัน JS, ล็อกอิน/รหัสผ่าน หรือแอปอ่อนไหว"
+              : cfg?.approval_policy === "always"
+                ? "หยุดถามยืนยันก่อนทุกการคลิก พิมพ์ หรือควบคุมหน้าจอ"
+                : "ทำงานอัตโนมัติโดยยังบังคับกฎ Blocked Apps/Domains และ Corner Failsafe"}
+          </p>
         </div>
 
         {mode === "host" && hostOnline && (
-          <div className="flex flex-wrap gap-1.5 rounded-md border bg-muted/30 p-2">
-            <Button
-              type="button"
-              size="sm"
-              variant={status?.host?.permissions?.screen ? "secondary" : "outline"}
-              className="h-6 px-2 text-[10px]"
-              onClick={() => void requestPerm("screen")}
-            >
-              Screen: {status?.host?.permissions?.screen ? "OK ✓" : "Grant"}
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant={status?.host?.permissions?.input ? "secondary" : "outline"}
-              className="h-6 px-2 text-[10px]"
-              onClick={() => void requestPerm("input")}
-            >
-              Input: {status?.host?.permissions?.input ? "OK ✓" : "Grant"}
-            </Button>
+          <div className="space-y-1.5 rounded-lg border bg-muted/25 p-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-muted-foreground">สิทธิ์ macOS (Malaria Host Bridge)</span>
+              <button
+                type="button"
+                onClick={() => void requestPerm("recheck")}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
+                title="รีสตาร์ท Host Bridge เพื่ออัปเดตสถานะสิทธิ์ Screen Recording สดจาก macOS"
+              >
+                <RefreshCwIcon className="size-2.5" />
+                รีเช็ค
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                variant={screenOk ? "secondary" : "outline"}
+                className={cn(
+                  "h-7 w-full justify-between px-2 text-[11px]",
+                  screenOk
+                    ? "border border-emerald-500/25 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+                    : "border-amber-500/40 bg-amber-500/10 text-amber-800 hover:bg-amber-500/15 dark:text-amber-300",
+                )}
+                onClick={() => void requestPerm("screen")}
+              >
+                <span className="truncate">Screen</span>
+                <span className="shrink-0 font-medium">{screenOk ? "OK ✓" : "Grant"}</span>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={inputOk ? "secondary" : "outline"}
+                className={cn(
+                  "h-7 w-full justify-between px-2 text-[11px]",
+                  inputOk
+                    ? "border border-emerald-500/25 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+                    : "border-amber-500/40 bg-amber-500/10 text-amber-800 hover:bg-amber-500/15 dark:text-amber-300",
+                )}
+                onClick={() => void requestPerm("input")}
+              >
+                <span className="truncate">Input</span>
+                <span className="shrink-0 font-medium">{inputOk ? "OK ✓" : "Grant"}</span>
+              </Button>
+            </div>
           </div>
         )}
 
@@ -1071,14 +1115,14 @@ export function ComputerUseSettingsCard() {
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         <div className="grid gap-3 sm:grid-cols-3">
-          <div className="space-y-1">
+          <div className="min-w-0 space-y-1">
             <Label className="text-xs text-muted-foreground">Default Mode</Label>
             <Select
               value={cfg?.mode ?? "browser"}
               disabled={!cfg || saving}
               onValueChange={(v) => void save({ mode: v as ComputerUseSettings["mode"] })}
             >
-              <SelectTrigger className="h-8 text-xs">
+              <SelectTrigger className="h-8 w-full min-w-0 text-xs [&>span]:truncate">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -1087,14 +1131,14 @@ export function ComputerUseSettingsCard() {
               </SelectContent>
             </Select>
           </div>
-          <div className="space-y-1">
+          <div className="min-w-0 space-y-1">
             <Label className="text-xs text-muted-foreground">Safety Approval Policy</Label>
             <Select
               value={cfg?.approval_policy ?? "risky"}
               disabled={!cfg || saving}
               onValueChange={(v) => void save({ approval_policy: v as ComputerUseSettings["approval_policy"] })}
             >
-              <SelectTrigger className="h-8 text-xs">
+              <SelectTrigger className="h-8 w-full min-w-0 text-xs [&>span]:truncate">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -1104,14 +1148,14 @@ export function ComputerUseSettingsCard() {
               </SelectContent>
             </Select>
           </div>
-          <div className="space-y-1">
+          <div className="min-w-0 space-y-1">
             <Label className="text-xs text-muted-foreground">Coordinate Mode</Label>
             <Select
               value={cfg?.coordinates ?? "auto"}
               disabled={!cfg || saving}
               onValueChange={(v) => void save({ coordinates: v as ComputerUseSettings["coordinates"] })}
             >
-              <SelectTrigger className="h-8 text-xs">
+              <SelectTrigger className="h-8 w-full min-w-0 text-xs [&>span]:truncate">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>

@@ -3108,8 +3108,8 @@ export const api = {
   computerUseStatus: () => get<ComputerUseStatus>("/computer-use/status"),
   updateComputerUseSettings: (patch: Partial<ComputerUseSettings>) =>
     put<{ ok: boolean; settings: ComputerUseSettings }>("/computer-use/settings", patch),
-  computerUseRequestHostPermission: (kind: "screen" | "input") =>
-    post<{ ok: boolean; permissions?: { screen: boolean | null; input: boolean | null } }>(
+  computerUseRequestHostPermission: (kind: "screen" | "input" | "recheck") =>
+    post<{ ok: boolean; restarting?: boolean; permissions?: { screen: boolean | null; input: boolean | null } }>(
       `/computer-use/host/permissions/${kind}`,
     ),
   computerUseSessionState: (sessionKey: string, mode?: "browser" | "host") =>

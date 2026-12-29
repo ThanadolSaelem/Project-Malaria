@@ -335,16 +335,28 @@ def permissions() -> dict[str, Optional[bool]]:
     if cg is None:
         return {"screen": None, "input": None}
     screen_ok = bool(cg.CGPreflightScreenCaptureAccess()) if hasattr(cg, "CGPreflightScreenCaptureAccess") else None
-    ax_ok = bool(cg.AXIsProcessTrusted()) if hasattr(cg, "AXIsProcessTrusted") else False
-    post_ok = bool(cg.CGPreflightPostEventAccess()) if hasattr(cg, "CGPreflightPostEventAccess") else False
-    # Match Unsloth macos.py: either AX trust or CGPostEvent preflight means input posting is allowed
-    input_ok = bool(ax_ok or post_ok)
+    # AXIsProcessTrusted() reflects Accessibility toggles LIVE without process restart,
+    # whereas CGPreflightPostEventAccess() is cached True for the process lifetime after a revoke!
+    if hasattr(cg, "AXIsProcessTrusted"):
+        input_ok: Optional[bool] = bool(cg.AXIsProcessTrusted())
+    elif hasattr(cg, "CGPreflightPostEventAccess"):
+        input_ok = bool(cg.CGPreflightPostEventAccess())
+    else:
+        input_ok = None
     return {"screen": True if screen_ok is None else screen_ok, "input": input_ok}
 
 
 def request_permission(kind: str) -> dict[str, Any]:
     if sys.platform != "darwin":
         return {"ok": False, "error": "Host desktop bridge requires macOS"}
+    if kind == "recheck":
+        # macOS caches CGPreflightScreenCaptureAccess() per-process lifetime; exiting cleanly
+        # lets launchd (KeepAlive=true) respawn a fresh PID in <0.5s with live TCC state.
+        def _respawn():
+            time.sleep(0.15)
+            os._exit(0)
+        threading.Thread(target=_respawn, daemon=True).start()
+        return {"ok": True, "restarting": True, "permissions": permissions()}
     cg, _ = _ensure_frameworks()
     if kind == "screen":
         if cg is not None and hasattr(cg, "CGRequestScreenCaptureAccess"):

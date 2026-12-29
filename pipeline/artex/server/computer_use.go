@@ -1625,8 +1625,8 @@ func (s *Server) compUseUpdateSettings(w http.ResponseWriter, r *http.Request) {
 // POST /api/computer-use/host/permissions/{kind}
 func (s *Server) compUseHostRequestPermission(w http.ResponseWriter, r *http.Request) {
 	kind := strings.TrimSpace(r.PathValue("kind"))
-	if kind != "screen" && kind != "input" {
-		writeErr(w, 400, "kind must be 'screen' or 'input'")
+	if kind != "screen" && kind != "input" && kind != "recheck" {
+		writeErr(w, 400, "kind must be 'screen', 'input', or 'recheck'")
 		return
 	}
 	cfg := s.getComputerUseSettings()
