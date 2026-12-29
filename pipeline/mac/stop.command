@@ -42,9 +42,10 @@ else
   echo "  [WARN] ข้าม docker compose down (Docker Desktop ไม่พร้อม)"
 fi
 
-echo "[2/3] ปิด Host Services (:8010, :8005) และ LAN IP Watcher…"
+echo "[2/3] ปิด Host Services (:8010, :8005), Floating Overlay และ LAN IP Watcher…"
 if [ "$(uname -s)" = "Darwin" ]; then
   launchctl bootout "gui/$(id -u)/com.projectmalaria.control-plane" 2>/dev/null || true
+  pkill -f "Project-Malaria/MalariaOverlay" 2>/dev/null || true
 fi
 stop_listen_port "${CONTROL_PORT:-8010}" "Model Studio API (control_plane.py)"
 stop_listen_port "${WATCH_PORT:-8005}"   "Observer Dashboard (summarize-watch.py)"

@@ -35,6 +35,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Optional
 
 HERE = Path(__file__).resolve().parent
 MAC_DIR = HERE / "mac"
@@ -3228,6 +3229,13 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": str(e)}, status=500)
             return
 
+        if path == "/api/computer-use/overlay/state":
+            conv_id = (qs.get("conv_id") or [""])[0].strip()
+            sub = "/state" + (f"?conv_id={urllib.parse.quote(conv_id)}" if conv_id else "")
+            code, payload = _proxy_artex_overlay("GET", sub)
+            self._send_json(payload, status=code)
+            return
+
         self._send_json({"error": f"Not found: {path}"}, status=404)
 
     def do_POST(self):
@@ -3662,6 +3670,16 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             self._send_json(res, status=status)
             return
 
+        if path == "/api/computer-use/overlay/send":
+            code, payload = _proxy_artex_overlay("POST", "/send", body)
+            self._send_json(payload, status=code)
+            return
+
+        if path == "/api/computer-use/overlay/control":
+            code, payload = _proxy_artex_overlay("POST", "/control", body)
+            self._send_json(payload, status=code)
+            return
+
         if path == "/api/model-studio/web-intel/dedup-mine":
             res = bugtrace_upgrades.dedup_and_mine_js(body)
             self._send_json(res, status=200 if res.get("ok") else 400)
@@ -3697,16 +3715,94 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
         self._send_json({"ok": False, "error": f"Not found: {path}"}, status=404)
 
 
+_OVERLAY_PROC: Optional[subprocess.Popen] = None
+
+
+def _read_overlay_token() -> str:
+    tok_file = HERE / "artex" / "data" / ".overlay_token"
+    try:
+        return tok_file.read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
+
+
+def _proxy_artex_overlay(method: str, subpath: str, body: Optional[dict] = None) -> tuple[int, dict]:
+    artex_base = os.environ.get("ARTEX_LOCAL_URL", "http://127.0.0.1:8787").rstrip("/")
+    tok = _read_overlay_token()
+    if not tok:
+        return 503, {"visible": False, "error": "ARTEX overlay token not ready"}
+    url = f"{artex_base}/api/computer-use/overlay{subpath}"
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"X-Overlay-Token": tok}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            raw = resp.read().decode("utf-8", "ignore")
+            return resp.status, json.loads(raw) if raw else {"ok": True}
+    except urllib.error.HTTPError as he:
+        raw = he.read().decode("utf-8", "ignore")
+        try:
+            return he.code, json.loads(raw)
+        except Exception:
+            return he.code, {"visible": False, "error": raw or str(he)}
+    except Exception as e:
+        return 502, {"visible": False, "error": f"ARTEX unreachable: {e}"}
+
+
+def _start_macos_overlay_supervisor():
+    """Supervise the native macOS SwiftUI Floating Overlay process when built on macOS."""
+    if sys.platform != "darwin" or os.environ.get("MALARIA_DISABLE_OVERLAY") == "1":
+        return
+    candidates = [
+        Path.home() / "Library" / "Application Support" / "Project-Malaria" / "MalariaOverlay",
+        Path.home() / "Applications" / "Malaria Host Bridge.app" / "Contents" / "MacOS" / "MalariaOverlay",
+    ]
+    overlay_bin = next((p for p in candidates if p.is_file()), None)
+    if overlay_bin is None:
+        return
+
+    def _loop():
+        global _OVERLAY_PROC
+        while True:
+            try:
+                if not overlay_bin.is_file():
+                    return
+                if _OVERLAY_PROC is None or _OVERLAY_PROC.poll() is not None:
+                    env = dict(os.environ)
+                    env["MALARIA_CONTROL_PLANE_URL"] = f"http://127.0.0.1:{CONTROL_PORT}"
+                    env["MALARIA_WEB_URL"] = os.environ.get("MALARIA_WEB_URL", "http://127.0.0.1:3000/chat")
+                    _OVERLAY_PROC = subprocess.Popen(
+                        [str(overlay_bin)],
+                        env=env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=sys.stderr,
+                    )
+            except Exception as e:
+                print(f"[overlay] spawn failed: {e}", file=sys.stderr)
+            time.sleep(4.0)
+
+    threading.Thread(target=_loop, daemon=True).start()
+
+
 def main():
     print(
         f"[n8n-bridge] Headless n8n Backend Bridge & Dual-Brain Relay API listening on :{CONTROL_PORT} (UI -> http://localhost:5678)",
         file=sys.stderr,
     )
+    _start_macos_overlay_supervisor()
     server = ThreadingHTTPServer((CONTROL_HOST, CONTROL_PORT), ControlPlaneHandler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        if _OVERLAY_PROC is not None and _OVERLAY_PROC.poll() is None:
+            try:
+                _OVERLAY_PROC.terminate()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

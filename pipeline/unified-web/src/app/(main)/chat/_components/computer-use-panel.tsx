@@ -968,7 +968,7 @@ export function ComputerUseComposerButton({
         </div>
 
         {mode === "host" && hostOnline && (
-          <div className="space-y-1.5 rounded-lg border bg-muted/25 p-2.5">
+          <div className="space-y-2 rounded-lg border bg-muted/25 p-2.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] font-medium text-muted-foreground">สิทธิ์ macOS (Malaria Host Bridge)</span>
               <button
@@ -1012,6 +1012,24 @@ export function ComputerUseComposerButton({
                 <span className="truncate">Input</span>
                 <span className="shrink-0 font-medium">{inputOk ? "OK ✓" : "Grant"}</span>
               </Button>
+            </div>
+            <div className="space-y-1.5 border-t pt-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-foreground">Floating Overlay + Mini-Chat</span>
+                <Switch
+                  checked={cfg?.overlay_enabled ?? true}
+                  disabled={saving}
+                  onCheckedChange={(v) => void patchSettings({ overlay_enabled: v })}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-muted-foreground">กรอบเรืองแสงรอบจอ (Zoom/Teams)</span>
+                <Switch
+                  checked={cfg?.overlay_glow ?? true}
+                  disabled={saving || !(cfg?.overlay_enabled ?? true)}
+                  onCheckedChange={(v) => void patchSettings({ overlay_glow: v })}
+                />
+              </div>
             </div>
           </div>
         )}
@@ -1209,6 +1227,31 @@ export function ComputerUseSettingsCard() {
               }
               placeholder="1Password, Keychain Access"
               className="h-8 text-xs"
+            />
+          </div>
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="flex items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3 py-2 text-xs">
+            <div className="space-y-0.5">
+              <div className="font-medium">Floating Overlay + Mini-Chat (Host Mac)</div>
+              <p className="text-[11px] text-muted-foreground">แถบสถานะลอยสไตล์ Zoom/Teams พร้อมแชทสั่งงานต่อได้ทุกหน้าต่าง (ล่องหนต่อสายตา AI)</p>
+            </div>
+            <Switch
+              checked={cfg?.overlay_enabled ?? true}
+              disabled={!cfg || saving}
+              onCheckedChange={(v) => void save({ overlay_enabled: v })}
+            />
+          </div>
+          <div className="flex items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3 py-2 text-xs">
+            <div className="space-y-0.5">
+              <div className="font-medium">กรอบเรืองแสงรอบจอ (Screen-Share Glow)</div>
+              <p className="text-[11px] text-muted-foreground">เส้นขอบสีเขียวมรกต/อำพันรอบหน้าจอระหว่างที่ AI กำลังคุมเครื่อง</p>
+            </div>
+            <Switch
+              checked={cfg?.overlay_glow ?? true}
+              disabled={!cfg || saving || !(cfg?.overlay_enabled ?? true)}
+              onCheckedChange={(v) => void save({ overlay_glow: v })}
             />
           </div>
         </div>

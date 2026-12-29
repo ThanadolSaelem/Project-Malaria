@@ -1082,7 +1082,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/enterprise/siem/health", s.enterpriseSIEMHealth)
 	mux.HandleFunc("GET /api/enterprise/ha/status", s.enterpriseHAStatus)
 
-	// Computer Use (Interactive Sandboxed Browser + Host macOS Desktop Bridge)
+	// Computer Use (Interactive Sandboxed Browser + Host macOS Desktop Bridge + Native Overlay)
+	s.computerUse() // eagerly initialize .overlay_token for the native macOS overlay app
 	mux.HandleFunc("GET /api/computer-use/status", s.compUseStatus)
 	mux.HandleFunc("PUT /api/computer-use/settings", s.compUseUpdateSettings)
 	mux.HandleFunc("POST /api/computer-use/host/permissions/{kind}", s.compUseHostRequestPermission)
@@ -1090,6 +1091,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/computer-use/session/{key}/screenshot", s.compUseSessionScreenshot)
 	mux.HandleFunc("POST /api/computer-use/session/{key}/interact", s.compUseSessionInteract)
 	mux.HandleFunc("POST /api/computer-use/session/{key}/stop", s.compUseSessionStop)
+	mux.HandleFunc("GET /api/computer-use/overlay/state", s.compUseOverlayState)
+	mux.HandleFunc("POST /api/computer-use/overlay/send", s.compUseOverlaySend)
+	mux.HandleFunc("POST /api/computer-use/overlay/control", s.compUseOverlayControl)
 
 	// Group 3: Central Signed Policy, Committed Suppressions, Git PR Sentinels & Ticket Sync
 	mux.HandleFunc("GET /api/enterprise/central-policy", s.enterpriseGetCentralPolicy)

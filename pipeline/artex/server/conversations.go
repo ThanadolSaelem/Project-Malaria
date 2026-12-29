@@ -571,6 +571,8 @@ func (s *Server) runConversationTurnWithUser(ctx context.Context, cancel context
 		webSearch = a.WebSearch
 	}
 	sessionID := s.convBusyKey(c.ID) // "conv-<id>" transcript session
+	s.computerUse().noteTurnStart(c.ID)
+	defer s.computerUse().noteTurnEnd(c.ID)
 	defer s.convStream().Publish(c.ID, agent.StreamPreviewEvent{Kind: "clear"})
 	emit := func(rec db.Activity) {
 		if _, err := pg.AppendConvActivity(c.ID, rec); err != nil {

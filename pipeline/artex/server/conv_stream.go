@@ -111,6 +111,24 @@ func (h *convStreamHub) Publish(convID int64, ev agent.StreamPreviewEvent) {
 	h.mu.Unlock()
 }
 
+func (h *convStreamHub) Snapshot(convID int64) convLiveSnapshot {
+	if h == nil || convID <= 0 {
+		return convLiveSnapshot{}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	st := h.states[convID]
+	if st == nil {
+		return convLiveSnapshot{}
+	}
+	return convLiveSnapshot{
+		Active:        st.active,
+		Thinking:      st.thinking.String(),
+		Text:          st.text.String(),
+		ToolPreparing: st.toolPreparing,
+	}
+}
+
 func (h *convStreamHub) Subscribe(convID int64) (convLiveSnapshot, <-chan agent.StreamPreviewEvent, func()) {
 	ch := make(chan agent.StreamPreviewEvent, 256)
 	h.mu.Lock()

@@ -297,6 +297,7 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 		if strings.HasPrefix(p, "/api/auth/") ||
 			p == "/api/health" ||
 			strings.HasPrefix(p, "/api/scim/v2/") ||
+			strings.HasPrefix(p, "/api/computer-use/overlay/") ||
 			p == "/api/enterprise/sentinels/webhook" {
 			h.ServeHTTP(w, r)
 			return

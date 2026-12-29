@@ -2145,6 +2145,8 @@ export interface ComputerUseSettings {
   mode: "browser" | "host";
   approval_policy: "risky" | "always" | "auto";
   coordinates: "auto" | "pixels" | "grid";
+  overlay_enabled?: boolean;
+  overlay_glow?: boolean;
   host_url: string;
   allowed_domains: string[];
   blocked_domains: string[];

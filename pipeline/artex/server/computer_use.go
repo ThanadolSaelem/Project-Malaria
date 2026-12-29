@@ -4,7 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,11 +46,22 @@ type ComputerUseSettings struct {
 	Mode           string   `json:"mode"`            // "browser" (default) | "host"
 	ApprovalPolicy string   `json:"approval_policy"` // "risky" (default) | "always" | "auto"
 	Coordinates    string   `json:"coordinates"`     // "auto" (default) | "pixels" | "grid"
+	OverlayEnabled *bool    `json:"overlay_enabled"` // native macOS floating overlay in Host mode (default true)
+	OverlayGlow    *bool    `json:"overlay_glow"`    // Zoom/Teams-style glowing screen border (default true)
 	HostURL        string   `json:"host_url"`
 	AllowedDomains []string `json:"allowed_domains"`
 	BlockedDomains []string `json:"blocked_domains"`
 	AllowedApps    []string `json:"allowed_apps"`
 	BlockedApps    []string `json:"blocked_apps"`
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func boolValOr(p *bool, def bool) bool {
+	if p == nil {
+		return def
+	}
+	return *p
 }
 
 func defaultComputerUseSettings() ComputerUseSettings {
@@ -60,6 +74,8 @@ func defaultComputerUseSettings() ComputerUseSettings {
 		Mode:           "browser",
 		ApprovalPolicy: "risky",
 		Coordinates:    "auto",
+		OverlayEnabled: boolPtr(true),
+		OverlayGlow:    boolPtr(true),
 		HostURL:        hostURL,
 		AllowedDomains: []string{},
 		BlockedDomains: []string{},
@@ -78,6 +94,12 @@ func normalizeComputerUseSettings(in ComputerUseSettings) ComputerUseSettings {
 	}
 	if in.Coordinates != "auto" && in.Coordinates != "pixels" && in.Coordinates != "grid" {
 		in.Coordinates = def.Coordinates
+	}
+	if in.OverlayEnabled == nil {
+		in.OverlayEnabled = boolPtr(true)
+	}
+	if in.OverlayGlow == nil {
+		in.OverlayGlow = boolPtr(true)
 	}
 	in.HostURL = strings.TrimRight(strings.TrimSpace(in.HostURL), "/")
 	if in.HostURL == "" {
@@ -644,14 +666,32 @@ type browserCachedFrame struct {
 }
 
 type computerUseManager struct {
-	browser    *browserDaemon
-	httpClient *http.Client
+	browser      *browserDaemon
+	httpClient   *http.Client
+	overlayToken string
 
-	stateMu      sync.RWMutex
-	paused       map[string]bool                // sessionKey -> true when user clicked Takeover / Pause AI
-	activeMode   map[string]string              // sessionKey -> last used mode ("browser" | "host")
-	lastUsedAt   map[string]int64               // sessionKey -> unix ms of last AI/human activity
-	browserCache map[string]*browserCachedFrame // sessionKey -> instant RAM cache for UI polling (<1ms)
+	stateMu        sync.RWMutex
+	paused         map[string]bool                // sessionKey -> true when user clicked Takeover / Pause AI
+	activeMode     map[string]string              // sessionKey -> last used mode ("browser" | "host")
+	lastUsedAt     map[string]int64               // sessionKey -> unix ms of last AI/human activity
+	browserCache   map[string]*browserCachedFrame // sessionKey -> instant RAM cache for UI polling (<1ms)
+	turnStartedAt  map[int64]int64                // convID -> unix ms when current turn started
+	turnStepCount  map[int64]int                  // convID -> computer_use calls in current turn
+	turnActionText map[int64]string               // convID -> human-readable latest action label
+	lastConvID     int64                          // most recent conversation touched by turn or computer_use
+}
+
+func generateOverlayToken(dataDir string) string {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("malaria-ovl-%d", time.Now().UnixNano())
+	}
+	tok := hex.EncodeToString(b[:])
+	if dataDir != "" {
+		_ = os.MkdirAll(dataDir, 0o755)
+		_ = os.WriteFile(filepath.Join(dataDir, ".overlay_token"), []byte(tok+"\n"), 0o600)
+	}
+	return tok
 }
 
 func (s *Server) computerUse() *computerUseManager {
@@ -673,15 +713,92 @@ func (s *Server) computerUse() *computerUseManager {
 			dataDir = s.m.dir
 		}
 		s.compUse = &computerUseManager{
-			browser:      newBrowserDaemon(dataDir, proxyURL),
-			httpClient:   &http.Client{Timeout: 25 * time.Second},
-			paused:       map[string]bool{},
-			activeMode:   map[string]string{},
-			lastUsedAt:   map[string]int64{},
-			browserCache: map[string]*browserCachedFrame{},
+			browser:        newBrowserDaemon(dataDir, proxyURL),
+			httpClient:     &http.Client{Timeout: 25 * time.Second},
+			overlayToken:   generateOverlayToken(dataDir),
+			paused:         map[string]bool{},
+			activeMode:     map[string]string{},
+			lastUsedAt:     map[string]int64{},
+			browserCache:   map[string]*browserCachedFrame{},
+			turnStartedAt:  map[int64]int64{},
+			turnStepCount:  map[int64]int{},
+			turnActionText: map[int64]string{},
 		}
 	})
 	return s.compUse
+}
+
+func (m *computerUseManager) noteTurnStart(convID int64) {
+	if m == nil || convID <= 0 {
+		return
+	}
+	m.stateMu.Lock()
+	m.lastConvID = convID
+	m.turnStartedAt[convID] = time.Now().UnixMilli()
+	m.turnStepCount[convID] = 0
+	m.turnActionText[convID] = "AI กำลังคิด…"
+	m.stateMu.Unlock()
+}
+
+func (m *computerUseManager) noteTurnAction(convID int64, label string) {
+	if m == nil || convID <= 0 {
+		return
+	}
+	m.stateMu.Lock()
+	m.lastConvID = convID
+	m.turnStepCount[convID]++
+	if strings.TrimSpace(label) != "" {
+		m.turnActionText[convID] = strings.TrimSpace(label)
+	}
+	m.stateMu.Unlock()
+}
+
+func (m *computerUseManager) noteTurnEnd(convID int64) {
+	if m == nil || convID <= 0 {
+		return
+	}
+	m.stateMu.Lock()
+	delete(m.turnStartedAt, convID)
+	delete(m.turnActionText, convID)
+	m.stateMu.Unlock()
+}
+
+func describeComputerUseStepForOverlay(in computerUseToolInput, steps []computerUseAction) string {
+	if w := strings.TrimSpace(in.Why); w != "" {
+		return w
+	}
+	if len(steps) == 0 {
+		return "กำลังใช้งาน Computer Use…"
+	}
+	st := steps[0]
+	switch st.Action {
+	case "navigate":
+		return "กำลังเปิด " + firstLine(st.URL, 60)
+	case "open_app":
+		return "กำลังเปิดแอป " + st.Name
+	case "click", "double_click", "triple_click", "right_click":
+		if st.Ref != "" {
+			return "กำลังคลิก [" + st.Ref + "]"
+		}
+		if st.X != nil && st.Y != nil {
+			return fmt.Sprintf("กำลังคลิก (%.0f, %.0f)", *st.X, *st.Y)
+		}
+		return "กำลังคลิกหน้าจอ"
+	case "type", "fill":
+		return "กำลังพิมพ์ \"" + firstLine(st.Text, 30) + "\""
+	case "key":
+		return "กำลังกดคีย์ " + st.Keys
+	case "scroll":
+		return "กำลังเลื่อนหน้าจอ (" + st.Direction + ")"
+	case "zoom":
+		return "กำลังขยายดูรายละเอียดหน้าจอ"
+	case "screenshot":
+		return "กำลังดูภาพหน้าจอ"
+	case "find":
+		return "กำลังค้นหา \"" + firstLine(st.Query, 30) + "\""
+	default:
+		return "กำลังทำ " + st.Action
+	}
 }
 
 func (m *computerUseManager) updateBrowserCacheFromExec(sessionKey string, raw json.RawMessage) {
@@ -1121,6 +1238,9 @@ func (s *Server) toolComputerUse() actool.CoreTool {
 
 		modelName := s.activeModelNameForContext(ctx)
 		coordMode := detectCoordMode(cfg.Coordinates, modelName)
+		if convID := intercept.ConvIDFromContext(ctx); convID > 0 {
+			s.computerUse().noteTurnAction(convID, describeComputerUseStepForOverlay(in, steps))
+		}
 
 		if target == "host" {
 			return s.executeHostComputerUse(ctx, sessionKey, steps, coordMode, cfg, raw)
@@ -1582,6 +1702,8 @@ func (s *Server) compUseUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		Mode           *string   `json:"mode"`
 		ApprovalPolicy *string   `json:"approval_policy"`
 		Coordinates    *string   `json:"coordinates"`
+		OverlayEnabled *bool     `json:"overlay_enabled"`
+		OverlayGlow    *bool     `json:"overlay_glow"`
 		HostURL        *string   `json:"host_url"`
 		AllowedDomains *[]string `json:"allowed_domains"`
 		BlockedDomains *[]string `json:"blocked_domains"`
@@ -1603,6 +1725,12 @@ func (s *Server) compUseUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if patch.Coordinates != nil {
 		cur.Coordinates = *patch.Coordinates
+	}
+	if patch.OverlayEnabled != nil {
+		cur.OverlayEnabled = boolPtr(*patch.OverlayEnabled)
+	}
+	if patch.OverlayGlow != nil {
+		cur.OverlayGlow = boolPtr(*patch.OverlayGlow)
 	}
 	if patch.HostURL != nil {
 		cur.HostURL = *patch.HostURL
@@ -1913,6 +2041,328 @@ func (s *Server) compUseSessionStop(w http.ResponseWriter, r *http.Request) {
 		_, _ = s.computerUse().browser.call(r.Context(), "close_session", map[string]any{"session": key})
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "paused": !req.Close, "closed": req.Close})
+}
+
+// --- Native macOS Floating Overlay Relay Endpoints (/api/computer-use/overlay/*) ---
+
+func (s *Server) checkOverlayToken(r *http.Request) bool {
+	expected := s.computerUse().overlayToken
+	got := strings.TrimSpace(r.Header.Get("X-Overlay-Token"))
+	if expected == "" || got == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(got)) == 1
+}
+
+func (s *Server) resolveOverlayConversation(requestedID int64) *db.Conversation {
+	if s.m == nil || s.m.pg == nil {
+		return nil
+	}
+	pg := s.m.pg
+	if requestedID > 0 {
+		if c, err := pg.GetConversation(requestedID); err == nil && c != nil {
+			return c
+		}
+	}
+	// Prefer any currently running interactive conversation
+	s.chatMu.Lock()
+	var busyConvID int64
+	for k, busy := range s.chatBusy {
+		if busy && strings.HasPrefix(k, "conv-") {
+			if id, err := strconv.ParseInt(strings.TrimPrefix(k, "conv-"), 10, 64); err == nil && id > busyConvID {
+				busyConvID = id
+			}
+		}
+	}
+	s.chatMu.Unlock()
+	if busyConvID > 0 {
+		if c, err := pg.GetConversation(busyConvID); err == nil && c != nil {
+			return c
+		}
+	}
+	// Next prefer the last conversation touched by a turn
+	s.computerUse().stateMu.RLock()
+	lastID := s.computerUse().lastConvID
+	s.computerUse().stateMu.RUnlock()
+	if lastID > 0 {
+		if c, err := pg.GetConversation(lastID); err == nil && c != nil && c.AgentKey != "reporter" {
+			return c
+		}
+	}
+	// Otherwise pick the most recently updated interactive conversation
+	if list, err := pg.ListConversations(); err == nil && len(list) > 0 {
+		for _, c := range list {
+			if c.AgentKey != "reporter" {
+				return c
+			}
+		}
+		return list[0]
+	}
+	return nil
+}
+
+// GET /api/computer-use/overlay/state
+func (s *Server) compUseOverlayState(w http.ResponseWriter, r *http.Request) {
+	if !s.checkOverlayToken(r) {
+		writeErr(w, 401, "invalid overlay token")
+		return
+	}
+	cfg := s.getComputerUseSettings()
+	reqConvID, _ := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("conv_id")), 10, 64)
+	conv := s.resolveOverlayConversation(reqConvID)
+
+	var convID int64
+	var convTitle, agentKey string
+	var running, paused bool
+	var startedAt int64
+	var stepCount int
+	var actionText string
+	var live convLiveSnapshot
+	type ovlMessage struct {
+		ID        int64  `json:"id"`
+		Kind      string `json:"kind"`
+		Tool      string `json:"tool,omitempty"`
+		IsError   bool   `json:"is_error"`
+		Summary   string `json:"summary"`
+		CreatedMs int64  `json:"created_ms"`
+	}
+	msgs := make([]ovlMessage, 0)
+	type ovlApproval struct {
+		ID       int64  `json:"id"`
+		ToolName string `json:"tool_name"`
+		Reason   string `json:"reason"`
+		Preview  string `json:"preview"`
+	}
+	approvals := make([]ovlApproval, 0)
+
+	if conv != nil {
+		convID = conv.ID
+		convTitle = conv.Title
+		agentKey = conv.AgentKey
+		busyKey := s.convBusyKey(conv.ID)
+		s.chatMu.Lock()
+		running = s.chatBusy[busyKey]
+		s.chatMu.Unlock()
+		paused = s.computerUse().isPaused(busyKey)
+		s.computerUse().stateMu.RLock()
+		startedAt = s.computerUse().turnStartedAt[conv.ID]
+		stepCount = s.computerUse().turnStepCount[conv.ID]
+		actionText = s.computerUse().turnActionText[conv.ID]
+		s.computerUse().stateMu.RUnlock()
+		live = s.convStream().Snapshot(conv.ID)
+
+		if s.m != nil && s.m.pg != nil {
+			if items, _, err := s.m.pg.ConvActivityPage(conv.ID, 0, 30); err == nil {
+				for _, it := range items {
+					if it.Kind == "tool_result" && !it.IsError {
+						continue // keep overlay mini-chat concise; errors & tool_use chips stay visible
+					}
+					txt := strings.TrimSpace(it.Summary)
+					if (it.Kind == "user" || it.Kind == "result" || it.Kind == "text") && strings.TrimSpace(it.Detail) != "" && !strings.HasPrefix(strings.TrimSpace(it.Detail), "{") {
+						txt = strings.TrimSpace(it.Detail)
+					}
+					if len([]rune(txt)) > 600 {
+						rs := []rune(txt)
+						txt = string(rs[:600]) + "…"
+					}
+					msgs = append(msgs, ovlMessage{
+						ID:        it.ID,
+						Kind:      it.Kind,
+						Tool:      it.Tool,
+						IsError:   it.IsError,
+						Summary:   txt,
+						CreatedMs: it.CreatedAt.UnixMilli(),
+					})
+				}
+			}
+		}
+	}
+
+	if s.m != nil && s.m.pg != nil {
+		if pend, err := s.m.pg.ListPendingIntercepts(); err == nil {
+			for _, p := range pend {
+				if p.Status != "pending" {
+					continue
+				}
+				if convID > 0 && p.ConversationID != nil && *p.ConversationID != convID {
+					continue
+				}
+				preview := firstLine(string(p.ToolInput), 140)
+				approvals = append(approvals, ovlApproval{
+					ID:       p.ID,
+					ToolName: p.ToolName,
+					Reason:   firstLine(p.Reason, 160),
+					Preview:  preview,
+				})
+			}
+		}
+	}
+
+	phase := "idle"
+	statusText := "Host Mac พร้อมใช้งาน"
+	switch {
+	case len(approvals) > 0:
+		phase = "waiting_approval"
+		statusText = "รออนุมัติ: " + approvals[0].ToolName
+	case paused:
+		phase = "paused"
+		statusText = "Takeover · พักการควบคุมของ AI"
+	case running:
+		if live.ToolPreparing != "" {
+			phase = "acting"
+			statusText = "กำลังเตรียม " + live.ToolPreparing + "…"
+		} else if actionText != "" && actionText != "AI กำลังคิด…" {
+			phase = "acting"
+			statusText = actionText
+		} else {
+			phase = "thinking"
+			statusText = "AI กำลังคิด…"
+		}
+	}
+
+	overlayOn := boolValOr(cfg.OverlayEnabled, true)
+	glowOn := boolValOr(cfg.OverlayGlow, true)
+	visible := cfg.Enabled && cfg.Mode == "host" && overlayOn
+
+	writeJSON(w, 200, map[string]any{
+		"visible":            visible,
+		"enabled":            cfg.Enabled,
+		"mode":               cfg.Mode,
+		"overlay_enabled":    overlayOn,
+		"overlay_glow":       glowOn,
+		"conversation_id":    convID,
+		"conversation_title": convTitle,
+		"agent_key":          agentKey,
+		"running":            running,
+		"paused":             paused,
+		"started_at_ms":      startedAt,
+		"status_phase":       phase,
+		"status_text":        statusText,
+		"step_count":         stepCount,
+		"live_thinking":      firstLine(live.Thinking, 160),
+		"live_text":          live.Text,
+		"tool_preparing":     live.ToolPreparing,
+		"pending_approvals":  approvals,
+		"messages":           msgs,
+	})
+}
+
+// POST /api/computer-use/overlay/send
+func (s *Server) compUseOverlaySend(w http.ResponseWriter, r *http.Request) {
+	if !s.checkOverlayToken(r) {
+		writeErr(w, 401, "invalid overlay token")
+		return
+	}
+	if s.m == nil || s.m.pg == nil {
+		writeErr(w, 503, "database unavailable")
+		return
+	}
+	var req struct {
+		ConversationID int64  `json:"conversation_id"`
+		Message        string `json:"message"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	msg := strings.TrimSpace(req.Message)
+	if msg == "" {
+		writeErr(w, 400, "message cannot be empty")
+		return
+	}
+	pg := s.m.pg
+	c := s.resolveOverlayConversation(req.ConversationID)
+	if c == nil {
+		created, err := pg.CreateConversation("auto", firstLine(msg, 40), nil)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		c = created
+	}
+	if s.resolveChatAgent(c) == nil {
+		writeErr(w, 503, s.chatUnavailableReason())
+		return
+	}
+	busyKey := s.convBusyKey(c.ID)
+	s.chatMu.Lock()
+	if s.chatBusy[busyKey] {
+		s.chatMu.Unlock()
+		writeErr(w, 409, "AI กำลังทำงานรอบก่อนหน้าอยู่ กรุณารอสักครู่หรือกดหยุดก่อน")
+		return
+	}
+	s.chatBusy[busyKey] = true
+	s.chatMu.Unlock()
+
+	ua := db.Activity{
+		Worker:  c.AgentKey,
+		Kind:    "user",
+		Summary: firstLine(msg, 200),
+		Detail:  msg,
+	}
+	_, _ = pg.AppendConvActivity(c.ID, ua)
+	if c.Title == "" || c.Title == "New conversation" {
+		_ = pg.RenameConversation(c.ID, firstLine(msg, 40))
+	}
+	_ = pg.TouchConversation(c.ID)
+	s.computerUse().setPaused(busyKey, false)
+	s.runConversationWithAttachments(c, msg, busyKey, msg, nil)
+	writeJSON(w, 202, map[string]any{"ok": true, "conversation_id": c.ID})
+}
+
+// POST /api/computer-use/overlay/control
+func (s *Server) compUseOverlayControl(w http.ResponseWriter, r *http.Request) {
+	if !s.checkOverlayToken(r) {
+		writeErr(w, 401, "invalid overlay token")
+		return
+	}
+	var req struct {
+		Action         string `json:"action"` // "stop" | "pause" | "resume" | "decide"
+		ConversationID int64  `json:"conversation_id"`
+		PendingID      int64  `json:"pending_id"`
+		Decision       string `json:"decision"` // "allowed" | "denied"
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	c := s.resolveOverlayConversation(req.ConversationID)
+	busyKey := "default"
+	if c != nil {
+		busyKey = s.convBusyKey(c.ID)
+	}
+	switch strings.ToLower(strings.TrimSpace(req.Action)) {
+	case "stop":
+		s.chatMu.Lock()
+		cancel := s.chatCancel[busyKey]
+		s.chatMu.Unlock()
+		if cancel != nil {
+			cancel(agent.AbortChatStoppedByUser)
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "status": "stopping"})
+	case "pause":
+		s.computerUse().setPaused(busyKey, true)
+		writeJSON(w, 200, map[string]any{"ok": true, "paused": true})
+	case "resume":
+		s.computerUse().setPaused(busyKey, false)
+		writeJSON(w, 200, map[string]any{"ok": true, "paused": false})
+	case "decide":
+		if req.PendingID <= 0 || (req.Decision != "allowed" && req.Decision != "denied") {
+			writeErr(w, 400, "pending_id and decision ('allowed'|'denied') required")
+			return
+		}
+		if s.m == nil || s.m.interceptor == nil {
+			writeErr(w, 503, "interceptor unavailable")
+			return
+		}
+		if err := s.m.interceptor.Decide(req.PendingID, req.Decision == "allowed", "overlay-user", "127.0.0.1"); err != nil {
+			writeErr(w, 409, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "decided": req.Decision})
+	default:
+		writeErr(w, 400, "unknown action: "+req.Action)
+	}
 }
 
 // Unused import guard for db if needed later.

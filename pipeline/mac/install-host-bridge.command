@@ -50,9 +50,10 @@ log() {
 
 if [ "$UNINSTALL" -eq 1 ]; then
   launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
+  pkill -f "Project-Malaria/MalariaOverlay" 2>/dev/null || true
   rm -f "$PLIST"
-  rm -rf "$APP_DIR"
-  log "[OK] ถอด LaunchAgent ${LABEL} และ ${APP_NAME}.app ออกแล้ว"
+  rm -rf "$APP_DIR" "$HOME/Library/Application Support/Project-Malaria/MalariaOverlay" "$HOME/Library/Application Support/Project-Malaria/.overlay-src.sha256"
+  log "[OK] ถอด LaunchAgent ${LABEL}, ${APP_NAME}.app และ Overlay ออกแล้ว"
   exit 0
 fi
 
@@ -174,7 +175,33 @@ CEOF
   fi
 fi
 
-# Stop any ad-hoc control_plane.py process (e.g. launched from IDE/Terminal) before handing off to launchd
+# Build standalone Native SwiftUI Floating Overlay binary outside Malaria Host Bridge.app
+# (keeps Malaria Host Bridge.app's codesign hash untouched so existing macOS TCC grants never reset!)
+OVERLAY_SRC="$HERE/overlay/MalariaOverlay.swift"
+OVERLAY_SUPPORT_DIR="$HOME/Library/Application Support/Project-Malaria"
+OVERLAY_BIN="$OVERLAY_SUPPORT_DIR/MalariaOverlay"
+OVERLAY_HASH_FILE="$OVERLAY_SUPPORT_DIR/.overlay-src.sha256"
+if [ -f "$OVERLAY_SRC" ] && command -v swiftc >/dev/null 2>&1; then
+  mkdir -p "$OVERLAY_SUPPORT_DIR"
+  CUR_SHA="$(shasum -a 256 "$OVERLAY_SRC" | awk '{print $1}')"
+  PREV_SHA="$(cat "$OVERLAY_HASH_FILE" 2>/dev/null || true)"
+  if [ ! -x "$OVERLAY_BIN" ] || [ "$CUR_SHA" != "$PREV_SHA" ]; then
+    log "     … กำลังคอมไพล์ Native macOS Floating Overlay (SwiftUI + AppKit)…"
+    pkill -f "Project-Malaria/MalariaOverlay" 2>/dev/null || true
+    if swiftc -O -framework AppKit -framework SwiftUI "$OVERLAY_SRC" -o "${OVERLAY_BIN}.tmp" 2>/dev/null; then
+      mv -f "${OVERLAY_BIN}.tmp" "$OVERLAY_BIN"
+      chmod +x "$OVERLAY_BIN"
+      echo "$CUR_SHA" > "$OVERLAY_HASH_FILE"
+      log "     [OK] คอมไพล์ MalariaOverlay เรียบร้อย (${OVERLAY_BIN})"
+    else
+      rm -f "${OVERLAY_BIN}.tmp"
+      log "     [WARN] คอมไพล์ MalariaOverlay ไม่สำเร็จ (Host Bridge ยังทำงานได้ตามปกติ)"
+    fi
+  fi
+fi
+
+# Stop any ad-hoc control_plane.py / MalariaOverlay process before handing off to launchd
+pkill -f "Project-Malaria/MalariaOverlay" 2>/dev/null || true
 launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
 EXISTING_PIDS="$(lsof -sTCP:LISTEN -ti :"${CONTROL_PORT:-8010}" 2>/dev/null || true)"
 if [ -n "$EXISTING_PIDS" ]; then

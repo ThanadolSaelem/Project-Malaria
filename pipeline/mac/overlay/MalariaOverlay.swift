@@ -1,0 +1,1051 @@
+// =============================================================================
+// Project-Malaria — Native macOS Host Mode Floating Overlay & Mini-Chat
+// =============================================================================
+// Zoom / Microsoft Teams-style floating control pill + glowing screen-share
+// border + expandable floating Mini-Chat drawer, built with pure AppKit + SwiftUI.
+//
+// Key macOS guarantees:
+//   • window.sharingType = .none  → 100% invisible to CGDisplayCreateImage /
+//     screencapture so AI vision NEVER sees or gets occluded by the overlay.
+//   • NSApplication.activationPolicy = .accessory → zero Dock clutter.
+//   • NSPanel(.nonactivatingPanel) → clicking Pause/Stop/Approve never steals
+//     window focus from the target app AI is controlling; clicking the Mini-Chat
+//     input box smoothly accepts Thai/English typing & IME.
+//   • Auto-shows when Computer Use is in Host Mac mode (compact pill when idle,
+//     full Zoom/Teams ticker + glowing border when running/approval/takeover),
+//     and auto-hides completely in Browser mode.
+// =============================================================================
+
+import AppKit
+import Foundation
+import SwiftUI
+
+// MARK: - Models matching /api/computer-use/overlay/state
+
+struct OverlayMessage: Decodable, Identifiable, Equatable {
+    let id: Int64
+    let kind: String
+    let tool: String?
+    let is_error: Bool
+    let summary: String
+    let created_ms: Int64
+}
+
+struct OverlayApproval: Decodable, Identifiable, Equatable {
+    let id: Int64
+    let tool_name: String
+    let reason: String
+    let preview: String
+}
+
+struct OverlayState: Decodable, Equatable {
+    let visible: Bool
+    let enabled: Bool
+    let mode: String
+    let overlay_enabled: Bool
+    let overlay_glow: Bool
+    let conversation_id: Int64
+    let conversation_title: String
+    let agent_key: String
+    let running: Bool
+    let paused: Bool
+    let started_at_ms: Int64
+    let status_phase: String // "idle" | "thinking" | "acting" | "waiting_approval" | "paused"
+    let status_text: String
+    let step_count: Int
+    let live_thinking: String
+    let live_text: String
+    let tool_preparing: String
+    let pending_approvals: [OverlayApproval]
+    let messages: [OverlayMessage]
+
+    static let hidden = OverlayState(
+        visible: false,
+        enabled: false,
+        mode: "browser",
+        overlay_enabled: true,
+        overlay_glow: true,
+        conversation_id: 0,
+        conversation_title: "",
+        agent_key: "auto",
+        running: false,
+        paused: false,
+        started_at_ms: 0,
+        status_phase: "idle",
+        status_text: "Host Mac พร้อมใช้งาน",
+        step_count: 0,
+        live_thinking: "",
+        live_text: "",
+        tool_preparing: "",
+        pending_approvals: [],
+        messages: []
+    )
+}
+
+// MARK: - Observable Store + Local Bridge Client
+
+@MainActor
+final class OverlayStore: ObservableObject {
+    @Published var state: OverlayState = .hidden
+    @Published var chatExpanded: Bool = false
+    @Published var minimized: Bool = false
+    @Published var draftMessage: String = ""
+    @Published var sending: Bool = false
+    @Published var noticeBanner: String? = nil
+    @Published var elapsedSeconds: Int = 0
+
+    let controlPlaneURL: String
+    let webURL: String
+    var onLayoutChange: (() -> Void)?
+
+    private var pollTask: Task<Void, Never>?
+    private var tickTimer: Timer?
+    private let session: URLSession
+
+    init() {
+        self.controlPlaneURL = (ProcessInfo.processInfo.environment["MALARIA_CONTROL_PLANE_URL"] ?? "http://127.0.0.1:8010")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        self.webURL = ProcessInfo.processInfo.environment["MALARIA_WEB_URL"] ?? "http://127.0.0.1:3000/chat"
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 4.0
+        cfg.timeoutIntervalForResource = 6.0
+        self.session = URLSession(configuration: cfg)
+    }
+
+    func start() {
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { break }
+                await self.fetchState()
+                let fast = self.state.running || self.chatExpanded || !self.state.pending_approvals.isEmpty
+                let sleepNs: UInt64 = fast ? 600_000_000 : (self.state.visible ? 1_400_000_000 : 2_200_000_000)
+                try? await Task.sleep(nanoseconds: sleepNs)
+            }
+        }
+        tickTimer?.invalidate()
+        tickTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.state.running && self.state.started_at_ms > 0 {
+                    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                    self.elapsedSeconds = max(0, Int((nowMs - self.state.started_at_ms) / 1000))
+                } else {
+                    self.elapsedSeconds = 0
+                }
+            }
+        }
+    }
+
+    func fetchState() async {
+        guard let url = URL(string: "\(controlPlaneURL)/api/computer-use/overlay/state") else { return }
+        do {
+            let (data, resp) = try await session.data(from: url)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                if self.state.visible {
+                    self.state = .hidden
+                    self.onLayoutChange?()
+                }
+                return
+            }
+            let decoded = try JSONDecoder().decode(OverlayState.self, from: data)
+            let layoutChanged =
+                decoded.visible != self.state.visible ||
+                decoded.running != self.state.running ||
+                decoded.paused != self.state.paused ||
+                decoded.status_phase != self.state.status_phase ||
+                decoded.overlay_glow != self.state.overlay_glow ||
+                decoded.pending_approvals.count != self.state.pending_approvals.count
+            // Auto-expand from minimized if a pending approval arrives so the user never misses it!
+            if !decoded.pending_approvals.isEmpty && self.minimized {
+                self.minimized = false
+            }
+            self.state = decoded
+            if decoded.running && decoded.started_at_ms > 0 {
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                self.elapsedSeconds = max(0, Int((nowMs - decoded.started_at_ms) / 1000))
+            } else {
+                self.elapsedSeconds = 0
+            }
+            if layoutChanged {
+                self.onLayoutChange?()
+            }
+        } catch {
+            // Host bridge temporarily restarting — keep quiet
+        }
+    }
+
+    func sendControl(action: String, pendingID: Int64? = nil, decision: String? = nil) {
+        guard let url = URL(string: "\(controlPlaneURL)/api/computer-use/overlay/control") else { return }
+        var body: [String: Any] = [
+            "action": action,
+            "conversation_id": state.conversation_id,
+        ]
+        if let pid = pendingID { body["pending_id"] = pid }
+        if let dec = decision { body["decision"] = dec }
+        Task { [weak self] in
+            guard let self else { return }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            _ = try? await self.session.data(for: req)
+            await self.fetchState()
+        }
+    }
+
+    func sendChatMessage() {
+        let trimmed = draftMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !sending else { return }
+        guard let url = URL(string: "\(controlPlaneURL)/api/computer-use/overlay/send") else { return }
+        sending = true
+        noticeBanner = nil
+        let msg = trimmed
+        draftMessage = ""
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.sending = false }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let body: [String: Any] = [
+                "conversation_id": self.state.conversation_id,
+                "message": msg,
+            ]
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            do {
+                let (data, resp) = try await self.session.data(for: req)
+                if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+                    self.draftMessage = msg
+                    let errObj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+                    self.flashNotice((errObj?["error"] as? String) ?? "ส่งข้อความไม่สำเร็จ (HTTP \(http.statusCode))")
+                    return
+                }
+                await self.fetchState()
+            } catch {
+                self.draftMessage = msg
+                self.flashNotice("เชื่อมต่อ ARTEX ไม่สำเร็จ")
+            }
+        }
+    }
+
+    func toggleChat() {
+        chatExpanded.toggle()
+        if chatExpanded { minimized = false }
+        onLayoutChange?()
+    }
+
+    func toggleMinimize() {
+        minimized.toggle()
+        if minimized { chatExpanded = false }
+        onLayoutChange?()
+    }
+
+    func openFullWebUI() {
+        var target = webURL
+        if state.conversation_id > 0 {
+            let sep = target.contains("?") ? "&" : "?"
+            target += "\(sep)id=\(state.conversation_id)"
+        }
+        if let u = URL(string: target) {
+            NSWorkspace.shared.open(u)
+        }
+    }
+
+    func flashNotice(_ text: String) {
+        noticeBanner = text
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            await MainActor.run {
+                if self?.noticeBanner == text {
+                    self?.noticeBanner = nil
+                }
+            }
+        }
+    }
+
+    var formattedElapsed: String {
+        let mins = elapsedSeconds / 60
+        let secs = elapsedSeconds % 60
+        return String(format: "%d:%02d", mins, secs)
+    }
+}
+
+// MARK: - Frosted Glass NSVisualEffectView Wrapper
+
+struct GlassBackground: NSViewRepresentable {
+    var material: NSVisualEffectView.Material = .hudWindow
+    var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
+    var cornerRadius: CGFloat = 16
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let v = NSVisualEffectView()
+        v.material = material
+        v.blendingMode = blendingMode
+        v.state = .active
+        v.wantsLayer = true
+        v.layer?.cornerRadius = cornerRadius
+        v.layer?.masksToBounds = true
+        return v
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = material
+        nsView.layer?.cornerRadius = cornerRadius
+    }
+}
+
+// MARK: - Pulsing Status Indicator
+
+struct PulsingDot: View {
+    let color: Color
+    let pulsing: Bool
+    @State private var animate = false
+
+    var body: some View {
+        ZStack {
+            if pulsing {
+                Circle()
+                    .fill(color.opacity(0.45))
+                    .frame(width: 14, height: 14)
+                    .scaleEffect(animate ? 1.5 : 0.7)
+                    .opacity(animate ? 0.0 : 0.85)
+                    .animation(.easeOut(duration: 1.25).repeatForever(autoreverses: false), value: animate)
+            }
+            Circle()
+                .fill(color)
+                .frame(width: 8, height: 8)
+        }
+        .frame(width: 14, height: 14)
+        .onAppear { animate = true }
+    }
+}
+
+// MARK: - Screen-Share Glow Border View (Zoom / Teams style)
+
+struct GlowBorderView: View {
+    @ObservedObject var store: OverlayStore
+    @State private var breathe = false
+
+    private var borderColor: Color {
+        switch store.state.status_phase {
+        case "waiting_approval", "paused":
+            return Color(red: 0.96, green: 0.62, blue: 0.04) // Amber
+        default:
+            return Color(red: 0.06, green: 0.73, blue: 0.51) // Emerald
+        }
+    }
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .strokeBorder(borderColor.opacity(breathe ? 0.92 : 0.52), lineWidth: 3.5)
+            .shadow(color: borderColor.opacity(0.65), radius: 8)
+            .padding(1)
+            .ignoresSafeArea()
+            .onAppear {
+                withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
+                    breathe = true
+                }
+            }
+    }
+}
+
+// MARK: - Floating Control Pill & Mini-Chat Overlay View
+
+struct FloatingOverlayRootView: View {
+    @ObservedObject var store: OverlayStore
+    var onFocusChatInput: () -> Void
+
+    private var phaseColor: Color {
+        switch store.state.status_phase {
+        case "acting", "thinking":
+            return Color(red: 0.06, green: 0.73, blue: 0.51) // Emerald
+        case "waiting_approval":
+            return Color(red: 0.96, green: 0.62, blue: 0.04) // Amber
+        case "paused":
+            return Color(red: 0.98, green: 0.45, blue: 0.09) // Orange
+        default:
+            return Color.secondary
+        }
+    }
+
+    private var isActivePhase: Bool {
+        store.state.status_phase != "idle"
+    }
+
+    var body: some View {
+        VStack(alignment: .center, spacing: 8) {
+            if store.minimized {
+                minimizedChip
+            } else {
+                controlPillBar
+                if let firstApproval = store.state.pending_approvals.first, !store.chatExpanded {
+                    inlineApprovalStrip(firstApproval)
+                }
+                if store.chatExpanded {
+                    miniChatDrawer
+                }
+            }
+        }
+        .padding(6)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    // Compact corner chip when user clicks minimize
+    private var minimizedChip: some View {
+        Button(action: { store.toggleMinimize() }) {
+            HStack(spacing: 6) {
+                PulsingDot(color: phaseColor, pulsing: isActivePhase)
+                Text(isActivePhase ? "Malaria AI" : "Host")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                if store.state.running {
+                    Text(store.formattedElapsed)
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(GlassBackground(cornerRadius: 18))
+            .overlay(
+                Capsule()
+                    .strokeBorder(phaseColor.opacity(isActivePhase ? 0.55 : 0.25), lineWidth: 1)
+            )
+            .clipShape(Capsule())
+            .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // Zoom / Microsoft Teams-style Top Floating Pill Bar
+    private var controlPillBar: some View {
+        HStack(spacing: 8) {
+            // Drag grip + status indicator
+            HStack(spacing: 7) {
+                PulsingDot(color: phaseColor, pulsing: isActivePhase)
+
+                if isActivePhase {
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 5) {
+                            Text(store.state.status_phase == "paused"
+                                 ? "Takeover"
+                                 : store.state.status_phase == "waiting_approval"
+                                    ? "รออนุมัติ"
+                                    : "Malaria AI")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(phaseColor)
+                            if store.state.step_count > 0 && store.state.running {
+                                Text("#\(store.state.step_count)")
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 0.5)
+                                    .background(Color.primary.opacity(0.1))
+                                    .clipShape(Capsule())
+                            }
+                            if store.state.running {
+                                Text(store.formattedElapsed)
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Text(store.state.status_text)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .frame(maxWidth: 230, alignment: .leading)
+                } else {
+                    // Compact idle pill (User chose A1: compact pill when idle in Host mode)
+                    HStack(spacing: 5) {
+                        Text("Host Mac")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                        Text("พร้อม")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            Divider()
+                .frame(height: 18)
+                .opacity(0.35)
+
+            // Quick Controls (Zoom/Teams style)
+            HStack(spacing: 4) {
+                // Toggle Mini-Chat Drawer
+                PillIconButton(
+                    icon: store.chatExpanded ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right",
+                    label: isActivePhase ? nil : "แชท",
+                    tint: store.chatExpanded ? Color.accentColor : Color.primary.opacity(0.85),
+                    activeBg: store.chatExpanded ? Color.accentColor.opacity(0.22) : Color.clear,
+                    tooltip: "เปิด/ปิด Overlay Chat"
+                ) {
+                    store.toggleChat()
+                    if store.chatExpanded { onFocusChatInput() }
+                }
+
+                // Takeover / Resume button
+                if store.state.running || store.state.paused {
+                    PillIconButton(
+                        icon: store.state.paused ? "play.fill" : "hand.raised.fill",
+                        label: store.state.paused ? "ทำต่อ" : "พัก",
+                        tint: store.state.paused ? Color(red: 0.06, green: 0.73, blue: 0.51) : Color(red: 0.96, green: 0.62, blue: 0.04),
+                        activeBg: (store.state.paused ? Color.green : Color.orange).opacity(0.16),
+                        tooltip: store.state.paused ? "คืนการควบคุมให้ AI" : "พัก AI ชั่วคราว (Takeover)"
+                    ) {
+                        store.sendControl(action: store.state.paused ? "resume" : "pause")
+                    }
+                }
+
+                // Red Stop pill (when AI is running)
+                if store.state.running {
+                    Button(action: { store.sendControl(action: "stop") }) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text("หยุด")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Color(red: 0.88, green: 0.22, blue: 0.24))
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("หยุดการทำงานของ AI ทันที")
+                }
+
+                // Minimize to small chip
+                PillIconButton(
+                    icon: "chevron.up",
+                    label: nil,
+                    tint: .secondary,
+                    activeBg: .clear,
+                    tooltip: "ย่อแถบ Overlay"
+                ) {
+                    store.toggleMinimize()
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, isActivePhase ? 7 : 6)
+        .background(GlassBackground(cornerRadius: 22))
+        .overlay(
+            Capsule()
+                .strokeBorder(
+                    isActivePhase ? phaseColor.opacity(0.55) : Color.primary.opacity(0.14),
+                    lineWidth: isActivePhase ? 1.25 : 0.8
+                )
+        )
+        .clipShape(Capsule())
+        .shadow(color: .black.opacity(0.30), radius: 14, y: 5)
+    }
+
+    // Inline approval prompt strip when Mini-Chat is collapsed
+    private func inlineApprovalStrip(_ item: OverlayApproval) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.shield.fill")
+                .foregroundStyle(Color(red: 0.96, green: 0.62, blue: 0.04))
+                .font(.system(size: 15))
+            VStack(alignment: .leading, spacing: 2) {
+                Text("ขออนุมัติคำสั่ง \(item.tool_name)")
+                    .font(.system(size: 11.5, weight: .semibold))
+                Text(item.reason.isEmpty ? item.preview : item.reason)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 4)
+            Button("ปฏิเสธ") {
+                store.sendControl(action: "decide", pendingID: item.id, decision: "denied")
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .medium))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(Color.red.opacity(0.18))
+            .foregroundStyle(Color.red)
+            .clipShape(Capsule())
+
+            Button("อนุมัติ") {
+                store.sendControl(action: "decide", pendingID: item.id, decision: "allowed")
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .semibold))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color(red: 0.06, green: 0.73, blue: 0.51))
+            .foregroundStyle(.white)
+            .clipShape(Capsule())
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .frame(width: 400)
+        .background(GlassBackground(cornerRadius: 14))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color(red: 0.96, green: 0.62, blue: 0.04).opacity(0.55), lineWidth: 1.2)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
+    }
+
+    // Expandable Floating Mini-Chat Drawer
+    private var miniChatDrawer: some View {
+        VStack(spacing: 0) {
+            // Drawer Header
+            HStack(spacing: 8) {
+                Image(systemName: "desktopcomputer")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text(store.state.conversation_id > 0
+                     ? "Chat #\(store.state.conversation_id) · \(store.state.conversation_title.isEmpty ? store.state.agent_key : store.state.conversation_title)"
+                     : "Malaria Overlay Chat")
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer()
+                Button(action: { store.openFullWebUI() }) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.system(size: 10.5))
+                        Text("เปิดเว็บเต็ม")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.primary.opacity(0.07))
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+
+            Divider().opacity(0.25)
+
+            // Live Transcript ScrollView
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: true) {
+                    LazyVStack(alignment: .leading, spacing: 7) {
+                        if store.state.messages.isEmpty && !store.state.running {
+                            VStack(spacing: 6) {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 20))
+                                    .foregroundStyle(.secondary)
+                                Text("พิมพ์คำสั่งให้ Malaria AI คุมหน้าจอ Mac ได้จากตรงนี้เลย")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 36)
+                        }
+
+                        ForEach(store.state.messages) { msg in
+                            messageRow(msg).id(msg.id)
+                        }
+
+                        // Inline Approval Cards inside chat
+                        ForEach(store.state.pending_approvals) { ap in
+                            approvalCardInChat(ap)
+                        }
+
+                        // Live streaming preview
+                        if store.state.running {
+                            liveStreamingRow.id("live-stream")
+                        }
+                    }
+                    .padding(11)
+                }
+                .frame(height: 310)
+                .onChange(of: store.state.messages.last?.id) { _, lastID in
+                    if let lastID {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo(lastID, anchor: .bottom)
+                        }
+                    }
+                }
+                .onChange(of: store.state.live_text) { _, _ in
+                    if store.state.running {
+                        proxy.scrollTo("live-stream", anchor: .bottom)
+                    }
+                }
+            }
+
+            if let notice = store.noticeBanner {
+                Text(notice)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.12))
+            }
+
+            Divider().opacity(0.25)
+
+            // Mini-Chat Input Bar
+            HStack(spacing: 7) {
+                TextField("พิมพ์สั่ง AI ต่อได้เลย (เช่น \"กดวิดีโอแรก\")…", text: $store.draftMessage)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Color.primary.opacity(0.07))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .onSubmit { store.sendChatMessage() }
+                    .onTapGesture { onFocusChatInput() }
+
+                Button(action: { store.sendChatMessage() }) {
+                    Group {
+                        if store.sending {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 12, weight: .bold))
+                        }
+                    }
+                    .foregroundStyle(.white)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        store.draftMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.sending
+                            ? Color.secondary.opacity(0.35)
+                            : Color.accentColor
+                    )
+                    .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(store.draftMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.sending)
+            }
+            .padding(10)
+        }
+        .frame(width: 400)
+        .background(GlassBackground(cornerRadius: 16))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.15), lineWidth: 0.9)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .shadow(color: .black.opacity(0.35), radius: 18, y: 8)
+    }
+
+    @ViewBuilder
+    private func messageRow(_ msg: OverlayMessage) -> some View {
+        switch msg.kind {
+        case "user":
+            HStack {
+                Spacer(minLength: 44)
+                Text(msg.summary)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Color.accentColor.opacity(0.88))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .textSelection(.enabled)
+            }
+        case "tool_use":
+            HStack(spacing: 6) {
+                Image(systemName: msg.tool == "computer_use" ? "cursorarrow.click.2" : "wrench.and.screwdriver")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Color(red: 0.06, green: 0.73, blue: 0.51))
+                Text(msg.summary)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.primary.opacity(0.06))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        case "thinking":
+            HStack(spacing: 5) {
+                Image(systemName: "brain")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                Text(msg.summary)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .italic()
+                    .lineLimit(2)
+            }
+            .padding(.horizontal, 4)
+        default:
+            // Assistant reply or error
+            HStack {
+                Text(msg.summary)
+                    .font(.system(size: 12))
+                    .foregroundStyle(msg.is_error ? Color.red : .primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(msg.is_error ? Color.red.opacity(0.12) : Color.primary.opacity(0.07))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .textSelection(.enabled)
+                Spacer(minLength: 24)
+            }
+        }
+    }
+
+    private func approvalCardInChat(_ ap: OverlayApproval) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                Image(systemName: "exclamationmark.shield.fill")
+                    .foregroundStyle(Color(red: 0.96, green: 0.62, blue: 0.04))
+                Text("รออนุมัติ: \(ap.tool_name)")
+                    .font(.system(size: 11.5, weight: .semibold))
+            }
+            if !ap.reason.isEmpty {
+                Text(ap.reason).font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            if !ap.preview.isEmpty {
+                Text(ap.preview)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            HStack(spacing: 8) {
+                Button("ปฏิเสธ") {
+                    store.sendControl(action: "decide", pendingID: ap.id, decision: "denied")
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .medium))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.red.opacity(0.16))
+                .foregroundStyle(.red)
+                .clipShape(Capsule())
+
+                Button("อนุมัติให้รัน") {
+                    store.sendControl(action: "decide", pendingID: ap.id, decision: "allowed")
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .semibold))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+                .background(Color(red: 0.06, green: 0.73, blue: 0.51))
+                .foregroundStyle(.white)
+                .clipShape(Capsule())
+            }
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(red: 0.96, green: 0.62, blue: 0.04).opacity(0.12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color(red: 0.96, green: 0.62, blue: 0.04).opacity(0.45), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private var liveStreamingRow: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text(store.state.status_text)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(phaseColor)
+            }
+            if !store.state.live_text.isEmpty {
+                Text(store.state.live_text)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.primary.opacity(0.06))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else if !store.state.live_thinking.isEmpty {
+                Text(store.state.live_thinking)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .italic()
+                    .lineLimit(2)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+struct PillIconButton: View {
+    let icon: String
+    let label: String?
+    let tint: Color
+    let activeBg: Color
+    let tooltip: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 11.5, weight: .semibold))
+                if let label {
+                    Text(label)
+                        .font(.system(size: 11, weight: .medium))
+                }
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, label != nil ? 8 : 6)
+            .padding(.vertical, 5)
+            .background(activeBg)
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(tooltip)
+    }
+}
+
+// MARK: - Non-Activating NSPanel & Glow Border NSWindow
+
+final class OverlayPanel: NSPanel {
+    var allowKeyFocus: Bool = false
+    override var canBecomeKey: Bool { allowKeyFocus }
+    override var canBecomeMain: Bool { false }
+}
+
+final class GlowBorderWindow: NSWindow {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+// MARK: - AppDelegate Managing Windows & Layout
+
+@MainActor
+final class OverlayAppDelegate: NSObject, NSApplicationDelegate {
+    private let store = OverlayStore()
+    private var panel: OverlayPanel!
+    private var hosting: NSHostingView<FloatingOverlayRootView>!
+    private var glowWindow: GlowBorderWindow!
+    private var hasPositionedOnce = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        setupGlowWindow()
+        setupOverlayPanel()
+
+        store.onLayoutChange = { [weak self] in
+            self?.syncWindowVisibilityAndSize()
+        }
+        store.start()
+        syncWindowVisibilityAndSize()
+    }
+
+    private func setupGlowWindow() {
+        let frame = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        glowWindow = GlowBorderWindow(
+            contentRect: frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        glowWindow.isOpaque = false
+        glowWindow.backgroundColor = .clear
+        glowWindow.hasShadow = false
+        glowWindow.ignoresMouseEvents = true
+        glowWindow.level = .statusBar
+        // Invisible to CGDisplayCreateImage / screencapture so AI vision never sees the border!
+        glowWindow.sharingType = .none
+        glowWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        glowWindow.contentView = NSHostingView(rootView: GlowBorderView(store: store))
+        glowWindow.orderOut(nil)
+    }
+
+    private func setupOverlayPanel() {
+        panel = OverlayPanel(
+            contentRect: NSRect(x: 400, y: 760, width: 420, height: 60),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.level = .floating
+        panel.isMovableByWindowBackground = true
+        // Invisible to CGDisplayCreateImage / screencapture so AI never sees or gets occluded by overlay!
+        panel.sharingType = .none
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+
+        let root = FloatingOverlayRootView(store: store) { [weak self] in
+            self?.activateForTyping()
+        }
+        hosting = NSHostingView(rootView: root)
+        panel.contentView = hosting
+        panel.orderOut(nil)
+    }
+
+    private func activateForTyping() {
+        panel.allowKeyFocus = true
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    private func syncWindowVisibilityAndSize() {
+        // 1. Visibility gate (auto-shows in Host mode, auto-hides in Browser mode or when OFF)
+        guard store.state.visible else {
+            panel.orderOut(nil)
+            glowWindow.orderOut(nil)
+            return
+        }
+
+        // 2. Glow border (shown while AI is actively running, paused, or waiting approval)
+        let shouldGlow = store.state.overlay_glow && store.state.status_phase != "idle"
+        if shouldGlow {
+            if let screenFrame = NSScreen.main?.frame {
+                glowWindow.setFrame(screenFrame, display: true)
+            }
+            glowWindow.orderFrontRegardless()
+        } else {
+            glowWindow.orderOut(nil)
+        }
+
+        // 3. Resize floating panel cleanly keeping the top edge anchored in place
+        panel.allowKeyFocus = store.chatExpanded
+        hosting.layoutSubtreeIfNeeded()
+        let fit = hosting.fittingSize
+        let newW = max(110, ceil(fit.width))
+        let newH = max(44, ceil(fit.height))
+
+        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        var targetFrame: NSRect
+        if !hasPositionedOnce {
+            hasPositionedOnce = true
+            let x = screen.midX - newW / 2
+            let y = screen.maxY - newH - 8
+            targetFrame = NSRect(x: x, y: y, width: newW, height: newH)
+        } else if store.minimized {
+            // Tuck minimized chip cleanly in the top-right corner
+            let x = screen.maxX - newW - 14
+            let y = screen.maxY - newH - 8
+            targetFrame = NSRect(x: x, y: y, width: newW, height: newH)
+        } else {
+            let old = panel.frame
+            let topY = old.maxY
+            let centerX = old.midX
+            let clampedX = min(max(screen.minX + 8, centerX - newW / 2), screen.maxX - newW - 8)
+            let clampedY = max(screen.minY + 8, min(screen.maxY - newH - 4, topY - newH))
+            targetFrame = NSRect(x: clampedX, y: clampedY, width: newW, height: newH)
+        }
+
+        panel.setFrame(targetFrame, display: true, animate: false)
+        if store.chatExpanded {
+            panel.orderFront(nil)
+        } else {
+            panel.orderFrontRegardless()
+        }
+    }
+}
+
+// MARK: - Entry Point
+
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let delegate = OverlayAppDelegate()
+    app.delegate = delegate
+    app.run()
+}
