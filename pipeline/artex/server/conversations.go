@@ -427,6 +427,19 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 	busyKey := s.convBusyKey(c.ID)
 	s.chatMu.Lock()
 	if s.chatBusy[busyKey] {
+		if s.computerUse().isWaitingForUser(busyKey) || s.computerUse().isPaused(busyKey) {
+			s.chatMu.Unlock()
+			ua := userActivityWithAttachments(c.AgentKey, msg, req.Attachments)
+			ua.Summary = firstLine(msg, 200)
+			if ua.Detail == "" {
+				ua.Detail = msg
+			}
+			_, _ = pg.AppendConvActivity(c.ID, ua)
+			_ = pg.TouchConversation(c.ID)
+			s.computerUse().setPausedWithReason(busyKey, false, "", msg)
+			writeJSON(w, 200, map[string]any{"status": "resumed_takeover", "conversation_id": c.ID})
+			return
+		}
 		s.chatMu.Unlock()
 		writeErr(w, 409, "This conversation is still processing the previous message; please wait")
 		return

@@ -161,6 +161,7 @@ type computerUseAction struct {
 	TabAction string    `json:"tab_action,omitempty"`
 	TabIndex  *int      `json:"tab_index,omitempty"`
 	Label     string    `json:"label,omitempty"`
+	Reason    string    `json:"reason,omitempty"`
 }
 
 type computerUseToolInput struct {
@@ -233,6 +234,11 @@ var computerUseOpAliases = map[string]string{
 	"scroll_right":     "scroll",
 	"crop":             "zoom",
 	"magnify":          "zoom",
+	"handoff":          "request_takeover",
+	"takeover":         "request_takeover",
+	"wait_for_user":    "request_takeover",
+	"pause_for_user":   "request_takeover",
+	"ask_user":         "request_takeover",
 }
 
 func detectCoordMode(setting, modelName string) string {
@@ -424,6 +430,15 @@ func normalizeActionFromRawMap(m map[string]any) (computerUseAction, error) {
 					act.Region = reg
 					break
 				}
+			}
+		}
+	}
+	// Support `reason` aliases for request_takeover
+	if act.Reason == "" {
+		for _, k := range []string{"reason", "message", "prompt", "instruction"} {
+			if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+				act.Reason = strings.TrimSpace(s)
+				break
 			}
 		}
 	}
@@ -672,7 +687,11 @@ type computerUseManager struct {
 	overlayToken string
 
 	stateMu        sync.RWMutex
-	paused         map[string]bool                // sessionKey -> true when user clicked Takeover / Pause AI
+	paused         map[string]bool                // sessionKey -> true when user clicked Takeover / Pause AI or AI requested takeover
+	pauseReason    map[string]string              // sessionKey -> human-readable instruction shown on Overlay & Web Panel
+	waitingForUser map[string]bool                // sessionKey -> true while an active computer_use call is blocked waiting for Resume
+	resumeCh       map[string]chan struct{}       // sessionKey -> closed when user clicks Resume to wake waiting tool call immediately
+	resumeNote     map[string]string              // sessionKey -> optional message sent by user upon resuming
 	activeMode     map[string]string              // sessionKey -> last used mode ("browser" | "host")
 	lastUsedAt     map[string]int64               // sessionKey -> unix ms of last AI/human activity
 	browserCache   map[string]*browserCachedFrame // sessionKey -> instant RAM cache for UI polling (<1ms)
@@ -718,6 +737,10 @@ func (s *Server) computerUse() *computerUseManager {
 			httpClient:     &http.Client{Timeout: 25 * time.Second},
 			overlayToken:   generateOverlayToken(dataDir),
 			paused:         map[string]bool{},
+			pauseReason:    map[string]string{},
+			waitingForUser: map[string]bool{},
+			resumeCh:       map[string]chan struct{}{},
+			resumeNote:     map[string]string{},
 			activeMode:     map[string]string{},
 			lastUsedAt:     map[string]int64{},
 			browserCache:   map[string]*browserCachedFrame{},
@@ -797,6 +820,15 @@ func describeComputerUseStepForOverlay(in computerUseToolInput, steps []computer
 		return "กำลังดูภาพหน้าจอ"
 	case "find":
 		return "กำลังค้นหา \"" + firstLine(st.Query, 30) + "\""
+	case "request_takeover":
+		msg := strings.TrimSpace(st.Reason)
+		if msg == "" {
+			msg = strings.TrimSpace(st.Text)
+		}
+		if msg != "" {
+			return "รอคุณ: " + firstLine(msg, 60)
+		}
+		return "รอคุณดำเนินการบนหน้าจอ…"
 	default:
 		return "กำลังทำ " + st.Action
 	}
@@ -904,13 +936,103 @@ func (m *computerUseManager) isPaused(sessionKey string) bool {
 	return m.paused[sessionKey] || m.paused["*"]
 }
 
+func (m *computerUseManager) isWaitingForUser(sessionKey string) bool {
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
+	return m.waitingForUser[sessionKey]
+}
+
+func (m *computerUseManager) pauseState(sessionKey string) (paused bool, reason string, waiting bool) {
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
+	paused = m.paused[sessionKey] || m.paused["*"]
+	reason = m.pauseReason[sessionKey]
+	if reason == "" {
+		reason = m.pauseReason["*"]
+	}
+	waiting = m.waitingForUser[sessionKey]
+	return
+}
+
 func (m *computerUseManager) setPaused(sessionKey string, paused bool) {
+	m.setPausedWithReason(sessionKey, paused, "")
+}
+
+func (m *computerUseManager) setPausedWithReason(sessionKey string, paused bool, reason string, userNote ...string) {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
 	if paused {
 		m.paused[sessionKey] = true
-	} else {
-		delete(m.paused, sessionKey)
+		if r := strings.TrimSpace(reason); r != "" {
+			m.pauseReason[sessionKey] = r
+		}
+		if m.resumeCh[sessionKey] == nil {
+			m.resumeCh[sessionKey] = make(chan struct{})
+		}
+		return
+	}
+	delete(m.paused, sessionKey)
+	delete(m.pauseReason, sessionKey)
+	if len(userNote) > 0 && strings.TrimSpace(userNote[0]) != "" {
+		m.resumeNote[sessionKey] = strings.TrimSpace(userNote[0])
+	}
+	if ch := m.resumeCh[sessionKey]; ch != nil {
+		delete(m.resumeCh, sessionKey)
+		close(ch)
+	}
+}
+
+// waitWhilePaused blocks cleanly while Human Takeover is active until the user
+// clicks Resume / "ทำต่อ" (returning resumed=true + optional user note), stops the
+// turn via ctx cancellation (cancelled=true), or hits maxWait (resumed=false).
+func (m *computerUseManager) waitWhilePaused(ctx context.Context, sessionKey string, maxWait time.Duration) (resumed bool, note string, cancelled bool) {
+	if maxWait <= 0 {
+		maxWait = 15 * time.Minute
+	}
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+
+	defer func() {
+		m.stateMu.Lock()
+		delete(m.waitingForUser, sessionKey)
+		m.stateMu.Unlock()
+	}()
+
+	for {
+		m.stateMu.Lock()
+		isP := m.paused[sessionKey] || m.paused["*"]
+		if !isP {
+			n := m.resumeNote[sessionKey]
+			delete(m.resumeNote, sessionKey)
+			m.stateMu.Unlock()
+			return true, n, false
+		}
+		m.waitingForUser[sessionKey] = true
+		ch := m.resumeCh[sessionKey]
+		if ch == nil {
+			ch = make(chan struct{})
+			m.resumeCh[sessionKey] = ch
+		}
+		var starCh chan struct{}
+		if m.paused["*"] {
+			starCh = m.resumeCh["*"]
+			if starCh == nil {
+				starCh = make(chan struct{})
+				m.resumeCh["*"] = starCh
+			}
+		}
+		m.stateMu.Unlock()
+
+		select {
+		case <-ch:
+			continue
+		case <-starCh:
+			continue
+		case <-ctx.Done():
+			return false, "", true
+		case <-timer.C:
+			return false, "", false
+		}
 	}
 }
 
@@ -1167,7 +1289,7 @@ func (s *Server) toolComputerUse() actool.CoreTool {
 					"navigate", "snapshot", "find", "screenshot", "zoom",
 					"click", "double_click", "triple_click", "right_click", "middle_click",
 					"hover", "move", "drag", "type", "fill", "select", "key", "scroll",
-					"wait", "evaluate", "tabs", "cookies", "open_app",
+					"wait", "evaluate", "tabs", "cookies", "open_app", "request_takeover",
 				},
 			},
 			"url":       strParam("URL for navigate (http/https in both browser & host modes; 'back'/'forward'/'reload' or 'workspace://<file>' in browser mode)"),
@@ -1195,6 +1317,7 @@ func (s *Server) toolComputerUse() actool.CoreTool {
 			"tab_action": map[string]any{"type": "string", "enum": []string{"list", "new", "switch", "close"}},
 			"tab_index": map[string]any{"type": "integer"},
 			"label":     strParam("Short label for saved screenshot filename"),
+			"reason":    strParam("For request_takeover: concise instruction telling the user what to enter/complete on the live screen (e.g. login, 2FA/OTP, CAPTCHA, or manual choice) before clicking Continue/Resume so you resume automatically in this same turn."),
 		},
 		"required": []string{"action"},
 	}
@@ -1219,6 +1342,7 @@ func (s *Server) toolComputerUse() actool.CoreTool {
 	desc := "Live interactive execution & visual perception tool for web applications and desktop environments (real-time visible and shareable with the user in the Computer Use panel). " +
 		"Distinctive strengths over stateless HTTP/CLI tools: executes real client-side code, preserves stateful sessions/cookies/storage across turns, provides direct structural refs (`r1..rN` DOM / `u1..uN` desktop UI) plus inline visual screenshots & `zoom` (no extra Read needed), routes all `browser` traffic through the recording proxy (:8788) for combined UI+API inspection, and lets the user take over live at any moment. " +
 		"Choose `computer_use` whenever real runtime rendering, multi-step UI interaction, visual verification, client-driven traffic observation, or live human collaboration improves accuracy or coverage. " +
+		"When a step requires human input (such as credentials, MFA/OTP, CAPTCHA, or a manual decision on screen), call `action=\"request_takeover\"` with a clear `reason`: this pauses and waits cleanly in the SAME turn while notifying the user on the live panel and Floating Overlay, then captures the fresh post-takeover screen automatically the instant the user clicks Continue/Resume. " +
 		"Omit `target` to respect the active panel mode in interactive chat (autonomous background task workers automatically isolate to sandboxed `browser` mode so they never disturb the user's host desktop). " +
 		"To preserve exact authenticated/post-interaction screenshots as formal task evidence, pass `saved_screenshot` directly to `capture_evidence_screenshot(local_image_path=...)`. " + compUseUntrustedWarning
 
@@ -1239,13 +1363,6 @@ func (s *Server) toolComputerUse() actool.CoreTool {
 		}
 
 		sessionKey := sessionKeyFromContext(ctx)
-		if s.computerUse().isPaused(sessionKey) {
-			return actool.Text(
-				"Computer Use is currently paused (Human Takeover active). " +
-					"Do NOT retry Computer Use right now — let the user finish interacting on the live screen and tell you when to continue.",
-			), nil
-		}
-
 		target := resolveComputerUseTarget(ctx, in.Target, cfg.Mode)
 		if target != "browser" && target != "host" {
 			return actool.Errorf(fmt.Sprintf("invalid target %q (expected 'browser' or 'host')", target)), nil
@@ -1253,8 +1370,67 @@ func (s *Server) toolComputerUse() actool.CoreTool {
 
 		modelName := s.activeModelNameForContext(ctx)
 		coordMode := detectCoordMode(cfg.Coordinates, modelName)
-		if convID := intercept.ConvIDFromContext(ctx); convID > 0 {
+		convID := intercept.ConvIDFromContext(ctx)
+		if convID > 0 {
 			s.computerUse().noteTurnAction(convID, describeComputerUseStepForOverlay(in, steps))
+		}
+
+		// True Blocking Pause / AI Takeover Handoff:
+		// If AI requested handoff (`request_takeover`) OR the user clicked Pause/Takeover,
+		// pause cleanly and wait in-turn until the user clicks Resume ("ทำต่อ") or sends a note,
+		// then capture the FRESH post-takeover screen so AI continues seamlessly without stale clicks!
+		isRequestedTakeover := steps[0].Action == "request_takeover"
+		if isRequestedTakeover || s.computerUse().isPaused(sessionKey) {
+			if isRequestedTakeover {
+				reason := strings.TrimSpace(steps[0].Reason)
+				if reason == "" {
+					reason = strings.TrimSpace(in.Why)
+				}
+				if reason == "" {
+					reason = strings.TrimSpace(steps[0].Text)
+				}
+				if reason == "" {
+					reason = "กรุณาดำเนินการบนหน้าจอให้เสร็จ แล้วกด 'ทำต่อ' เพื่อให้ AI ทำงานต่อ"
+				}
+				s.computerUse().setPausedWithReason(sessionKey, true, reason)
+				if convID > 0 {
+					s.computerUse().noteTurnAction(convID, "รอคุณ: "+firstLine(reason, 65))
+				}
+			}
+			resumed, userNote, cancelled := s.computerUse().waitWhilePaused(ctx, sessionKey, 15*time.Minute)
+			if cancelled {
+				return actool.Errorf("Computer Use stopped by user while in Human Takeover mode."), nil
+			}
+			if !resumed {
+				s.computerUse().setPaused(sessionKey, false)
+				return actool.Text(
+					"Human Takeover timed out after 15 minutes without user resume. " +
+						"Tell the user you paused for their input and ask when they are ready to continue.",
+				), nil
+			}
+			if convID > 0 {
+				s.computerUse().noteTurnAction(convID, "กำลังอ่านหน้าจอล่าสุดหลัง Takeover…")
+			}
+			// Capture fresh post-takeover state so AI immediately sees what the user entered/navigated to!
+			refreshStep := []computerUseAction{{Action: "screenshot", Label: "after_takeover"}}
+			var freshRes actool.Result
+			var freshErr error
+			if target == "host" {
+				freshRes, freshErr = s.executeHostComputerUse(ctx, sessionKey, refreshStep, coordMode, cfg, raw)
+			} else {
+				freshRes, freshErr = s.executeBrowserComputerUse(ctx, sessionKey, refreshStep, coordMode, false, "", "after_takeover", cfg, raw)
+			}
+			var hdr strings.Builder
+			hdr.WriteString("[Human Takeover Completed — Resuming Live Session]\n")
+			hdr.WriteString("The user finished interacting on the screen and clicked Continue/Resume.\n")
+			if strings.TrimSpace(userNote) != "" {
+				fmt.Fprintf(&hdr, "User note: %q\n", strings.TrimSpace(userNote))
+			}
+			hdr.WriteString("Inspect the FRESH post-takeover screen & elements below before taking your next action:\n\n")
+			if freshErr != nil {
+				return actool.Text(hdr.String() + "(Warning: fresh screenshot failed: " + freshErr.Error() + ")"), nil
+			}
+			return actool.Text(hdr.String() + freshRes.Flatten()), nil
 		}
 
 		if target == "host" {
@@ -1834,7 +2010,7 @@ func (s *Server) compUseSessionState(w http.ResponseWriter, r *http.Request) {
 			mode = cfg.Mode
 		}
 	}
-	paused := s.computerUse().isPaused(key)
+	paused, pauseReason, waitingForUser := s.computerUse().pauseState(key)
 	s.computerUse().stateMu.RLock()
 	lastUsedAt := s.computerUse().lastUsedAt[key]
 	s.computerUse().stateMu.RUnlock()
@@ -1846,12 +2022,14 @@ func (s *Server) compUseSessionState(w http.ResponseWriter, r *http.Request) {
 		body, _, code, err := s.hostBridgeGET(ctx, cfg.HostURL, "/api/computer-use/host/status")
 		if err != nil || code != 200 {
 			writeJSON(w, 200, map[string]any{
-				"session":      key,
-				"mode":         "host",
-				"active":       false,
-				"paused":       paused,
-				"last_used_at": lastUsedAt,
-				"error":        "Host Desktop bridge offline",
+				"session":          key,
+				"mode":             "host",
+				"active":           false,
+				"paused":           paused,
+				"pause_reason":     pauseReason,
+				"waiting_for_user": waitingForUser,
+				"last_used_at":     lastUsedAt,
+				"error":            "Host Desktop bridge offline",
 			})
 			return
 		}
@@ -1864,6 +2042,8 @@ func (s *Server) compUseSessionState(w http.ResponseWriter, r *http.Request) {
 		m["mode"] = "host"
 		m["active"] = m["available"]
 		m["paused"] = paused
+		m["pause_reason"] = pauseReason
+		m["waiting_for_user"] = waitingForUser
 		m["last_used_at"] = lastUsedAt
 		writeJSON(w, 200, m)
 		return
@@ -1876,34 +2056,38 @@ func (s *Server) compUseSessionState(w http.ResponseWriter, r *http.Request) {
 			_ = json.Unmarshal(cached.Tabs, &tabs)
 		}
 		writeJSON(w, 200, map[string]any{
-			"session":      key,
-			"mode":         "browser",
-			"active":       true,
-			"paused":       paused,
-			"url":          cached.URL,
-			"title":        cached.Title,
-			"viewport":     cached.Viewport,
-			"tabs":         tabs,
-			"version":      cached.Version,
-			"last_updated": cached.LastUpdated,
-			"has_frame":    len(cached.ImgBytes) > 0,
-			"last_used_at": lastUsedAt,
+			"session":          key,
+			"mode":             "browser",
+			"active":           true,
+			"paused":           paused,
+			"pause_reason":     pauseReason,
+			"waiting_for_user": waitingForUser,
+			"url":              cached.URL,
+			"title":            cached.Title,
+			"viewport":         cached.Viewport,
+			"tabs":             tabs,
+			"version":          cached.Version,
+			"last_updated":     cached.LastUpdated,
+			"has_frame":        len(cached.ImgBytes) > 0,
+			"last_used_at":     lastUsedAt,
 		})
 		return
 	}
 
 	writeJSON(w, 200, map[string]any{
-		"session":      key,
-		"mode":         "browser",
-		"active":       false,
-		"paused":       paused,
-		"url":          "",
-		"title":        "",
-		"viewport":     map[string]int{"width": 1280, "height": 800},
-		"tabs":         []any{},
-		"version":      0,
-		"has_frame":    false,
-		"last_used_at": lastUsedAt,
+		"session":          key,
+		"mode":             "browser",
+		"active":           false,
+		"paused":           paused,
+		"pause_reason":     pauseReason,
+		"waiting_for_user": waitingForUser,
+		"url":              "",
+		"title":            "",
+		"viewport":         map[string]int{"width": 1280, "height": 800},
+		"tabs":             []any{},
+		"version":          0,
+		"has_frame":        false,
+		"last_used_at":     lastUsedAt,
 	})
 }
 
@@ -1995,6 +2179,7 @@ func (s *Server) compUseSessionInteract(w http.ResponseWriter, r *http.Request) 
 	key := sanitizeSessionKey(r.PathValue("key"))
 	var req struct {
 		Mode string `json:"mode"` // "browser" | "host"
+		Note string `json:"note"`
 		computerUseAction
 	}
 	if err := decode(r, &req); err != nil {
@@ -2008,12 +2193,12 @@ func (s *Server) compUseSessionInteract(w http.ResponseWriter, r *http.Request) 
 	}
 	op := strings.ToLower(strings.TrimSpace(req.Action))
 	if op == "pause" {
-		s.computerUse().setPaused(key, true)
+		s.computerUse().setPausedWithReason(key, true, req.Reason)
 		writeJSON(w, 200, map[string]any{"ok": true, "paused": true})
 		return
 	}
 	if op == "resume" {
-		s.computerUse().setPaused(key, false)
+		s.computerUse().setPausedWithReason(key, false, "", req.Note)
 		writeJSON(w, 200, map[string]any{"ok": true, "paused": false})
 		return
 	}
@@ -2159,7 +2344,8 @@ func (s *Server) compUseOverlayState(w http.ResponseWriter, r *http.Request) {
 
 	var convID int64
 	var convTitle, agentKey string
-	var running, paused bool
+	var running, paused, waitingForUser bool
+	var pauseReason string
 	var startedAt int64
 	var stepCount int
 	var actionText string
@@ -2189,7 +2375,7 @@ func (s *Server) compUseOverlayState(w http.ResponseWriter, r *http.Request) {
 		s.chatMu.Lock()
 		running = s.chatBusy[busyKey]
 		s.chatMu.Unlock()
-		paused = s.computerUse().isPaused(busyKey)
+		paused, pauseReason, waitingForUser = s.computerUse().pauseState(busyKey)
 		s.computerUse().stateMu.RLock()
 		startedAt = s.computerUse().turnStartedAt[conv.ID]
 		stepCount = s.computerUse().turnStepCount[conv.ID]
@@ -2252,7 +2438,13 @@ func (s *Server) compUseOverlayState(w http.ResponseWriter, r *http.Request) {
 		statusText = "รออนุมัติ: " + approvals[0].ToolName
 	case paused:
 		phase = "paused"
-		statusText = "Takeover · พักการควบคุมของ AI"
+		if pauseReason != "" {
+			statusText = pauseReason
+		} else if waitingForUser {
+			statusText = "AI รอคุณดำเนินการ — เสร็จแล้วกด ทำต่อ"
+		} else {
+			statusText = "Takeover · พักการควบคุมของ AI"
+		}
 	case running:
 		if live.ToolPreparing != "" {
 			phase = "acting"
@@ -2281,6 +2473,8 @@ func (s *Server) compUseOverlayState(w http.ResponseWriter, r *http.Request) {
 		"agent_key":          agentKey,
 		"running":            running,
 		"paused":             paused,
+		"waiting_for_user":   waitingForUser,
+		"takeover_reason":    pauseReason,
 		"started_at_ms":      startedAt,
 		"status_phase":       phase,
 		"status_text":        statusText,
@@ -2333,6 +2527,22 @@ func (s *Server) compUseOverlaySend(w http.ResponseWriter, r *http.Request) {
 	busyKey := s.convBusyKey(c.ID)
 	s.chatMu.Lock()
 	if s.chatBusy[busyKey] {
+		// If the active turn is specifically paused waiting for the user (Takeover / request_takeover),
+		// treat the Mini-Chat message as a live Resume + Note that wakes AI in the exact same turn!
+		if s.computerUse().isWaitingForUser(busyKey) || s.computerUse().isPaused(busyKey) {
+			s.chatMu.Unlock()
+			ua := db.Activity{
+				Worker:  c.AgentKey,
+				Kind:    "user",
+				Summary: firstLine(msg, 200),
+				Detail:  msg,
+			}
+			_, _ = pg.AppendConvActivity(c.ID, ua)
+			_ = pg.TouchConversation(c.ID)
+			s.computerUse().setPausedWithReason(busyKey, false, "", msg)
+			writeJSON(w, 200, map[string]any{"ok": true, "resumed_takeover": true, "conversation_id": c.ID})
+			return
+		}
 		s.chatMu.Unlock()
 		writeErr(w, 409, "AI กำลังทำงานรอบก่อนหน้าอยู่ กรุณารอสักครู่หรือกดหยุดก่อน")
 		return
@@ -2367,6 +2577,8 @@ func (s *Server) compUseOverlayControl(w http.ResponseWriter, r *http.Request) {
 		ConversationID int64  `json:"conversation_id"`
 		PendingID      int64  `json:"pending_id"`
 		Decision       string `json:"decision"` // "allowed" | "denied"
+		Note           string `json:"note"`
+		Reason         string `json:"reason"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
@@ -2379,6 +2591,7 @@ func (s *Server) compUseOverlayControl(w http.ResponseWriter, r *http.Request) {
 	}
 	switch strings.ToLower(strings.TrimSpace(req.Action)) {
 	case "stop":
+		s.computerUse().setPaused(busyKey, false)
 		s.chatMu.Lock()
 		cancel := s.chatCancel[busyKey]
 		s.chatMu.Unlock()
@@ -2387,10 +2600,10 @@ func (s *Server) compUseOverlayControl(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, 200, map[string]any{"ok": true, "status": "stopping"})
 	case "pause":
-		s.computerUse().setPaused(busyKey, true)
+		s.computerUse().setPausedWithReason(busyKey, true, req.Reason)
 		writeJSON(w, 200, map[string]any{"ok": true, "paused": true})
 	case "resume":
-		s.computerUse().setPaused(busyKey, false)
+		s.computerUse().setPausedWithReason(busyKey, false, "", req.Note)
 		writeJSON(w, 200, map[string]any{"ok": true, "paused": false})
 	case "decide":
 		if req.PendingID <= 0 || (req.Decision != "allowed" && req.Decision != "denied") {

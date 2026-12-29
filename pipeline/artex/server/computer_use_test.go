@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/intercept"
 )
@@ -218,5 +219,72 @@ func TestResolveComputerUseTargetIsolation(t *testing.T) {
 	// 3. Explicit target always wins.
 	if got := resolveComputerUseTarget(chatCtx, "browser", "host"); got != "browser" {
 		t.Fatalf("expected explicit browser target to override default, got %q", got)
+	}
+}
+
+func TestRequestTakeoverParsingAndBlockingResume(t *testing.T) {
+	// 1. Parse request_takeover + alias + reason
+	raw := json.RawMessage(`{"action": "wait_for_user", "message": "Please complete 2FA login"}`)
+	_, steps, err := parseComputerUseInput(raw)
+	if err != nil {
+		t.Fatalf("parseComputerUseInput failed: %v", err)
+	}
+	if len(steps) != 1 || steps[0].Action != "request_takeover" || steps[0].Reason != "Please complete 2FA login" {
+		t.Fatalf("unexpected takeover step: %+v", steps)
+	}
+
+	// 2. Blocking pause -> resume wakes immediately with user note
+	m := &computerUseManager{
+		paused:         map[string]bool{},
+		pauseReason:    map[string]string{},
+		waitingForUser: map[string]bool{},
+		resumeCh:       map[string]chan struct{}{},
+		resumeNote:     map[string]string{},
+	}
+	m.setPausedWithReason("conv-77", true, "Enter OTP code")
+	paused, reason, _ := m.pauseState("conv-77")
+	if !paused || reason != "Enter OTP code" {
+		t.Fatalf("expected paused with reason, got paused=%v reason=%q", paused, reason)
+	}
+
+	done := make(chan struct {
+		resumed   bool
+		note      string
+		cancelled bool
+	}, 1)
+	go func() {
+		r, n, c := m.waitWhilePaused(context.Background(), "conv-77", 5*time.Second)
+		done <- struct {
+			resumed   bool
+			note      string
+			cancelled bool
+		}{r, n, c}
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	if !m.isWaitingForUser("conv-77") {
+		t.Fatal("expected waitingForUser to be true while blocked")
+	}
+	m.setPausedWithReason("conv-77", false, "", "Logged in!")
+
+	select {
+	case res := <-done:
+		if !res.resumed || res.cancelled || res.note != "Logged in!" {
+			t.Fatalf("expected resumed with note, got %+v", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waitWhilePaused did not wake up after resume")
+	}
+
+	// 3. Stop / context cancel wakes immediately with cancelled=true
+	m.setPausedWithReason("conv-88", true, "Solve CAPTCHA")
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		cancel()
+	}()
+	resumed, _, cancelled := m.waitWhilePaused(ctx, "conv-88", 5*time.Second)
+	if resumed || !cancelled {
+		t.Fatalf("expected cancelled=true on ctx cancel, got resumed=%v cancelled=%v", resumed, cancelled)
 	}
 }

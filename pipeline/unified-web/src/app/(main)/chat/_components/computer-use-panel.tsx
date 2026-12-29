@@ -700,12 +700,27 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
         </div>
       )}
 
-      {/* Paused banner */}
+      {/* Paused / AI Takeover Handoff banner */}
       {paused && (
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-800 dark:text-amber-300">
-          <span>โหมด Takeover เปิดอยู่ — คุณสามารถคลิก/กรอก Login หรือ CAPTCHA บนจอได้อิสระ โดย AI จะหยุดรอ</span>
-          <Button type="button" size="sm" variant="outline" className="h-6 shrink-0 px-2 text-[11px]" onClick={() => void togglePause()}>
-            คืนให้ AI
+        <div className="flex shrink-0 items-center justify-between gap-2.5 border-b border-amber-500/35 bg-amber-500/12 px-3 py-2 text-[11px] text-amber-900 dark:text-amber-200">
+          <div className="min-w-0 space-y-0.5">
+            <div className="font-semibold">
+              {state?.waiting_for_user ? "AI กำลังรอคุณดำเนินการบนหน้าจอ (Takeover)" : "โหมด Takeover เปิดอยู่ — พักการควบคุมของ AI"}
+            </div>
+            <p className="leading-snug opacity-90">
+              {state?.pause_reason?.trim()
+                ? state.pause_reason
+                : "คุณสามารถคลิก/กรอก Login, 2FA หรือ CAPTCHA บนจอได้อิสระ เมื่อเสร็จแล้วกดปุ่ม 'ทำต่อ' AI จะอ่านหน้าจอล่าสุดแล้วเดินงานต่อทันที"}
+            </p>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            className="h-7 shrink-0 gap-1 bg-emerald-600 px-2.5 text-[11px] font-semibold text-white hover:bg-emerald-700"
+            onClick={() => void togglePause()}
+          >
+            <PlayIcon className="size-3" />
+            ทำต่อ (Resume AI)
           </Button>
         </div>
       )}

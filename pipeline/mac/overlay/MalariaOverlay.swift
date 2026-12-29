@@ -49,6 +49,8 @@ struct OverlayState: Decodable, Equatable {
     let agent_key: String
     let running: Bool
     let paused: Bool
+    let waiting_for_user: Bool
+    let takeover_reason: String
     let started_at_ms: Int64
     let status_phase: String // "idle" | "thinking" | "acting" | "waiting_approval" | "paused"
     let status_text: String
@@ -58,6 +60,71 @@ struct OverlayState: Decodable, Equatable {
     let tool_preparing: String
     let pending_approvals: [OverlayApproval]
     let messages: [OverlayMessage]
+
+    enum CodingKeys: String, CodingKey {
+        case visible, enabled, mode, overlay_enabled, overlay_glow
+        case conversation_id, conversation_title, agent_key
+        case running, paused, waiting_for_user, takeover_reason, started_at_ms
+        case status_phase, status_text, step_count
+        case live_thinking, live_text, tool_preparing
+        case pending_approvals, messages
+    }
+
+    init(
+        visible: Bool, enabled: Bool, mode: String, overlay_enabled: Bool, overlay_glow: Bool,
+        conversation_id: Int64, conversation_title: String, agent_key: String,
+        running: Bool, paused: Bool, waiting_for_user: Bool, takeover_reason: String, started_at_ms: Int64,
+        status_phase: String, status_text: String, step_count: Int,
+        live_thinking: String, live_text: String, tool_preparing: String,
+        pending_approvals: [OverlayApproval], messages: [OverlayMessage]
+    ) {
+        self.visible = visible
+        self.enabled = enabled
+        self.mode = mode
+        self.overlay_enabled = overlay_enabled
+        self.overlay_glow = overlay_glow
+        self.conversation_id = conversation_id
+        self.conversation_title = conversation_title
+        self.agent_key = agent_key
+        self.running = running
+        self.paused = paused
+        self.waiting_for_user = waiting_for_user
+        self.takeover_reason = takeover_reason
+        self.started_at_ms = started_at_ms
+        self.status_phase = status_phase
+        self.status_text = status_text
+        self.step_count = step_count
+        self.live_thinking = live_thinking
+        self.live_text = live_text
+        self.tool_preparing = tool_preparing
+        self.pending_approvals = pending_approvals
+        self.messages = messages
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        visible = try c.decodeIfPresent(Bool.self, forKey: .visible) ?? false
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "browser"
+        overlay_enabled = try c.decodeIfPresent(Bool.self, forKey: .overlay_enabled) ?? true
+        overlay_glow = try c.decodeIfPresent(Bool.self, forKey: .overlay_glow) ?? true
+        conversation_id = try c.decodeIfPresent(Int64.self, forKey: .conversation_id) ?? 0
+        conversation_title = try c.decodeIfPresent(String.self, forKey: .conversation_title) ?? ""
+        agent_key = try c.decodeIfPresent(String.self, forKey: .agent_key) ?? "auto"
+        running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        paused = try c.decodeIfPresent(Bool.self, forKey: .paused) ?? false
+        waiting_for_user = try c.decodeIfPresent(Bool.self, forKey: .waiting_for_user) ?? false
+        takeover_reason = try c.decodeIfPresent(String.self, forKey: .takeover_reason) ?? ""
+        started_at_ms = try c.decodeIfPresent(Int64.self, forKey: .started_at_ms) ?? 0
+        status_phase = try c.decodeIfPresent(String.self, forKey: .status_phase) ?? "idle"
+        status_text = try c.decodeIfPresent(String.self, forKey: .status_text) ?? "Host Mac พร้อมใช้งาน"
+        step_count = try c.decodeIfPresent(Int.self, forKey: .step_count) ?? 0
+        live_thinking = try c.decodeIfPresent(String.self, forKey: .live_thinking) ?? ""
+        live_text = try c.decodeIfPresent(String.self, forKey: .live_text) ?? ""
+        tool_preparing = try c.decodeIfPresent(String.self, forKey: .tool_preparing) ?? ""
+        pending_approvals = try c.decodeIfPresent([OverlayApproval].self, forKey: .pending_approvals) ?? []
+        messages = try c.decodeIfPresent([OverlayMessage].self, forKey: .messages) ?? []
+    }
 
     static let hidden = OverlayState(
         visible: false,
@@ -70,6 +137,8 @@ struct OverlayState: Decodable, Equatable {
         agent_key: "auto",
         running: false,
         paused: false,
+        waiting_for_user: false,
+        takeover_reason: "",
         started_at_ms: 0,
         status_phase: "idle",
         status_text: "Host Mac พร้อมใช้งาน",
@@ -153,13 +222,15 @@ final class OverlayStore: ObservableObject {
                 decoded.visible != self.state.visible ||
                 decoded.running != self.state.running ||
                 decoded.paused != self.state.paused ||
+                decoded.waiting_for_user != self.state.waiting_for_user ||
+                decoded.takeover_reason != self.state.takeover_reason ||
                 decoded.status_phase != self.state.status_phase ||
                 decoded.status_text != self.state.status_text ||
                 decoded.step_count != self.state.step_count ||
                 decoded.overlay_glow != self.state.overlay_glow ||
                 decoded.pending_approvals.count != self.state.pending_approvals.count
-            // Auto-expand from minimized if a pending approval arrives so the user never misses it!
-            if !decoded.pending_approvals.isEmpty && self.minimized {
+            // Auto-expand from minimized if a pending approval or AI takeover request arrives so the user never misses it!
+            if (!decoded.pending_approvals.isEmpty || decoded.waiting_for_user) && self.minimized {
                 self.minimized = false
             }
             self.state = decoded
@@ -397,6 +468,8 @@ struct FloatingOverlayRootView: View {
                 controlPillBar
                 if let firstApproval = store.state.pending_approvals.first, !store.chatExpanded {
                     inlineApprovalStrip(firstApproval)
+                } else if store.state.paused && (store.state.waiting_for_user || !store.state.takeover_reason.isEmpty) && !store.chatExpanded {
+                    takeoverHandoffStrip
                 }
                 if store.chatExpanded {
                     miniChatDrawer
@@ -583,6 +656,56 @@ struct FloatingOverlayRootView: View {
         .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
     }
 
+    // Inline Takeover Handoff strip when AI is actively waiting for the user (login, 2FA, CAPTCHA, or manual Pause)
+    private var takeoverHandoffStrip: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "pause.circle.fill")
+                .foregroundStyle(orange)
+                .font(.system(size: 17))
+            VStack(alignment: .leading, spacing: 2) {
+                Text("AI รอคุณดำเนินการ (Takeover)")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(orange)
+                    .lineLimit(1)
+                Text(store.state.takeover_reason.isEmpty
+                     ? "คุณสามารถคลิกหรือกรอกข้อมูลบนหน้าจอได้อิสระ เสร็จแล้วกด 'ทำต่อ' เพื่อให้ AI เดินงานต่อทันที"
+                     : store.state.takeover_reason)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+            }
+            Spacer(minLength: 4)
+            Button(action: { store.sendControl(action: "resume") }) {
+                HStack(spacing: 4) {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 10, weight: .bold))
+                    Text("ทำต่อ")
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(emerald)
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
+            .help("เสร็จแล้ว — ส่งหน้าจอล่าสุดให้ AI ทำงานต่อทันที")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(width: 430)
+        .background(GlassBackground(cornerRadius: 14))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(orange.opacity(0.55), lineWidth: 1.2)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
+    }
+
     // Inline approval prompt strip when Mini-Chat is collapsed
     private func inlineApprovalStrip(_ item: OverlayApproval) -> some View {
         HStack(spacing: 10) {
@@ -694,6 +817,11 @@ struct FloatingOverlayRootView: View {
                             approvalCardInChat(ap)
                         }
 
+                        // Inline Takeover Handoff Card inside chat when waiting for user
+                        if store.state.paused && (store.state.waiting_for_user || !store.state.takeover_reason.isEmpty) {
+                            takeoverCardInChat
+                        }
+
                         // Live streaming preview
                         if store.state.running {
                             liveStreamingRow.id("live-stream")
@@ -730,7 +858,12 @@ struct FloatingOverlayRootView: View {
 
             // Mini-Chat Input Bar
             HStack(spacing: 7) {
-                TextField("พิมพ์สั่ง AI ต่อได้เลย (เช่น \"กดข้ามโฆษณา\")…", text: $store.draftMessage)
+                TextField(
+                    store.state.paused && store.state.waiting_for_user
+                        ? "กรอกเสร็จแล้ว พิมพ์บอก AI เพื่อทำต่อได้เลย…"
+                        : "พิมพ์สั่ง AI ต่อได้เลย (เช่น \"กดข้ามโฆษณา\")…",
+                    text: $store.draftMessage
+                )
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5))
                     .padding(.horizontal, 10)
@@ -885,6 +1018,58 @@ struct FloatingOverlayRootView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(Color(red: 0.96, green: 0.62, blue: 0.04).opacity(0.45), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private var takeoverCardInChat: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Image(systemName: "pause.circle.fill")
+                    .foregroundStyle(orange)
+                Text("AI กำลังรอคุณดำเนินการ (Takeover)")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(orange)
+            }
+            Text(store.state.takeover_reason.isEmpty
+                 ? "คุณสามารถคลิกหรือกรอกข้อมูลบนหน้าจอได้อิสระ เสร็จแล้วกด 'ทำต่อ' หรือพิมพ์ข้อความด้านล่างเพื่อส่งหน้าจอล่าสุดให้ AI เดินงานต่อทันที"
+                 : store.state.takeover_reason)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Button(action: { store.sendControl(action: "resume") }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "play.fill").font(.system(size: 10, weight: .bold))
+                        Text("เสร็จแล้ว · ให้ AI ทำต่อ").font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(emerald)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                if store.state.running {
+                    Button("หยุดงาน") {
+                        store.sendControl(action: "stop")
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(crimson.opacity(0.16))
+                    .foregroundStyle(crimson)
+                    .clipShape(Capsule())
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(orange.opacity(0.12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(orange.opacity(0.45), lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }

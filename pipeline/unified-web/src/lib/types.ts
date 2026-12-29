@@ -2189,6 +2189,8 @@ export interface ComputerUseSessionState {
   mode: "browser" | "host";
   active: boolean;
   paused: boolean;
+  pause_reason?: string;
+  waiting_for_user?: boolean;
   url?: string;
   title?: string;
   viewport?: { width: number; height: number };

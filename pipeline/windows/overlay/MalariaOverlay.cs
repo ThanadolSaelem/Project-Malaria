@@ -205,6 +205,8 @@ namespace MalariaOverlayWin
         public string AgentKey = "auto";
         public bool Running;
         public bool Paused;
+        public bool WaitingForUser;
+        public string TakeoverReason = "";
         public long StartedAtMs;
         public string StatusPhase = "idle";
         public string StatusText = "Host Windows พร้อมใช้งาน";
@@ -359,6 +361,9 @@ namespace MalariaOverlayWin
         private readonly TextBlock _approvalReasonTxt;
         private long _stripApprovalId = 0;
 
+        private readonly Border _takeoverStrip;
+        private readonly TextBlock _takeoverReasonTxt;
+
         private readonly Border _chatDrawer;
         private readonly TextBlock _drawerHeaderTitle;
         private readonly ScrollViewer _chatScroll;
@@ -419,6 +424,11 @@ namespace MalariaOverlayWin
             _approvalStrip = BuildApprovalStrip(out _approvalTitleTxt, out _approvalReasonTxt);
             _approvalStrip.Visibility = Visibility.Collapsed;
             _rootStack.Children.Add(_approvalStrip);
+
+            // 3b. Inline Takeover Handoff Strip (when AI is waiting for user & Mini-Chat collapsed)
+            _takeoverStrip = BuildTakeoverStrip(out _takeoverReasonTxt);
+            _takeoverStrip.Visibility = Visibility.Collapsed;
+            _rootStack.Children.Add(_takeoverStrip);
 
             // 4. Expandable Mini-Chat Drawer
             _chatDrawer = BuildMiniChatDrawer(
@@ -754,6 +764,40 @@ namespace MalariaOverlayWin
             return pill;
         }
 
+        private Border BuildTakeoverStrip(out TextBlock reasonTxt)
+        {
+            Border strip = new Border();
+            strip.Width = 430;
+            strip.Margin = new Thickness(0, 7, 0, 0);
+            strip.Padding = new Thickness(14, 10, 14, 10);
+            strip.Background = Palette.GlassDrawer;
+            strip.BorderBrush = Palette.Orange;
+            strip.BorderThickness = new Thickness(1.2);
+            strip.CornerRadius = new CornerRadius(14);
+            strip.Effect = new DropShadowEffect { BlurRadius = 14, ShadowDepth = 4, Opacity = 0.42, Color = Colors.Black };
+
+            DockPanel dock = new DockPanel { LastChildFill = true };
+
+            Button resumeBtn = CreatePillButton(12, Palette.Emerald, Palette.White, new Thickness(12, 6, 12, 6), "เสร็จแล้ว — ส่งหน้าจอล่าสุดให้ AI ทำงานต่อทันที");
+            resumeBtn.Margin = new Thickness(10, 0, 0, 0);
+            StackPanel spBtn = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            spBtn.Children.Add(CreateIconPath(ICON_PLAY, Palette.White, 10));
+            spBtn.Children.Add(new TextBlock { Text = "ทำต่อ", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = Palette.White, Margin = new Thickness(5, 0, 0, 0) });
+            resumeBtn.Content = spBtn;
+            resumeBtn.Click += delegate { SendControlAsync("resume", 0, null); };
+            DockPanel.SetDock(resumeBtn, Dock.Right);
+            dock.Children.Add(resumeBtn);
+
+            StackPanel txtBox = new StackPanel { Orientation = Orientation.Vertical, VerticalAlignment = VerticalAlignment.Center };
+            txtBox.Children.Add(new TextBlock { Text = "AI รอคุณดำเนินการ (Takeover)", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = Palette.Orange });
+            reasonTxt = new TextBlock { Text = "", FontSize = 11, Foreground = Palette.TextSecondary, TextWrapping = TextWrapping.Wrap, MaxHeight = 46, Margin = new Thickness(0, 2, 0, 0) };
+            txtBox.Children.Add(reasonTxt);
+            dock.Children.Add(txtBox);
+
+            strip.Child = dock;
+            return strip;
+        }
+
         private Border BuildApprovalStrip(out TextBlock titleTxt, out TextBlock reasonTxt)
         {
             Border strip = new Border();
@@ -997,7 +1041,7 @@ namespace MalariaOverlayWin
                 string raw = await resp.Content.ReadAsStringAsync();
                 OverlayState parsed = ParseStateJson(raw);
 
-                if (parsed.PendingApprovals.Count > 0 && _minimized)
+                if ((parsed.PendingApprovals.Count > 0 || parsed.WaitingForUser) && _minimized)
                 {
                     _minimized = false;
                 }
@@ -1149,6 +1193,7 @@ namespace MalariaOverlayWin
                 _minLabel.Text = isActive ? "Malaria AI" : "Host";
                 _minElapsed.Text = _state.Running ? FormatElapsed(_elapsedSeconds) : "";
                 _approvalStrip.Visibility = Visibility.Collapsed;
+                _takeoverStrip.Visibility = Visibility.Collapsed;
                 _chatDrawer.Visibility = Visibility.Collapsed;
             }
             else
@@ -1208,7 +1253,7 @@ namespace MalariaOverlayWin
                 // Stop button
                 _stopBtn.Visibility = _state.Running ? Visibility.Visible : Visibility.Collapsed;
 
-                // Inline approval strip (only when Mini-Chat is collapsed)
+                // Inline approval strip OR Takeover Handoff strip (only when Mini-Chat is collapsed)
                 if (_state.PendingApprovals.Count > 0 && !_chatExpanded)
                 {
                     OverlayApproval ap = _state.PendingApprovals[0];
@@ -1216,11 +1261,22 @@ namespace MalariaOverlayWin
                     _approvalTitleTxt.Text = "ขออนุมัติคำสั่ง " + ap.ToolName;
                     _approvalReasonTxt.Text = string.IsNullOrEmpty(ap.Reason) ? ap.Preview : ap.Reason;
                     _approvalStrip.Visibility = Visibility.Visible;
+                    _takeoverStrip.Visibility = Visibility.Collapsed;
+                }
+                else if (_state.Paused && (_state.WaitingForUser || !string.IsNullOrEmpty(_state.TakeoverReason)) && !_chatExpanded)
+                {
+                    _stripApprovalId = 0;
+                    _approvalStrip.Visibility = Visibility.Collapsed;
+                    _takeoverReasonTxt.Text = string.IsNullOrEmpty(_state.TakeoverReason)
+                        ? "คุณสามารถคลิกหรือกรอกข้อมูลบนหน้าจอได้อิสระ เสร็จแล้วกด 'ทำต่อ' เพื่อให้ AI เดินงานต่อทันที"
+                        : _state.TakeoverReason;
+                    _takeoverStrip.Visibility = Visibility.Visible;
                 }
                 else
                 {
                     _stripApprovalId = 0;
                     _approvalStrip.Visibility = Visibility.Collapsed;
+                    _takeoverStrip.Visibility = Visibility.Collapsed;
                 }
 
                 // Mini-Chat drawer
@@ -1278,6 +1334,7 @@ namespace MalariaOverlayWin
                 sig.Append(last.Id).Append('|').Append(last.Summary.Length).Append('|');
             }
             sig.Append(_state.PendingApprovals.Count).Append('|');
+            sig.Append(_state.Paused).Append('|').Append(_state.WaitingForUser).Append('|').Append(_state.TakeoverReason).Append('|');
             sig.Append(_state.Running).Append('|').Append(_state.StatusText).Append('|');
             sig.Append(_state.LiveText.Length).Append('|').Append(_state.LiveThinking.Length);
 
@@ -1312,6 +1369,15 @@ namespace MalariaOverlayWin
             {
                 _messagesPanel.Children.Add(CreateApprovalCard(_state.PendingApprovals[i]));
             }
+
+            if (_state.Paused && (_state.WaitingForUser || !string.IsNullOrEmpty(_state.TakeoverReason)))
+            {
+                _messagesPanel.Children.Add(CreateTakeoverCard());
+            }
+
+            _inputPlaceholder.Text = (_state.Paused && _state.WaitingForUser)
+                ? "กรอกเสร็จแล้ว พิมพ์บอก AI เพื่อทำต่อได้เลย…"
+                : "พิมพ์สั่ง AI ต่อได้เลย (เช่น \"กดข้ามโฆษณา\")…";
 
             if (_state.Running)
             {
@@ -1491,6 +1557,53 @@ namespace MalariaOverlayWin
             return card;
         }
 
+        private UIElement CreateTakeoverCard()
+        {
+            Border card = new Border
+            {
+                Margin = new Thickness(0, 2, 0, 8),
+                Padding = new Thickness(10),
+                Background = Palette.OrangeBg,
+                BorderBrush = Palette.Orange,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10)
+            };
+            StackPanel sp = new StackPanel { Orientation = Orientation.Vertical };
+            sp.Children.Add(new TextBlock
+            {
+                Text = "AI กำลังรอคุณดำเนินการ (Takeover)",
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = Palette.Orange
+            });
+            sp.Children.Add(new TextBlock
+            {
+                Text = string.IsNullOrEmpty(_state.TakeoverReason)
+                    ? "คุณสามารถคลิกหรือกรอกข้อมูลบนหน้าจอได้อิสระ เสร็จแล้วกด 'ทำต่อ' หรือพิมพ์ข้อความด้านล่างเพื่อส่งหน้าจอล่าสุดให้ AI เดินงานต่อทันที"
+                    : _state.TakeoverReason,
+                FontSize = 11.5,
+                Foreground = Palette.TextSecondary,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 4, 0, 0)
+            });
+            StackPanel btns = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 0) };
+            Button resume = CreatePillButton(11, Palette.Emerald, Palette.White, new Thickness(12, 5, 12, 5), "เสร็จแล้ว — ให้ AI ทำต่อ");
+            resume.Content = new TextBlock { Text = "▶ เสร็จแล้ว · ให้ AI ทำต่อ", FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = Palette.White };
+            resume.Click += delegate { SendControlAsync("resume", 0, null); };
+            btns.Children.Add(resume);
+            if (_state.Running)
+            {
+                Button stop = CreatePillButton(11, Palette.CrimsonBg, Palette.Crimson, new Thickness(10, 5, 10, 5), "หยุดงาน");
+                stop.Margin = new Thickness(7, 0, 0, 0);
+                stop.Content = new TextBlock { Text = "หยุดงาน", FontSize = 11, FontWeight = FontWeights.Medium, Foreground = Palette.Crimson };
+                stop.Click += delegate { SendControlAsync("stop", 0, null); };
+                btns.Children.Add(stop);
+            }
+            sp.Children.Add(btns);
+            card.Child = sp;
+            return card;
+        }
+
         // ── Safe JSON Parsing (zero external dependencies) ──
 
         private OverlayState ParseStateJson(string raw)
@@ -1509,6 +1622,8 @@ namespace MalariaOverlayWin
             st.AgentKey = GetStr(root, "agent_key", "auto");
             st.Running = GetBool(root, "running", false);
             st.Paused = GetBool(root, "paused", false);
+            st.WaitingForUser = GetBool(root, "waiting_for_user", false);
+            st.TakeoverReason = GetStr(root, "takeover_reason", "");
             st.StartedAtMs = GetLong(root, "started_at_ms", 0);
             st.StatusPhase = GetStr(root, "status_phase", "idle");
             st.StatusText = GetStr(root, "status_text", "Host Windows พร้อมใช้งาน");
