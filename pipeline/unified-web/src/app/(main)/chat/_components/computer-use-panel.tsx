@@ -5,7 +5,6 @@ import {
   ArrowLeftIcon,
   ArrowRightIcon,
   CameraIcon,
-  CornerDownLeftIcon,
   GlobeIcon,
   HandIcon,
   LaptopIcon,
@@ -14,7 +13,6 @@ import {
   PlayIcon,
   PlusIcon,
   RefreshCwIcon,
-  SendIcon,
   Settings2Icon,
   ShieldCheckIcon,
   Trash2Icon,
@@ -46,8 +44,6 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
   const [state, setState] = React.useState<ComputerUseSessionState | null>(null);
   const [frameUrl, setFrameUrl] = React.useState<string>("");
   const [urlInput, setUrlInput] = React.useState<string>("");
-  const [typeInput, setTypeInput] = React.useState<string>("");
-  const [typeSubmit, setTypeSubmit] = React.useState<boolean>(true);
   const [busy, setBusy] = React.useState<boolean>(false);
   const [settingsOpen, setSettingsOpen] = React.useState<boolean>(false);
   const [clickPulse, setClickPulse] = React.useState<{ xPct: number; yPct: number; id: number } | null>(null);
@@ -249,12 +245,22 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
     await interact({ action: "scroll", direction: dir, amount: 3 }, true);
   }
 
-  async function handleTypeSend(e: React.FormEvent) {
-    e.preventDefault();
-    if (!typeInput) return;
-    const text = typeInput;
-    setTypeInput("");
-    await interact({ action: "type", text, submit: typeSubmit });
+  async function handleViewportKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    // Only forward direct physical keystrokes in Sandboxed Browser mode (Host Mac uses your real keyboard directly)
+    if (mode !== "browser" || !frameUrl || busy) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const specialKeys = new Set([
+      "Enter", "Tab", "Escape", "Backspace", "Delete",
+      "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
+      "Home", "End", "PageUp", "PageDown",
+    ]);
+    if (specialKeys.has(e.key)) {
+      e.preventDefault();
+      await interact({ action: "key", keys: e.key }, true);
+    } else if (e.key.length === 1) {
+      e.preventDefault();
+      await interact({ action: "type", text: e.key, submit: false }, true);
+    }
   }
 
   async function togglePause() {
@@ -696,8 +702,10 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
 
       {/* Live Interactive Viewport */}
       <div
+        tabIndex={mode === "browser" && frameUrl ? 0 : undefined}
+        onKeyDown={(e) => void handleViewportKeyDown(e)}
         className={cn(
-          "relative flex min-h-0 flex-1 items-center justify-center overflow-auto p-3 select-none",
+          "relative flex min-h-0 flex-1 items-center justify-center overflow-auto p-3 select-none outline-none focus:ring-1 focus:ring-inset focus:ring-primary/30",
           frameUrl ? "bg-zinc-950/90" : "bg-muted/25",
         )}
         onWheel={(e) => void handleWheel(e)}
@@ -751,61 +759,6 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
             </p>
           </div>
         )}
-      </div>
-
-      {/* Bottom Direct Type & Quick Keys Bar */}
-      <div className="shrink-0 space-y-1.5 border-t bg-background px-2.5 py-2">
-        <form onSubmit={(e) => void handleTypeSend(e)} className="flex items-center gap-1">
-          <Input
-            value={typeInput}
-            onChange={(e) => setTypeInput(e.target.value)}
-            placeholder="พิมพ์ข้อความส่งเข้าหน้าจอ (ไทย/อังกฤษ)…"
-            className="h-7 min-w-0 flex-1 text-xs"
-            disabled={busy || (!state?.active && mode === "browser")}
-          />
-          <Button
-            type="button"
-            size="sm"
-            variant={typeSubmit ? "secondary" : "ghost"}
-            className="h-7 px-2 text-[11px]"
-            onClick={() => setTypeSubmit((v) => !v)}
-            title="กด Enter ต่อท้ายอัตโนมัติ"
-          >
-            <CornerDownLeftIcon className="size-3" />
-          </Button>
-          <Button
-            type="submit"
-            size="sm"
-            className="h-7 gap-1 px-2.5 text-xs"
-            disabled={busy || !typeInput || (!state?.active && mode === "browser")}
-          >
-            <SendIcon className="size-3" />
-            ส่ง
-          </Button>
-        </form>
-
-        <div className="flex items-center gap-1 overflow-x-auto text-[10px]" title="คลิกซ้าย/ขวา/ดับเบิลคลิก/เลื่อนลูกกลิ้งบนภาพหน้าจอได้ทันที">
-          {[
-            { label: "Enter", keys: "Enter" },
-            { label: "Tab", keys: "Tab" },
-            { label: "Esc", keys: "Escape" },
-            { label: "⌫", keys: "Backspace" },
-            { label: "↑", keys: "ArrowUp" },
-            { label: "↓", keys: "ArrowDown" },
-          ].map((k) => (
-            <Button
-              key={k.label}
-              type="button"
-              size="sm"
-              variant="outline"
-              className="h-5 shrink-0 px-1.5 text-[10px]"
-              disabled={busy || (!state?.active && mode === "browser")}
-              onClick={() => void interact({ action: "key", keys: k.keys })}
-            >
-              {k.label}
-            </Button>
-          ))}
-        </div>
       </div>
     </aside>
   );

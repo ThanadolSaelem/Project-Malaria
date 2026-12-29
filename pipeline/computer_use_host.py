@@ -482,6 +482,8 @@ def _normalize_chord(raw: str) -> tuple[list[str], str]:
         "command": "cmd", "meta": "cmd", "super": "cmd",
         "control": "ctrl", "option": "alt", "opt": "alt",
         "return": "enter", "esc": "escape",
+        "arrowup": "up", "arrowdown": "down", "arrowleft": "left", "arrowright": "right",
+        "del": "delete", "pgup": "pageup", "pgdn": "pagedown",
     }
     mods = []
     key = ""
@@ -1192,7 +1194,10 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
                 results.append({"ok": True, "op": op, "length": len(text), "submit": bool(act.get("submit"))})
 
             elif op == "key":
-                _press_chord(str(act.get("keys") or act.get("text") or ""))
+                try:
+                    _press_chord(str(act.get("keys") or act.get("text") or ""))
+                except ValueError as ke:
+                    return {"ok": False, "error": str(ke), "permissions": perms}
                 results.append({"ok": True, "op": op})
 
             elif op == "scroll":
