@@ -673,6 +673,27 @@ func (s *Server) getComputerUseSettings() ComputerUseSettings {
 	return normalizeComputerUseSettings(cfg)
 }
 
+func (s *Server) buildComputerUseTurnDirective() string {
+	cfg := s.getComputerUseSettings()
+	if !cfg.Enabled {
+		return ""
+	}
+	modeLabel := "Sandboxed Browser (Chromium via Proxy :8788)"
+	modeTip := "Use `computer_use` (omit `target` to use the active `browser` mode) to open pages, search inside sites, click DOM refs (r1..rN), fill forms, scroll, or take screenshots live in the Computer Use panel."
+	if cfg.Mode == "host" {
+		modeLabel = "Host macOS Desktop (Real Mac via Host Bridge :8010)"
+		modeTip = "Use `computer_use` (omit `target` to use the active `host` mode) — `navigate` opens URLs directly in the Mac's real browser (`open <url>`), `open_app` focuses native Mac apps, and every call attaches the live macOS screenshot inline automatically (no need to call Read)."
+	}
+	return fmt.Sprintf(
+		"[Computer Use Status — ENABLED · active_mode=%s (%s)]\n"+
+			"The user currently has Computer Use turned ON and can watch the live screen in the Computer Use side panel (fully allowed in ALL modes including Chat Only).\n"+
+			"- Whenever the user asks to open a website, visit a URL, search ON a specific site (e.g. YouTube, Google, web portals), click/type/browse, or control a Mac app, ALWAYS call `computer_use` directly instead of silently substituting `web_search` or `WebFetch`.\n"+
+			"- %s\n"+
+			"- Never guess or fall back to old `mcp__browser__*` tools when `computer_use` is enabled.",
+		cfg.Mode, modeLabel, modeTip,
+	)
+}
+
 func (s *Server) saveComputerUseSettings(cfg ComputerUseSettings) (ComputerUseSettings, error) {
 	cfg = normalizeComputerUseSettings(cfg)
 	if s.m == nil || s.m.pg == nil {

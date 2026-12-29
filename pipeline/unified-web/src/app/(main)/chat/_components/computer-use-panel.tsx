@@ -83,6 +83,7 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
 
   const frameUrlRef = React.useRef<string>("");
   const lastFrameVerRef = React.useRef<number>(-1);
+  const frameReqSeqRef = React.useRef<number>(0);
   const imgRef = React.useRef<HTMLImageElement | null>(null);
   const urlFocusedRef = React.useRef<boolean>(false);
 
@@ -109,8 +110,11 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
 
   const refreshFrame = React.useCallback(
     async (fresh = false) => {
+      const reqId = ++frameReqSeqRef.current;
       try {
         const blob = await api.computerUseFetchScreenshot(sessionKey, mode, fresh, mode === "host" ? selectedDisplay : undefined);
+        // Discard stale response if user switched tabs/sessions/displays while fetching
+        if (reqId !== frameReqSeqRef.current) return;
         if (!blob) return;
         const nextUrl = URL.createObjectURL(blob);
         if (frameUrlRef.current) URL.revokeObjectURL(frameUrlRef.current);
@@ -125,8 +129,10 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
 
   const pollStateAndFrame = React.useCallback(
     async (forceFrame = false) => {
+      const startSeq = frameReqSeqRef.current;
       try {
         const st = await api.computerUseSessionState(sessionKey, mode);
+        if (startSeq !== frameReqSeqRef.current) return;
         setState(st);
         if (mode === "browser" && !urlFocusedRef.current && st.url) {
           setUrlInput(st.url);
@@ -134,7 +140,9 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
         const ver = mode === "host" ? (st.frame_version ?? 0) : (st.version ?? 0);
         if (forceFrame || (st.active && (ver !== lastFrameVerRef.current || !frameUrlRef.current))) {
           lastFrameVerRef.current = ver;
-          await refreshFrame(mode === "host" && forceFrame);
+          if (st.active || mode === "host") {
+            await refreshFrame(mode === "host" && forceFrame);
+          }
         } else if (mode === "host" && st.active) {
           // Host macOS screen changes continuously outside tool calls; refresh smoothly
           await refreshFrame(true);
@@ -146,8 +154,9 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
     [sessionKey, mode, refreshFrame],
   );
 
-  // Reset cached frame when switching session or mode
+  // Reset cached frame & invalidate any in-flight fetches when switching session, mode, or display
   React.useEffect(() => {
+    frameReqSeqRef.current += 1;
     lastFrameVerRef.current = -1;
     if (frameUrlRef.current) {
       URL.revokeObjectURL(frameUrlRef.current);
@@ -155,7 +164,7 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
     }
     setFrameUrl("");
     void pollStateAndFrame(true);
-  }, [sessionKey, mode, pollStateAndFrame]);
+  }, [sessionKey, mode, selectedDisplay, pollStateAndFrame]);
 
   // Revoke object URL on unmount
   React.useEffect(() => {

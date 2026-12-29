@@ -602,6 +602,11 @@ func (s *Server) runConversationTurnWithUser(ctx context.Context, cancel context
 			msg = ctxNote + "\n\n" + msg
 		}
 	}
+	if rawUserMsg != "" || len(atts) > 0 {
+		if cuNote := s.buildComputerUseTurnDirective(); cuNote != "" {
+			msg = cuNote + "\n\n" + msg
+		}
+	}
 	// On a manual stop ctx is cancelled; Chat already emits a clean "stopped by the user"
 	// step, so skip the raw-error entry — only surface genuine failures.
 	if _, err := ca.Chat(gctx, c.AgentKey, sessionID, msg, maxTurns, maxDuration, webSearch, emit); err != nil {
