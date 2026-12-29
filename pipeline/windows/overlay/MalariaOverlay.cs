@@ -628,8 +628,8 @@ namespace MalariaOverlayWin
             pill.Background = Palette.GlassDark;
             pill.BorderBrush = Palette.Hairline;
             pill.BorderThickness = new Thickness(1);
-            pill.CornerRadius = new CornerRadius(22);
-            pill.Padding = new Thickness(12, 6, 10, 6);
+            pill.CornerRadius = new CornerRadius(24);
+            pill.Padding = new Thickness(16, 9, 14, 9);
             pill.Effect = new DropShadowEffect { BlurRadius = 18, ShadowDepth = 4, Opacity = 0.45, Color = Colors.Black };
 
             // Allow dragging the floating pill by its background
@@ -652,7 +652,7 @@ namespace MalariaOverlayWin
             row.Children.Add(dotGrid);
 
             // Active status text block
-            activeInfo = new StackPanel { Orientation = Orientation.Vertical, MaxWidth = 235, Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Center };
+            activeInfo = new StackPanel { Orientation = Orientation.Vertical, MinWidth = 120, MaxWidth = 250, Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Center };
             StackPanel topLine = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             phaseTitle = new TextBlock { Text = "Malaria AI", FontSize = 11, FontWeight = FontWeights.Bold, Foreground = Palette.Emerald };
             stepTxt = new TextBlock { Text = "", FontSize = 10, FontWeight = FontWeights.SemiBold, FontFamily = new FontFamily("Consolas"), Foreground = Palette.TextPrimary };
@@ -692,10 +692,10 @@ namespace MalariaOverlayWin
             row.Children.Add(new Border { Width = 1, Height = 18, Background = Palette.DividerBrush, Margin = new Thickness(10, 0, 8, 0) });
 
             // Chat toggle button
-            chatBtn = CreatePillButton(12, Palette.Transparent, Palette.TextPrimary, new Thickness(7, 4, 7, 4), "เปิด/ปิด Overlay Chat");
+            chatBtn = CreatePillButton(14, Palette.SubtleFill, Palette.TextPrimary, new Thickness(11, 6, 11, 6), "เปิด/ปิด Overlay Chat");
             StackPanel chatSp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             chatIcon = CreateIconPath(ICON_CHAT, Palette.TextPrimary, 12);
-            chatLbl = new TextBlock { Text = "แชท", FontSize = 11, FontWeight = FontWeights.Medium, Foreground = Palette.TextPrimary, Margin = new Thickness(5, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+            chatLbl = new TextBlock { Text = "แชท", FontSize = 12, FontWeight = FontWeights.Medium, Foreground = Palette.TextPrimary, Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
             chatSp.Children.Add(chatIcon);
             chatSp.Children.Add(chatLbl);
             chatBtn.Content = chatSp;
@@ -709,11 +709,11 @@ namespace MalariaOverlayWin
             row.Children.Add(chatBtn);
 
             // Pause / Resume button (with crisp geometric Pause bars icon, Orange tint!)
-            pauseBtn = CreatePillButton(12, Palette.OrangeBg, Palette.Orange, new Thickness(8, 4, 8, 4), "พัก AI ชั่วคราว (Pause / Takeover)");
-            pauseBtn.Margin = new Thickness(4, 0, 0, 0);
+            pauseBtn = CreatePillButton(14, Palette.OrangeBg, Palette.Orange, new Thickness(12, 6, 12, 6), "พัก AI ชั่วคราว (Pause / Takeover)");
+            pauseBtn.Margin = new Thickness(6, 0, 0, 0);
             StackPanel pauseSp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            pauseIcon = CreateIconPath(ICON_PAUSE, Palette.Orange, 11);
-            pauseLbl = new TextBlock { Text = "Pause", FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = Palette.Orange, Margin = new Thickness(5, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+            pauseIcon = CreateIconPath(ICON_PAUSE, Palette.Orange, 11.5);
+            pauseLbl = new TextBlock { Text = "Pause", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = Palette.Orange, Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
             pauseSp.Children.Add(pauseIcon);
             pauseSp.Children.Add(pauseLbl);
             pauseBtn.Content = pauseSp;
@@ -725,11 +725,11 @@ namespace MalariaOverlayWin
             row.Children.Add(pauseBtn);
 
             // Red Stop pill
-            stopBtn = CreatePillButton(12, Palette.Crimson, Palette.White, new Thickness(9, 4, 9, 4), "หยุดการทำงานของ AI ทันที");
-            stopBtn.Margin = new Thickness(4, 0, 0, 0);
+            stopBtn = CreatePillButton(14, Palette.Crimson, Palette.White, new Thickness(12, 6, 12, 6), "หยุดการทำงานของ AI ทันที");
+            stopBtn.Margin = new Thickness(6, 0, 0, 0);
             StackPanel stopSp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            stopSp.Children.Add(CreateIconPath(ICON_STOP, Palette.White, 9));
-            stopSp.Children.Add(new TextBlock { Text = "หยุด", FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = Palette.White, Margin = new Thickness(4, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center });
+            stopSp.Children.Add(CreateIconPath(ICON_STOP, Palette.White, 9.5));
+            stopSp.Children.Add(new TextBlock { Text = "หยุด", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = Palette.White, Margin = new Thickness(5, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center });
             stopBtn.Content = stopSp;
             stopBtn.Visibility = Visibility.Collapsed;
             stopBtn.Click += delegate
@@ -739,8 +739,8 @@ namespace MalariaOverlayWin
             row.Children.Add(stopBtn);
 
             // Minimize button
-            minBtn = CreatePillButton(12, Palette.Transparent, Palette.TextSecondary, new Thickness(6, 4, 6, 4), "ย่อแถบ Overlay");
-            minBtn.Margin = new Thickness(3, 0, 0, 0);
+            minBtn = CreatePillButton(14, Palette.SubtleFill, Palette.TextSecondary, new Thickness(8, 6, 8, 6), "ย่อแถบ Overlay");
+            minBtn.Margin = new Thickness(6, 0, 0, 0);
             minBtn.Content = CreateIconPath(ICON_CHEVRON_UP, Palette.TextSecondary, 10);
             minBtn.Click += delegate
             {
@@ -757,7 +757,7 @@ namespace MalariaOverlayWin
         private Border BuildApprovalStrip(out TextBlock titleTxt, out TextBlock reasonTxt)
         {
             Border strip = new Border();
-            strip.Width = 400;
+            strip.Width = 430;
             strip.Margin = new Thickness(0, 7, 0, 0);
             strip.Padding = new Thickness(12, 9, 12, 9);
             strip.Background = Palette.GlassDrawer;
@@ -811,7 +811,7 @@ namespace MalariaOverlayWin
             out Button sendBtn)
         {
             Border drawer = new Border();
-            drawer.Width = 400;
+            drawer.Width = 430;
             drawer.Margin = new Thickness(0, 7, 0, 0);
             drawer.Background = Palette.GlassDrawer;
             drawer.BorderBrush = Palette.Hairline;
@@ -1175,7 +1175,7 @@ namespace MalariaOverlayWin
                 }
 
                 // Chat toggle styling
-                _chatBtn.Background = _chatExpanded ? Palette.EmeraldBg : Palette.Transparent;
+                _chatBtn.Background = _chatExpanded ? Palette.EmeraldBg : Palette.SubtleFill;
                 _chatBtnIcon.Fill = _chatExpanded ? Palette.Emerald : Palette.TextPrimary;
                 _chatBtnLabel.Foreground = _chatExpanded ? Palette.Emerald : Palette.TextPrimary;
                 _chatBtnLabel.Visibility = isActive ? Visibility.Collapsed : Visibility.Visible;

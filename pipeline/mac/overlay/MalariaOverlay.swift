@@ -154,6 +154,8 @@ final class OverlayStore: ObservableObject {
                 decoded.running != self.state.running ||
                 decoded.paused != self.state.paused ||
                 decoded.status_phase != self.state.status_phase ||
+                decoded.status_text != self.state.status_text ||
+                decoded.step_count != self.state.step_count ||
                 decoded.overlay_glow != self.state.overlay_glow ||
                 decoded.pending_approvals.count != self.state.pending_approvals.count
             // Auto-expand from minimized if a pending approval arrives so the user never misses it!
@@ -168,7 +170,7 @@ final class OverlayStore: ObservableObject {
                 self.elapsedSeconds = 0
             }
             if layoutChanged {
-                self.onLayoutChange?()
+                self.scheduleLayoutSync()
             }
         } catch {
             // Host bridge temporarily restarting — keep quiet
@@ -229,16 +231,24 @@ final class OverlayStore: ObservableObject {
         }
     }
 
+    func scheduleLayoutSync() {
+        onLayoutChange?()
+        // Re-measure on the next runloop tick AFTER SwiftUI finishes committing the new View body
+        DispatchQueue.main.async { [weak self] in
+            self?.onLayoutChange?()
+        }
+    }
+
     func toggleChat() {
         chatExpanded.toggle()
         if chatExpanded { minimized = false }
-        onLayoutChange?()
+        scheduleLayoutSync()
     }
 
     func toggleMinimize() {
         minimized.toggle()
         if minimized { chatExpanded = false }
-        onLayoutChange?()
+        scheduleLayoutSync()
     }
 
     func openFullWebUI() {
@@ -380,7 +390,7 @@ struct FloatingOverlayRootView: View {
     }
 
     var body: some View {
-        VStack(alignment: .center, spacing: 8) {
+        VStack(alignment: .center, spacing: 10) {
             if store.minimized {
                 minimizedChip
             } else {
@@ -393,27 +403,31 @@ struct FloatingOverlayRootView: View {
                 }
             }
         }
-        .padding(6)
-        .fixedSize(horizontal: false, vertical: true)
+        .padding(14)
+        .fixedSize(horizontal: true, vertical: true)
     }
 
     // Compact corner chip when user clicks minimize
     private var minimizedChip: some View {
         Button(action: { store.toggleMinimize() }) {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 PulsingDot(color: phaseColor, pulsing: isActivePhase)
                 Text(isActivePhase ? "Malaria AI" : "Host")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 if store.state.running {
                     Text(store.formattedElapsed)
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(GlassBackground(cornerRadius: 18))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(GlassBackground(cornerRadius: 20))
             .overlay(
                 Capsule()
                     .strokeBorder(phaseColor.opacity(isActivePhase ? 0.55 : 0.25), lineWidth: 1)
@@ -426,67 +440,80 @@ struct FloatingOverlayRootView: View {
 
     // Zoom / Microsoft Teams-style Top Floating Pill Bar
     private var controlPillBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 12) {
             // Drag grip + status indicator
-            HStack(spacing: 7) {
+            HStack(spacing: 9) {
                 PulsingDot(color: phaseColor, pulsing: isActivePhase)
 
                 if isActivePhase {
-                    VStack(alignment: .leading, spacing: 1) {
-                        HStack(spacing: 5) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
                             Text(store.state.status_phase == "paused"
                                  ? "Takeover"
                                  : store.state.status_phase == "waiting_approval"
                                     ? "รออนุมัติ"
                                     : "Malaria AI")
-                                .font(.system(size: 11, weight: .bold))
+                                .font(.system(size: 11.5, weight: .bold))
                                 .foregroundStyle(phaseColor)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                             if store.state.step_count > 0 && store.state.running {
                                 Text("#\(store.state.step_count)")
-                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                    .padding(.horizontal, 4)
-                                    .padding(.vertical, 0.5)
-                                    .background(Color.primary.opacity(0.1))
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(Color.primary.opacity(0.10))
                                     .clipShape(Capsule())
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                             if store.state.running {
                                 Text(store.formattedElapsed)
-                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                         }
                         Text(store.state.status_text)
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
-                    .frame(maxWidth: 230, alignment: .leading)
+                    .frame(minWidth: 120, maxWidth: 250, alignment: .leading)
                 } else {
-                    // Compact idle pill (User chose A1: compact pill when idle in Host mode)
-                    HStack(spacing: 5) {
+                    // Compact idle pill (spacious & crisp)
+                    HStack(spacing: 6) {
                         Text("Host Mac")
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Text("·")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.secondary.opacity(0.6))
                         Text("พร้อม")
-                            .font(.system(size: 11))
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
             }
 
             Divider()
-                .frame(height: 18)
-                .opacity(0.35)
+                .frame(height: 22)
+                .opacity(0.32)
 
             // Quick Controls (Zoom/Teams style — Green / Red / Orange / Translucent Gray only)
-            HStack(spacing: 4) {
+            HStack(spacing: 6) {
                 // Toggle Mini-Chat Drawer
                 PillIconButton(
                     icon: store.chatExpanded ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right",
                     label: isActivePhase ? nil : "แชท",
-                    tint: store.chatExpanded ? emerald : Color.primary.opacity(0.85),
-                    activeBg: store.chatExpanded ? emerald.opacity(0.18) : Color.clear,
+                    tint: store.chatExpanded ? emerald : Color.primary.opacity(0.88),
+                    activeBg: store.chatExpanded ? emerald.opacity(0.18) : Color.primary.opacity(0.07),
+                    borderColor: store.chatExpanded ? emerald.opacity(0.38) : Color.primary.opacity(0.10),
                     tooltip: "เปิด/ปิด Overlay Chat"
                 ) {
                     store.toggleChat()
@@ -500,6 +527,7 @@ struct FloatingOverlayRootView: View {
                         label: store.state.paused ? "ทำต่อ" : "Pause",
                         tint: store.state.paused ? emerald : orange,
                         activeBg: (store.state.paused ? emerald : orange).opacity(0.16),
+                        borderColor: (store.state.paused ? emerald : orange).opacity(0.34),
                         tooltip: store.state.paused ? "คืนการควบคุมให้ AI" : "พัก AI ชั่วคราว (Pause / Takeover)"
                     ) {
                         store.sendControl(action: store.state.paused ? "resume" : "pause")
@@ -509,19 +537,22 @@ struct FloatingOverlayRootView: View {
                 // Red Stop pill (when AI is running)
                 if store.state.running {
                     Button(action: { store.sendControl(action: "stop") }) {
-                        HStack(spacing: 3) {
+                        HStack(spacing: 5) {
                             Image(systemName: "stop.fill")
-                                .font(.system(size: 9.5, weight: .bold))
+                                .font(.system(size: 10, weight: .bold))
                             Text("หยุด")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
                         .background(crimson)
                         .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
                     .help("หยุดการทำงานของ AI ทันที")
                 }
 
@@ -530,25 +561,26 @@ struct FloatingOverlayRootView: View {
                     icon: "chevron.up",
                     label: nil,
                     tint: .secondary,
-                    activeBg: .clear,
+                    activeBg: Color.primary.opacity(0.06),
+                    borderColor: Color.primary.opacity(0.08),
                     tooltip: "ย่อแถบ Overlay"
                 ) {
                     store.toggleMinimize()
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, isActivePhase ? 7 : 6)
-        .background(GlassBackground(cornerRadius: 22))
+        .padding(.horizontal, 16)
+        .padding(.vertical, isActivePhase ? 9 : 8)
+        .background(GlassBackground(cornerRadius: 24))
         .overlay(
             Capsule()
                 .strokeBorder(
-                    isActivePhase ? phaseColor.opacity(0.55) : Color.primary.opacity(0.14),
-                    lineWidth: isActivePhase ? 1.25 : 0.8
+                    isActivePhase ? phaseColor.opacity(0.55) : Color.primary.opacity(0.16),
+                    lineWidth: isActivePhase ? 1.25 : 0.9
                 )
         )
         .clipShape(Capsule())
-        .shadow(color: .black.opacity(0.30), radius: 14, y: 5)
+        .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
     }
 
     // Inline approval prompt strip when Mini-Chat is collapsed
@@ -588,9 +620,9 @@ struct FloatingOverlayRootView: View {
             .foregroundStyle(.white)
             .clipShape(Capsule())
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .frame(width: 400)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(width: 430)
         .background(GlassBackground(cornerRadius: 14))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -735,7 +767,7 @@ struct FloatingOverlayRootView: View {
             }
             .padding(10)
         }
-        .frame(width: 400)
+        .frame(width: 430)
         .background(GlassBackground(cornerRadius: 16))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -890,26 +922,34 @@ struct PillIconButton: View {
     let label: String?
     let tint: Color
     let activeBg: Color
+    let borderColor: Color
     let tooltip: String
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 Image(systemName: icon)
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
                 if let label {
                     Text(label)
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
             .foregroundStyle(tint)
-            .padding(.horizontal, label != nil ? 8 : 6)
-            .padding(.vertical, 5)
+            .padding(.horizontal, label != nil ? 11 : 9)
+            .padding(.vertical, 6)
             .background(activeBg)
+            .overlay(
+                Capsule()
+                    .strokeBorder(borderColor, lineWidth: 0.8)
+            )
             .clipShape(Capsule())
         }
         .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
         .help(tooltip)
     }
 }
@@ -989,6 +1029,9 @@ final class OverlayAppDelegate: NSObject, NSApplicationDelegate {
             self?.activateForTyping()
         }
         hosting = NSHostingView(rootView: root)
+        if #available(macOS 13.0, *) {
+            hosting.sizingOptions = [.intrinsicContentSize]
+        }
         panel.contentView = hosting
         panel.orderOut(nil)
     }
@@ -1020,29 +1063,33 @@ final class OverlayAppDelegate: NSObject, NSApplicationDelegate {
 
         // 3. Resize floating panel cleanly keeping the top edge anchored in place
         panel.allowKeyFocus = store.chatExpanded
+        hosting.invalidateIntrinsicContentSize()
         hosting.layoutSubtreeIfNeeded()
+        let intrinsic = hosting.intrinsicContentSize
         let fit = hosting.fittingSize
-        let newW = max(110, ceil(fit.width))
-        let newH = max(44, ceil(fit.height))
+        let rawW = (intrinsic.width > 0 && intrinsic.width < 2000) ? max(intrinsic.width, fit.width) : fit.width
+        let rawH = (intrinsic.height > 0 && intrinsic.height < 2000) ? max(intrinsic.height, fit.height) : fit.height
+        let newW = max(130, ceil(rawW))
+        let newH = max(52, ceil(rawH))
 
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         var targetFrame: NSRect
         if !hasPositionedOnce {
             hasPositionedOnce = true
             let x = screen.midX - newW / 2
-            let y = screen.maxY - newH - 8
+            let y = screen.maxY - newH - 6
             targetFrame = NSRect(x: x, y: y, width: newW, height: newH)
         } else if store.minimized {
             // Tuck minimized chip cleanly in the top-right corner
-            let x = screen.maxX - newW - 14
-            let y = screen.maxY - newH - 8
+            let x = screen.maxX - newW - 10
+            let y = screen.maxY - newH - 6
             targetFrame = NSRect(x: x, y: y, width: newW, height: newH)
         } else {
             let old = panel.frame
             let topY = old.maxY
             let centerX = old.midX
-            let clampedX = min(max(screen.minX + 8, centerX - newW / 2), screen.maxX - newW - 8)
-            let clampedY = max(screen.minY + 8, min(screen.maxY - newH - 4, topY - newH))
+            let clampedX = min(max(screen.minX + 6, centerX - newW / 2), screen.maxX - newW - 6)
+            let clampedY = max(screen.minY + 6, min(screen.maxY - newH - 2, topY - newH))
             targetFrame = NSRect(x: clampedX, y: clampedY, width: newW, height: newH)
         }
 
