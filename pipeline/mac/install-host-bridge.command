@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Project-Malaria — Portable macOS LaunchAgent Installer for Control Plane &
-# Computer Use Host Bridge (:8010)
+# Project-Malaria — Portable macOS LaunchAgent & App Wrapper Installer for
+# Control Plane & Computer Use Host Bridge (:8010)
 # =============================================================================
 # • Dynamic path detection (works on any Mac / username after `git clone`)
-# • Runs control_plane.py directly under macOS `launchd`, so Screen Recording &
-#   Accessibility permissions bind cleanly to `Python` (never Antigravity/IDE)
-# • Auto-starts on login and stays alive automatically
+# • Builds a lightweight native macOS app bundle (`~/Applications/Malaria Host Bridge.app`)
+#   so macOS Privacy & Security (Screen Recording & Accessibility) shows
+#   "Malaria Host Bridge" cleanly instead of raw Python or an IDE
+# • Caches the binary hash so re-running never re-signs or resets macOS TCC grants
+# • Runs directly under macOS `launchd` (auto-starts on login, KeepAlive=true)
 #
 # Usage:
 #   ./install-host-bridge.command              # install / refresh and start
 #   ./install-host-bridge.command --quiet      # non-interactive (called by start.command)
-#   ./install-host-bridge.command --uninstall  # stop and remove LaunchAgent
+#   ./install-host-bridge.command --uninstall  # stop and remove LaunchAgent + app bundle
 # =============================================================================
 set -euo pipefail
 
@@ -21,6 +23,12 @@ PIPELINE="$(cd "$HERE/.." && pwd)"
 # so macOS launchd/xpcproxy never fails with exit(78) EPERM when the repo lives on Desktop.
 LOG_DIR="$HOME/Library/Logs/Project-Malaria"
 LABEL="com.projectmalaria.control-plane"
+BUNDLE_ID="com.projectmalaria.host-bridge"
+APP_NAME="Malaria Host Bridge"
+APP_DIR="$HOME/Applications/${APP_NAME}.app"
+APP_BIN="$APP_DIR/Contents/MacOS/MalariaHostBridge"
+APP_HASH_FILE="$APP_DIR/Contents/.launcher-version"
+LAUNCHER_VERSION="v1"
 PLIST_DIR="$HOME/Library/LaunchAgents"
 PLIST="$PLIST_DIR/${LABEL}.plist"
 UID_NUM="$(id -u)"
@@ -43,7 +51,8 @@ log() {
 if [ "$UNINSTALL" -eq 1 ]; then
   launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
   rm -f "$PLIST"
-  log "[OK] ถอด LaunchAgent ${LABEL} ออกแล้ว"
+  rm -rf "$APP_DIR"
+  log "[OK] ถอด LaunchAgent ${LABEL} และ ${APP_NAME}.app ออกแล้ว"
   exit 0
 fi
 
@@ -66,7 +75,104 @@ if [ -z "$PYTHON_BIN" ]; then
   exit 1
 fi
 
-mkdir -p "$LOG_DIR" "$PLIST_DIR"
+mkdir -p "$LOG_DIR" "$PLIST_DIR" "$HOME/Applications"
+
+# Build lightweight native .app wrapper once (never re-sign needlessly so TCC grants persist!)
+USE_APP_WRAPPER=0
+if command -v clang >/dev/null 2>&1; then
+  NEED_BUILD=0
+  if [ ! -x "$APP_BIN" ] || [ ! -f "$APP_HASH_FILE" ] || [ "$(cat "$APP_HASH_FILE" 2>/dev/null || true)" != "$LAUNCHER_VERSION" ]; then
+    NEED_BUILD=1
+  fi
+  if [ "$NEED_BUILD" -eq 1 ]; then
+    mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+    cat > "$APP_DIR/Contents/Info.plist" <<PLISTEOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>${APP_NAME}</string>
+  <key>CFBundleDisplayName</key>
+  <string>${APP_NAME}</string>
+  <key>CFBundleIdentifier</key>
+  <string>${BUNDLE_ID}</string>
+  <key>CFBundleVersion</key>
+  <string>1.0</string>
+  <key>CFBundleShortVersionString</key>
+  <string>1.0</string>
+  <key>CFBundleExecutable</key>
+  <string>MalariaHostBridge</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>12.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Project-Malaria Host Bridge captures the screen so Computer Use can view and assist with macOS applications.</string>
+</dict>
+</plist>
+PLISTEOF
+
+    TMP_SRC="$(mktemp /tmp/malaria_host_bridge.XXXXXX.c)"
+    cat > "$TMP_SRC" <<'CEOF'
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static volatile pid_t g_child = -1;
+
+static void forward_sig(int sig) {
+    if (g_child > 0) {
+        kill(g_child, sig);
+    }
+}
+
+int main(int argc, char *argv[]) {
+    if (argc < 3) {
+        fprintf(stderr, "Usage: MalariaHostBridge <python3> <script.py> [args...]\n");
+        return 2;
+    }
+    signal(SIGTERM, forward_sig);
+    signal(SIGINT, forward_sig);
+    signal(SIGHUP, forward_sig);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        return 1;
+    }
+    if (pid == 0) {
+        execv(argv[1], &argv[1]);
+        perror("execv");
+        _exit(127);
+    }
+    g_child = pid;
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        /* retry on EINTR */
+    }
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 0;
+}
+CEOF
+    if clang -O2 -Wall -o "$APP_BIN" "$TMP_SRC" 2>/dev/null; then
+      chmod +x "$APP_BIN"
+      codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$APP_DIR" >/dev/null 2>&1 || true
+      echo "$LAUNCHER_VERSION" > "$APP_HASH_FILE"
+      # Register bundle with LaunchServices so macOS System Settings displays its name cleanly
+      /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR" >/dev/null 2>&1 || true
+      USE_APP_WRAPPER=1
+    fi
+    rm -f "$TMP_SRC"
+  else
+    USE_APP_WRAPPER=1
+  fi
+fi
 
 # Stop any ad-hoc control_plane.py process (e.g. launched from IDE/Terminal) before handing off to launchd
 launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
@@ -77,6 +183,31 @@ if [ -n "$EXISTING_PIDS" ]; then
   sleep 0.6
 fi
 
+if [ "$USE_APP_WRAPPER" -eq 1 ]; then
+  PROG_ARGS=$(cat <<ARGSEOF
+    <string>${APP_BIN}</string>
+    <string>${PYTHON_BIN}</string>
+    <string>${PIPELINE}/control_plane.py</string>
+ARGSEOF
+)
+  BUNDLE_XML=$(cat <<BEOF
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>${BUNDLE_ID}</string>
+  </array>
+BEOF
+)
+  APP_LABEL="${APP_NAME}"
+else
+  PROG_ARGS=$(cat <<ARGSEOF
+    <string>${PYTHON_BIN}</string>
+    <string>${PIPELINE}/control_plane.py</string>
+ARGSEOF
+)
+  BUNDLE_XML=""
+  APP_LABEL="Python"
+fi
+
 cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -84,10 +215,10 @@ cat > "$PLIST" <<EOF
 <dict>
   <key>Label</key>
   <string>${LABEL}</string>
+${BUNDLE_XML}
   <key>ProgramArguments</key>
   <array>
-    <string>${PYTHON_BIN}</string>
-    <string>${PIPELINE}/control_plane.py</string>
+${PROG_ARGS}
   </array>
   <key>WorkingDirectory</key>
   <string>${HOME}</string>
@@ -97,6 +228,8 @@ cat > "$PLIST" <<EOF
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Applications/Docker.app/Contents/Resources/bin</string>
     <key>PYTHONUNBUFFERED</key>
     <string>1</string>
+    <key>MALARIA_HOST_APP_NAME</key>
+    <string>${APP_LABEL}</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -114,7 +247,8 @@ launchctl bootstrap "gui/${UID_NUM}" "$PLIST"
 launchctl kickstart -k "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
 
 log "[OK] ติดตั้งและสตาร์ท LaunchAgent ${LABEL} เรียบร้อย"
+log "     App    : ${APP_LABEL} (${APP_DIR})"
 log "     Python : ${PYTHON_BIN}"
 log "     Script : ${PIPELINE}/control_plane.py"
 log "     Plist  : ${PLIST}"
-log "     (สิทธิ์ macOS Screen Recording / Accessibility จะผูกกับ Python โดยตรง และเริ่มอัตโนมัติเมื่อเปิดเครื่อง)"
+log "     (สิทธิ์ macOS Screen Recording / Accessibility จะขึ้นชื่อ \"${APP_LABEL}\" และเริ่มอัตโนมัติเมื่อเปิดเครื่อง)"

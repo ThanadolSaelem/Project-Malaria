@@ -177,10 +177,13 @@ def _ensure_frameworks():
     sig(cg, "CGEventPost", None, u32, ref)
     sig(cg, "CGEventSourceSecondsSinceLastEventType", ctypes.c_double, i32, u32)
     sig(cg, "AXIsProcessTrusted", ctypes.c_bool)
+    sig(cg, "AXIsProcessTrustedWithOptions", ctypes.c_bool, ref)
     sig(cg, "CGPreflightScreenCaptureAccess", ctypes.c_bool)
     sig(cg, "CGRequestScreenCaptureAccess", ctypes.c_bool)
     sig(cg, "CGPreflightPostEventAccess", ctypes.c_bool)
     sig(cg, "CGRequestPostEventAccess", ctypes.c_bool)
+    sig(cf, "CFStringCreateWithCString", ref, ref, ctypes.c_char_p, u32)
+    sig(cf, "CFDictionaryCreate", ref, ref, ctypes.POINTER(ref), ctypes.POINTER(ref), ctypes.c_long, ref, ref)
     sig(cf, "CFRelease", None, ref)
 
     _CG, _CF = cg, cf
@@ -295,6 +298,36 @@ def _fence_text(value: str) -> str:
     return f"<{_FENCE_TAG}>{cleaned}</{_FENCE_TAG}>"
 
 
+def _ax_prompt_trust() -> Optional[bool]:
+    """Call AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: True}) so macOS
+    pops the native dialog and automatically inserts the app into Accessibility settings."""
+    cg, cf = _ensure_frameworks()
+    if cg is None or cf is None or not hasattr(cg, "AXIsProcessTrustedWithOptions"):
+        return None
+    try:
+        # kCFStringEncodingUTF8 = 0x08000100
+        key = cf.CFStringCreateWithCString(None, b"AXTrustedCheckOptionPrompt", 0x08000100)
+        if not key:
+            return None
+        try:
+            k_true = ctypes.c_void_p.in_dll(cf, "kCFBooleanTrue").value
+            key_cb = ctypes.c_void_p.in_dll(cf, "kCFTypeDictionaryKeyCallBacks")
+            val_cb = ctypes.c_void_p.in_dll(cf, "kCFTypeDictionaryValueCallBacks")
+            keys = (ctypes.c_void_p * 1)(key)
+            vals = (ctypes.c_void_p * 1)(k_true)
+            opts = cf.CFDictionaryCreate(None, keys, vals, 1, ctypes.byref(key_cb), ctypes.byref(val_cb))
+            if not opts:
+                return None
+            try:
+                return bool(cg.AXIsProcessTrustedWithOptions(opts))
+            finally:
+                cf.CFRelease(opts)
+        finally:
+            cf.CFRelease(key)
+    except Exception:
+        return None
+
+
 def permissions() -> dict[str, Optional[bool]]:
     if sys.platform != "darwin":
         return {"screen": None, "input": None}
@@ -302,10 +335,11 @@ def permissions() -> dict[str, Optional[bool]]:
     if cg is None:
         return {"screen": None, "input": None}
     screen_ok = bool(cg.CGPreflightScreenCaptureAccess()) if hasattr(cg, "CGPreflightScreenCaptureAccess") else None
-    ax_ok = bool(cg.AXIsProcessTrusted()) if hasattr(cg, "AXIsProcessTrusted") else None
-    post_ok = bool(cg.CGPreflightPostEventAccess()) if hasattr(cg, "CGPreflightPostEventAccess") else None
-    input_ok = ax_ok if post_ok is None else (bool(ax_ok) and bool(post_ok))
-    return {"screen": screen_ok, "input": input_ok}
+    ax_ok = bool(cg.AXIsProcessTrusted()) if hasattr(cg, "AXIsProcessTrusted") else False
+    post_ok = bool(cg.CGPreflightPostEventAccess()) if hasattr(cg, "CGPreflightPostEventAccess") else False
+    # Match Unsloth macos.py: either AX trust or CGPostEvent preflight means input posting is allowed
+    input_ok = bool(ax_ok or post_ok)
+    return {"screen": True if screen_ok is None else screen_ok, "input": input_ok}
 
 
 def request_permission(kind: str) -> dict[str, Any]:
@@ -321,6 +355,9 @@ def request_permission(kind: str) -> dict[str, Any]:
             stderr=subprocess.DEVNULL,
         )
     elif kind == "input":
+        # Trigger BOTH AXIsProcessTrustedWithOptions(prompt=True) and CGRequestPostEventAccess()
+        # so macOS auto-registers the app into the Accessibility list for a 1-click toggle!
+        _ax_prompt_trust()
         if cg is not None and hasattr(cg, "CGRequestPostEventAccess"):
             cg.CGRequestPostEventAccess()
         subprocess.Popen(
@@ -940,11 +977,12 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
 
             if op in ("click", "double_click", "triple_click", "right_click", "middle_click", "move", "hover", "drag", "scroll", "type", "fill", "key"):
                 if perms.get("input") is False:
+                    app_label = os.environ.get("MALARIA_HOST_APP_NAME") or "Malaria Host Bridge"
                     return {
                         "ok": False,
                         "error": (
-                            "macOS Accessibility (Input) permission is OFF for Python running control_plane.py. "
-                            "Ask the user to enable Python in System Settings → Privacy & Security → Accessibility. "
+                            f'macOS Accessibility (Input) permission is OFF for "{app_label}". '
+                            f'Click "เปิดสิทธิ์" in the Computer Use panel and toggle "{app_label}" ON in System Settings → Privacy & Security → Accessibility. '
                             "(Note: `screenshot`, `zoom`, `navigate`, and `open_app` still work without Accessibility.)"
                         ),
                         "permissions": perms,
