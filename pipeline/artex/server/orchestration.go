@@ -746,7 +746,7 @@ WHERE key='record_fact' AND system AND NOT(COALESCE(schema->'properties','{}'::j
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v12_computer_use_multi_os"
+	const flag = "tool_schema_refresh_v13_computer_use_generalized"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -1001,6 +1001,41 @@ func (s *Server) migratePromptsImageVFlatSelfFirstV6() {
 		_, _ = s.m.pg.ResetPromptToDefault(a.ID, strings.TrimRight(cur, "\n")+"\n\n"+addendum)
 	}
 	log.Printf("[prompts] applied Image vFlat-First + Self-Vision-Before-Fallback upgrade v6")
+}
+
+// migratePromptsComputerUseCapabilityV7 appends a generalized, first-principles
+// mental model of `computer_use` (unique affordances, capability-based selection,
+// zero-state-loss evidence bridge via `local_image_path`, and background browser
+// isolation) onto planning, execution, retest, and chat agents once (idempotent).
+// Deliberately avoids narrow fixed examples so models generalize naturally to any
+// task benefiting from live runtime rendering, stateful interaction, or visual sight.
+func (s *Server) migratePromptsComputerUseCapabilityV7() {
+	const flag = "prompts_computer_use_capability_v7"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	const marker = "[INTERACTIVE RUNTIME & VISUAL PERCEPTION — `computer_use` CAPABILITY]"
+	const addendum = `[INTERACTIVE RUNTIME & VISUAL PERCEPTION — ` + "`computer_use`" + ` CAPABILITY]
+You have ` + "`computer_use`" + `, a live interactive browser & desktop execution tool distinct from stateless HTTP clients and one-shot screenshot commands:
+- Unique Affordances: executes real client-side logic inside a persistent session (preserving live cookies, storage, and UI state across turns), exposes both interactive element structure (` + "`ref`" + ` & targeted ` + "`find`" + `) and direct visual perception (inline screenshots & ` + "`zoom`" + `), transparently routes all ` + "`browser`" + ` requests through the recording proxy (:8788) for correlated UI+API inspection (` + "`traffic_search`" + `/` + "`traffic_get`" + `), and supports live human collaboration/takeover when user intervention is needed.
+- Selection Principle: reach for ` + "`computer_use`" + ` whenever discovery, testing, or verification benefits from real rendered state, stateful multi-step interaction, visual confirmation of actual UI output, or observing client-driven network traffic — rather than assuming raw HTTP responses reveal everything or scripting throwaway headless browsers in shell. Combine it freely with protocol/CLI tools via shared sessions and proxy traffic.
+- Evidence Bridge (Zero State Loss): whenever a live ` + "`computer_use`" + ` session shows a meaningful finding or authenticated UI state, capture a screenshot in-session and register its returned ` + "`saved_screenshot`" + ` directly via ` + "`capture_evidence_screenshot(local_image_path=..., caption=..., finding_id=...)`" + ` so the exact live state is preserved without reloading in a fresh stateless browser.
+- Execution Boundary: autonomous background tasks isolate to sandboxed ` + "`target=\"browser\"`" + ` so they never disturb the user's host desktop; interactive chat turns follow the mode the user selected.`
+
+	for _, key := range []string{"planner", "worker", "pentest", "retester", "auto", "mainagent"} {
+		a, err := s.m.pg.GetAgentByKey(key)
+		if err != nil || a == nil {
+			continue
+		}
+		cur, err := s.m.pg.CurrentPrompt(a.ID)
+		if err != nil || strings.TrimSpace(cur) == "" || strings.Contains(cur, marker) {
+			continue
+		}
+		_, _ = s.m.pg.ResetPromptToDefault(a.ID, strings.TrimRight(cur, "\n")+"\n\n"+addendum)
+	}
+	log.Printf("[prompts] applied generalized Computer Use capability & evidence-bridge upgrade v7")
 }
 
 // seedProjectMalariaWebSearch enables keyless web search (ddgs fallback if

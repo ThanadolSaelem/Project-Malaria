@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/artex/intercept"
 )
 
 func TestValidateBrowserURL(t *testing.T) {
@@ -193,5 +195,28 @@ func TestFormatBrowserResultForLLM(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("formatted LLM output missing %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestResolveComputerUseTargetIsolation(t *testing.T) {
+	// 1. Background mission worker (TaskInfo set, ConvID=0) isolates empty target to sandboxed "browser"
+	//    even if the user left global Host mode enabled in chat.
+	taskCtx := intercept.WithTaskContext(context.Background(), "42", "worker · #1", nil)
+	if got := resolveComputerUseTarget(taskCtx, "", "host"); got != "browser" {
+		t.Fatalf("expected background task to default to browser isolation, got %q", got)
+	}
+
+	// 2. Interactive chat conversation (ConvID > 0) respects the user's selected Host mode.
+	chatCtx := intercept.WithConvID(context.Background(), 123)
+	if got := resolveComputerUseTarget(chatCtx, "", "host"); got != "host" {
+		t.Fatalf("expected interactive chat to follow user's host mode, got %q", got)
+	}
+	if got := resolveComputerUseTarget(chatCtx, "", "browser"); got != "browser" {
+		t.Fatalf("expected interactive chat to follow user's browser mode, got %q", got)
+	}
+
+	// 3. Explicit target always wins.
+	if got := resolveComputerUseTarget(chatCtx, "browser", "host"); got != "browser" {
+		t.Fatalf("expected explicit browser target to override default, got %q", got)
 	}
 }

@@ -944,18 +944,19 @@ func (s *Server) buildComputerUseTurnDirective() string {
 	if !cfg.Enabled {
 		return ""
 	}
-	modeLabel := "Sandboxed Browser (Chromium via Proxy :8788)"
-	modeTip := "Use `computer_use` (omit `target` to use the active `browser` mode) to open pages, search inside sites, click DOM refs (r1..rN), fill forms, scroll, or take screenshots live in the Computer Use panel."
+	modeLabel := "Sandboxed Browser (Persistent Chromium via Recording Proxy :8788)"
+	modeTip := "Omit `target` to follow the active `browser` mode — it combines live stateful rendering, DOM refs & `find`, inline visual inspection (`screenshot`/`zoom`), and automatic Proxy :8788 traffic capture."
 	if cfg.Mode == "host" {
 		modeLabel = "Host Desktop (Real macOS / Windows via Host Bridge :8010)"
-		modeTip = "Use `computer_use` (omit `target` to use the active `host` mode) — `navigate` opens URLs directly in the host's real browser, `open_app` focuses/launches desktop apps, clickable UI refs `[u1]..[uN]` (AXUIElement on macOS / UI Automation on Windows) + `find` click in 1 shot, and every call attaches the live desktop screenshot inline automatically (no need to call Read)."
+		modeTip = "Omit `target` to follow the active `host` mode — it interacts directly with the host's real browser and desktop apps using live UI refs `[u1]..[uN]`, `find`, `navigate`, `open_app`, and inline screenshots automatically."
 	}
 	return fmt.Sprintf(
 		"[Computer Use Status — ENABLED · active_mode=%s (%s)]\n"+
-			"The user currently has Computer Use turned ON and can watch the live screen in the Computer Use side panel (fully allowed in ALL modes including Chat Only).\n"+
-			"- Whenever the user asks to open a website, visit a URL, search ON a specific site (e.g. YouTube, Google, web portals), click/type/browse, or control a desktop app, ALWAYS call `computer_use` directly instead of silently substituting `web_search` or `WebFetch`.\n"+
+			"The user has Computer Use turned ON and can watch or take over the live session in real time (allowed across all modes, including Chat Only).\n"+
+			"- Prefer `computer_use` whenever a task benefits from real runtime rendering, stateful multi-step UI interaction, visual inspection of what actually appears on screen, observing client-triggered network traffic, or interacting with desktop applications — rather than substituting static HTTP fetches or ad-hoc shell browser scripts.\n"+
 			"- %s\n"+
-			"- Never guess or fall back to old `mcp__browser__*` tools when `computer_use` is enabled.",
+			"- When documenting formal assessment findings from a live `computer_use` session, pass its returned `saved_screenshot` directly to `capture_evidence_screenshot(local_image_path=...)` to preserve the exact authenticated/post-interaction state.\n"+
+			"- Do not fall back to legacy `mcp__browser__*` tools while `computer_use` is enabled.",
 		cfg.Mode, modeLabel, modeTip,
 	)
 }
@@ -1103,6 +1104,22 @@ func sessionKeyFromContext(ctx context.Context) string {
 	return "default"
 }
 
+func resolveComputerUseTarget(ctx context.Context, explicitTarget, defaultMode string) string {
+	target := strings.ToLower(strings.TrimSpace(explicitTarget))
+	if target != "" {
+		return target
+	}
+	// Autonomous background mission workers (task context with no interactive chat convID)
+	// default to isolated sandboxed `browser` mode so they never disturb the user's host desktop
+	// even if Host mode is active in the chat panel.
+	if intercept.ConvIDFromContext(ctx) == 0 {
+		if taskID, _ := intercept.TaskInfo(ctx); taskID != "" {
+			return "browser"
+		}
+	}
+	return defaultMode
+}
+
 // --- Host macOS Bridge HTTP helpers ---
 
 func (s *Server) hostBridgeGET(ctx context.Context, hostURL, path string) ([]byte, string, int, error) {
@@ -1199,11 +1216,11 @@ func (s *Server) toolComputerUse() actool.CoreTool {
 		props[k] = v
 	}
 
-	desc := "Interactive Computer Use for web applications and desktop control on macOS & Windows (live-visible to the user in the Computer Use side panel). " +
-		"Omit `target` to respect the mode the user selected in the panel (`browser` or `host`). " +
-		"In `browser` mode, actions run in a persistent Chromium routed through ARTEX's HTTP recording proxy (:8788), returning numbered interactive DOM refs (r1..rN), `find` search, `zoom`, and `screenshot` (images are attached natively for visual inspection). " +
-		"In `host` mode (real macOS or Windows desktop via Host Bridge :8010), `navigate` opens a URL in the host browser, `open_app` focuses/launches native desktop apps, `find` and returned UI refs (`u1..uN`) let you click buttons in 1 shot, `screenshot`/`zoom` inspect the screen natively in the same turn (no extra Read needed), and `click`/`type`/`key`/`scroll`/`drag` control real apps. " +
-		"The user can take over live at any time or slam the cursor into a screen corner (Corner Failsafe) to pause AI. " + compUseUntrustedWarning
+	desc := "Live interactive execution & visual perception tool for web applications and desktop environments (real-time visible and shareable with the user in the Computer Use panel). " +
+		"Distinctive strengths over stateless HTTP/CLI tools: executes real client-side code, preserves stateful sessions/cookies/storage across turns, provides direct structural refs (`r1..rN` DOM / `u1..uN` desktop UI) plus inline visual screenshots & `zoom` (no extra Read needed), routes all `browser` traffic through the recording proxy (:8788) for combined UI+API inspection, and lets the user take over live at any moment. " +
+		"Choose `computer_use` whenever real runtime rendering, multi-step UI interaction, visual verification, client-driven traffic observation, or live human collaboration improves accuracy or coverage. " +
+		"Omit `target` to respect the active panel mode in interactive chat (autonomous background task workers automatically isolate to sandboxed `browser` mode so they never disturb the user's host desktop). " +
+		"To preserve exact authenticated/post-interaction screenshots as formal task evidence, pass `saved_screenshot` directly to `capture_evidence_screenshot(local_image_path=...)`. " + compUseUntrustedWarning
 
 	return wrTool("computer_use", desc, objSchema(props, "action"), func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
 		in, steps, err := parseComputerUseInput(raw)
@@ -1229,10 +1246,7 @@ func (s *Server) toolComputerUse() actool.CoreTool {
 			), nil
 		}
 
-		target := strings.ToLower(strings.TrimSpace(in.Target))
-		if target == "" {
-			target = cfg.Mode
-		}
+		target := resolveComputerUseTarget(ctx, in.Target, cfg.Mode)
 		if target != "browser" && target != "host" {
 			return actool.Errorf(fmt.Sprintf("invalid target %q (expected 'browser' or 'host')", target)), nil
 		}

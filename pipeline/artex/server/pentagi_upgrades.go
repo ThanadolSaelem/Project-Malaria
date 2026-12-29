@@ -914,7 +914,7 @@ func (s *Server) notifyFPFeedback(findingID int64, label, note string) {
 func (s *Server) toolCaptureEvidenceScreenshot() actool.CoreTool {
 	return wrTool(
 		"capture_evidence_screenshot",
-		"MANDATORY visual proof tool: capture a verified headless Chromium PNG screenshot IMMEDIATELY at the moment you discover any accessible web page, console, exposed endpoint, API/JS source, or vulnerability — BEFORE moving on (so you never lose session state or get WAF-blocked). Supports passing active session `cookies`, `authorization`, `headers`, `expected_text` (auto-rejects silent login redirects or WAF block screens!), `verify_vision` (AI visual verification), or `local_image_path` (register a PNG already taken from your live authenticated browser session). Findings without verified visual proof are treated as UNRELIABLE.",
+		"MANDATORY visual proof registration tool for Task/Report evidence galleries: either register a screenshot ALREADY captured in your live `computer_use` session via `local_image_path` (PREFERRED whenever you are interacting with the target in `computer_use`, because it preserves exact live authenticated/post-interaction UI state with zero re-fetch or login redirect!), OR capture a fresh headless Chromium PNG from a URL (supporting `cookies`, `authorization`, `headers`, `expected_text`, and `verify_vision`). Findings without verified visual proof are treated as UNRELIABLE.",
 		objSchema(map[string]any{
 			"url":              strParam("full http:// or https:// URL to screenshot (optional only when local_image_path is provided)"),
 			"caption":          strParam("short factual evidence caption describing what this screenshot proves"),
