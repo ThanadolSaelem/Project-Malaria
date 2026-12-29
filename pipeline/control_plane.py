@@ -49,9 +49,10 @@ RELAY_STATE_FILE = HERE / "dsh-workspace" / "relay_session.json"
 CONTROL_HOST = os.environ.get("CONTROL_HOST", "0.0.0.0")
 CONTROL_PORT = int(os.environ.get("CONTROL_PORT", "8010"))
 
-for _extra_p in ("/opt/homebrew/bin", "/usr/local/bin", "/Applications/Docker.app/Contents/Resources/bin"):
-    if _extra_p not in os.environ.get("PATH", ""):
-        os.environ["PATH"] = f"{_extra_p}:{os.environ.get('PATH', '')}"
+if sys.platform == "darwin":
+    for _extra_p in ("/opt/homebrew/bin", "/usr/local/bin", "/Applications/Docker.app/Contents/Resources/bin"):
+        if _extra_p not in os.environ.get("PATH", ""):
+            os.environ["PATH"] = f"{_extra_p}:{os.environ.get('PATH', '')}"
 
 sys.path.insert(0, str(HERE))
 import model_studio
@@ -3751,14 +3752,25 @@ def _proxy_artex_overlay(method: str, subpath: str, body: Optional[dict] = None)
         return 502, {"visible": False, "error": f"ARTEX unreachable: {e}"}
 
 
-def _start_macos_overlay_supervisor():
-    """Supervise the native macOS SwiftUI Floating Overlay process when built on macOS."""
-    if sys.platform != "darwin" or os.environ.get("MALARIA_DISABLE_OVERLAY") == "1":
+def _start_overlay_supervisor():
+    """Supervise the native Floating Overlay process (SwiftUI on macOS, WPF on Windows)."""
+    if os.environ.get("MALARIA_DISABLE_OVERLAY") == "1":
         return
-    candidates = [
-        Path.home() / "Library" / "Application Support" / "Project-Malaria" / "MalariaOverlay",
-        Path.home() / "Applications" / "Malaria Host Bridge.app" / "Contents" / "MacOS" / "MalariaOverlay",
-    ]
+    candidates: list[Path] = []
+    if sys.platform == "darwin":
+        candidates = [
+            Path.home() / "Library" / "Application Support" / "Project-Malaria" / "MalariaOverlay",
+            Path.home() / "Applications" / "Malaria Host Bridge.app" / "Contents" / "MacOS" / "MalariaOverlay",
+        ]
+    elif sys.platform == "win32":
+        local_app_data = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        candidates = [
+            local_app_data / "Project-Malaria" / "MalariaOverlay.exe",
+            HERE / "windows" / "overlay" / "MalariaOverlay.exe",
+        ]
+    else:
+        return
+
     overlay_bin = next((p for p in candidates if p.is_file()), None)
     if overlay_bin is None:
         return
@@ -3773,12 +3785,14 @@ def _start_macos_overlay_supervisor():
                     env = dict(os.environ)
                     env["MALARIA_CONTROL_PLANE_URL"] = f"http://127.0.0.1:{CONTROL_PORT}"
                     env["MALARIA_WEB_URL"] = os.environ.get("MALARIA_WEB_URL", "http://127.0.0.1:3000/chat")
-                    _OVERLAY_PROC = subprocess.Popen(
-                        [str(overlay_bin)],
-                        env=env,
-                        stdout=subprocess.DEVNULL,
-                        stderr=sys.stderr,
-                    )
+                    popen_kw: dict = {
+                        "env": env,
+                        "stdout": subprocess.DEVNULL,
+                        "stderr": sys.stderr,
+                    }
+                    if sys.platform == "win32":
+                        popen_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                    _OVERLAY_PROC = subprocess.Popen([str(overlay_bin)], **popen_kw)
             except Exception as e:
                 print(f"[overlay] spawn failed: {e}", file=sys.stderr)
             time.sleep(4.0)
@@ -3791,7 +3805,7 @@ def main():
         f"[n8n-bridge] Headless n8n Backend Bridge & Dual-Brain Relay API listening on :{CONTROL_PORT} (UI -> http://localhost:5678)",
         file=sys.stderr,
     )
-    _start_macos_overlay_supervisor()
+    _start_overlay_supervisor()
     server = ThreadingHTTPServer((CONTROL_HOST, CONTROL_PORT), ControlPlaneHandler)
     try:
         server.serve_forever()

@@ -1026,7 +1026,7 @@ function UserRow({
                           onSelect={() => chatActions.onStartDeleteMode?.(effectiveTurnSeq)}
                         >
                           <Trash2Icon className="size-3.5" />
-                          ลบข้อความ (เลือกได้หลายรอบ)
+                          ลบข้อความ
                         </DropdownMenuItem>
                       </>
                     )}

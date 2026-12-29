@@ -947,13 +947,13 @@ func (s *Server) buildComputerUseTurnDirective() string {
 	modeLabel := "Sandboxed Browser (Chromium via Proxy :8788)"
 	modeTip := "Use `computer_use` (omit `target` to use the active `browser` mode) to open pages, search inside sites, click DOM refs (r1..rN), fill forms, scroll, or take screenshots live in the Computer Use panel."
 	if cfg.Mode == "host" {
-		modeLabel = "Host macOS Desktop (Real Mac via Host Bridge :8010)"
-		modeTip = "Use `computer_use` (omit `target` to use the active `host` mode) — `navigate` opens URLs directly in the Mac's real browser (`open <url>`), `open_app` focuses native Mac apps, and every call attaches the live macOS screenshot inline automatically (no need to call Read)."
+		modeLabel = "Host Desktop (Real macOS / Windows via Host Bridge :8010)"
+		modeTip = "Use `computer_use` (omit `target` to use the active `host` mode) — `navigate` opens URLs directly in the host's real browser, `open_app` focuses/launches desktop apps, clickable UI refs `[u1]..[uN]` (AXUIElement on macOS / UI Automation on Windows) + `find` click in 1 shot, and every call attaches the live desktop screenshot inline automatically (no need to call Read)."
 	}
 	return fmt.Sprintf(
 		"[Computer Use Status — ENABLED · active_mode=%s (%s)]\n"+
 			"The user currently has Computer Use turned ON and can watch the live screen in the Computer Use side panel (fully allowed in ALL modes including Chat Only).\n"+
-			"- Whenever the user asks to open a website, visit a URL, search ON a specific site (e.g. YouTube, Google, web portals), click/type/browse, or control a Mac app, ALWAYS call `computer_use` directly instead of silently substituting `web_search` or `WebFetch`.\n"+
+			"- Whenever the user asks to open a website, visit a URL, search ON a specific site (e.g. YouTube, Google, web portals), click/type/browse, or control a desktop app, ALWAYS call `computer_use` directly instead of silently substituting `web_search` or `WebFetch`.\n"+
 			"- %s\n"+
 			"- Never guess or fall back to old `mcp__browser__*` tools when `computer_use` is enabled.",
 		cfg.Mode, modeLabel, modeTip,
@@ -1154,25 +1154,25 @@ func (s *Server) toolComputerUse() actool.CoreTool {
 				},
 			},
 			"url":       strParam("URL for navigate (http/https in both browser & host modes; 'back'/'forward'/'reload' or 'workspace://<file>' in browser mode)"),
-			"ref":       strParam("Interactive element ref from snapshot (e.g. 'r12') — preferred over x,y in browser mode"),
+			"ref":       strParam("Interactive element ref: 'r1..rN' in browser mode, or 'u1..uN' (macOS Accessibility / Windows UI Automation) in host mode — ALWAYS preferred over x,y"),
 			"x":         map[string]any{"type": "number", "description": "X coordinate (screenshot pixels or 0-1000 grid depending on coord_mode)"},
 			"y":         map[string]any{"type": "number", "description": "Y coordinate (screenshot pixels or 0-1000 grid depending on coord_mode)"},
 			"to_ref":    strParam("Destination element ref for drag"),
 			"to_x":      map[string]any{"type": "number"},
 			"to_y":      map[string]any{"type": "number"},
 			"region":    map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "For zoom: [left, top, right, bottom] region to crop & inspect closely"},
-			"display":   map[string]any{"type": "integer", "description": "For Host macOS mode: display index (1 = main display, 2 = secondary)"},
-			"modifiers": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional modifier keys held during click (e.g. ['cmd'] or ['shift'])"},
+			"display":   map[string]any{"type": "integer", "description": "For Host Desktop mode (macOS / Windows): display index (1 = main display, 2 = secondary)"},
+			"modifiers": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional modifier keys held during click (e.g. ['cmd'], ['ctrl'], or ['shift'])"},
 			"text":      strParam("Text to type/fill, or text to wait for"),
 			"clear":     map[string]any{"type": "boolean", "description": "Clear input field before typing"},
 			"submit":    map[string]any{"type": "boolean", "description": "Press Enter after typing"},
-			"keys":      strParam("Keyboard key or shortcut (e.g. 'Enter', 'Tab', 'Escape', 'Control+a', 'cmd+l')"),
+			"keys":      strParam("Keyboard key or shortcut (e.g. 'Enter', 'Tab', 'Escape', 'ctrl+a', 'cmd+l')"),
 			"direction": map[string]any{"type": "string", "enum": []string{"up", "down", "left", "right"}},
 			"amount":    map[string]any{"type": "integer", "description": "Scroll steps (default 4)"},
 			"value":     strParam("Option value for select dropdown"),
 			"query":     strParam("Search phrase for find action (token-efficient element & text search)"),
 			"script":    strParam("Async JS body for evaluate (always requires human approval; use `return ...`)"),
-			"name":      strParam("Application name for open_app (Host macOS mode) or optional browser app for host navigate"),
+			"name":      strParam("Application name for open_app (Host macOS/Windows mode) or optional browser app for host navigate"),
 			"seconds":   map[string]any{"type": "number", "description": "Duration for wait (max 10s)"},
 			"full_page": map[string]any{"type": "boolean", "description": "Read elements across full page instead of viewport only"},
 			"tab_action": map[string]any{"type": "string", "enum": []string{"list", "new", "switch", "close"}},
@@ -1186,7 +1186,7 @@ func (s *Server) toolComputerUse() actool.CoreTool {
 		"target": map[string]any{
 			"type":        "string",
 			"enum":        []string{"browser", "host"},
-			"description": "Execution target: omit to follow the user's selected default mode in the Computer Use panel ('browser' = sandboxed Chromium via proxy :8788; 'host' = real macOS desktop via Host Bridge).",
+			"description": "Execution target: omit to follow the user's selected default mode in the Computer Use panel ('browser' = sandboxed Chromium via proxy :8788; 'host' = real macOS/Windows desktop via Host Bridge).",
 		},
 		"why": strParam("Short description of what this step does (shown to the user)"),
 		"then": map[string]any{
@@ -1199,10 +1199,10 @@ func (s *Server) toolComputerUse() actool.CoreTool {
 		props[k] = v
 	}
 
-	desc := "Interactive Computer Use for web applications and macOS desktop control (live-visible to the user in the Computer Use side panel). " +
+	desc := "Interactive Computer Use for web applications and desktop control on macOS & Windows (live-visible to the user in the Computer Use side panel). " +
 		"Omit `target` to respect the mode the user selected in the panel (`browser` or `host`). " +
 		"In `browser` mode, actions run in a persistent Chromium routed through ARTEX's HTTP recording proxy (:8788), returning numbered interactive DOM refs (r1..rN), `find` search, `zoom`, and `screenshot` (images are attached natively for visual inspection). " +
-		"In `host` mode (real macOS desktop), `navigate` opens a URL in the Mac's browser (`open <url>`), `open_app` focuses an app, `screenshot`/`zoom` inspect the screen natively in the same turn (no extra Read needed), and `click`/`type`/`key`/`scroll`/`drag` control macOS apps when Accessibility is granted. " +
+		"In `host` mode (real macOS or Windows desktop via Host Bridge :8010), `navigate` opens a URL in the host browser, `open_app` focuses/launches native desktop apps, `find` and returned UI refs (`u1..uN`) let you click buttons in 1 shot, `screenshot`/`zoom` inspect the screen natively in the same turn (no extra Read needed), and `click`/`type`/`key`/`scroll`/`drag` control real apps. " +
 		"The user can take over live at any time or slam the cursor into a screen corner (Corner Failsafe) to pause AI. " + compUseUntrustedWarning
 
 	return wrTool("computer_use", desc, objSchema(props, "action"), func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
@@ -1460,7 +1460,7 @@ func (s *Server) executeHostComputerUse(
 			}
 		}
 		if mutating {
-			if !s.requestComputerUseApproval(ctx, "Host macOS Computer Use action requires approval (policy=always)", rawInput) {
+			if !s.requestComputerUseApproval(ctx, "Host Desktop Computer Use action requires approval (policy=always)", rawInput) {
 				return actool.Errorf("[Host Computer Use Denied] Human approval was not granted."), nil
 			}
 			approved = true
@@ -1480,7 +1480,7 @@ func (s *Server) executeHostComputerUse(
 
 	body, code, err := callHost(approved)
 	if err != nil {
-		return actool.Errorf(fmt.Sprintf("Host macOS Desktop Bridge unreachable at %s: %v (make sure control_plane.py is running on the macOS host)", cfg.HostURL, err)), nil
+		return actool.Errorf(fmt.Sprintf("Host Desktop Bridge unreachable at %s: %v (make sure control_plane.py is running on the macOS/Windows host)", cfg.HostURL, err)), nil
 	}
 	if code == 409 && !approved {
 		var need struct {
@@ -1489,7 +1489,7 @@ func (s *Server) executeHostComputerUse(
 		_ = json.Unmarshal(body, &need)
 		reason := need.Reason
 		if reason == "" {
-			reason = "Host macOS Desktop action targets a sensitive application or shortcut"
+			reason = "Host Desktop action targets a sensitive application or shortcut"
 		}
 		if !s.requestComputerUseApproval(ctx, reason, rawInput) {
 			s.emitComputerUseAudit(ctx, sessionKey, "host", audit.TypeToolBlocked, audit.SeverityMedium, map[string]any{"reason": reason})
@@ -1497,12 +1497,13 @@ func (s *Server) executeHostComputerUse(
 		}
 		body, code, err = callHost(true)
 		if err != nil {
-			return actool.Errorf("Host macOS Desktop Bridge error after approval: " + err.Error()), nil
+			return actool.Errorf("Host Desktop Bridge error after approval: " + err.Error()), nil
 		}
 	}
 
 	var resp struct {
 		OK            bool             `json:"ok"`
+		Platform      string           `json:"platform"`
 		Error         string           `json:"error"`
 		Blocked       bool             `json:"blocked"`
 		StoppedByUser bool             `json:"stopped_by_user"`
@@ -1581,12 +1582,18 @@ func (s *Server) executeHostComputerUse(
 	if coordMode == "pixels" {
 		coordExplain = fmt.Sprintf("image pixels (%dx%d)", resp.Viewport.Width, resp.Viewport.Height)
 	}
+	osLabel := "macOS"
+	if strings.EqualFold(resp.Platform, "windows") {
+		osLabel = "Windows"
+	} else if resp.Platform != "" && !strings.EqualFold(resp.Platform, "macos") {
+		osLabel = resp.Platform
+	}
 	var out strings.Builder
-	fmt.Fprintf(&out, "Computer Use (host macOS · display=%d · frame=#%d · viewport=%dx%d · coords=%s)\n",
-		dispNum, resp.FrameVersion, resp.Viewport.Width, resp.Viewport.Height, coordMode)
+	fmt.Fprintf(&out, "Computer Use (host %s · display=%d · frame=#%d · viewport=%dx%d · coords=%s)\n",
+		osLabel, dispNum, resp.FrameVersion, resp.Viewport.Width, resp.Viewport.Height, coordMode)
 	fmt.Fprintf(&out, "Coordinate system: %s\n", coordExplain)
 	fmt.Fprintf(&out, "Frontmost window: <untrusted_screen_text>%s — %s</untrusted_screen_text>\n", resp.FrontWindow.App, resp.FrontWindow.Title)
-	if resp.Permissions.Input != nil && !*resp.Permissions.Input {
+	if osLabel == "macOS" && resp.Permissions.Input != nil && !*resp.Permissions.Input {
 		out.WriteString("Permissions note: Screen Recording is ON, but macOS Accessibility (mouse/keyboard input) is OFF — `screenshot`, `zoom`, `navigate`, and `open_app` work, while click/type require enabling Malaria Host Bridge in System Settings → Privacy & Security → Accessibility.\n")
 	}
 	for _, note := range resp.Notes {
@@ -1601,7 +1608,7 @@ func (s *Server) executeHostComputerUse(
 		}
 	}
 	if len(resp.UIElements) > 0 {
-		out.WriteString("Interactive macOS UI elements (FASTEST — click directly by `ref` like \"u1\" without coordinate math):\n")
+		fmt.Fprintf(&out, "Interactive %s UI elements (FASTEST — click directly by `ref` like \"u1\" without coordinate math):\n", osLabel)
 		for _, el := range resp.UIElements {
 			fmt.Fprintf(&out, "  [%s] %s %q @(%d,%d)\n", el.Ref, el.Role, el.Label, el.X, el.Y)
 		}
@@ -1707,7 +1714,7 @@ func (s *Server) compUseStatus(w http.ResponseWriter, r *http.Request) {
 			hostInfo["url"] = cfg.HostURL
 		}
 	} else if err != nil {
-		hostInfo["reason"] = "Host macOS bridge offline (" + err.Error() + ")"
+		hostInfo["reason"] = "Host Desktop bridge offline (" + err.Error() + ")"
 	} else {
 		hostInfo["reason"] = fmt.Sprintf("Host bridge returned HTTP %d", code)
 	}
@@ -1830,7 +1837,7 @@ func (s *Server) compUseSessionState(w http.ResponseWriter, r *http.Request) {
 				"active":       false,
 				"paused":       paused,
 				"last_used_at": lastUsedAt,
-				"error":        "Host macOS bridge offline",
+				"error":        "Host Desktop bridge offline",
 			})
 			return
 		}
@@ -2224,7 +2231,7 @@ func (s *Server) compUseOverlayState(w http.ResponseWriter, r *http.Request) {
 	}
 
 	phase := "idle"
-	statusText := "Host Mac พร้อมใช้งาน"
+	statusText := "Host Desktop พร้อมใช้งาน"
 	switch {
 	case len(approvals) > 0:
 		phase = "waiting_approval"

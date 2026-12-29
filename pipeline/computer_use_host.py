@@ -1,24 +1,16 @@
 #!/usr/bin/env python3
 """
-Project-Malaria — macOS Host Desktop Computer-Use Bridge (High-Speed Unsloth-Parity)
+Project-Malaria — Cross-Platform Host Desktop Computer-Use Bridge (macOS + Windows)
 ====================================================================================
-Imported by pipeline/control_plane.py (:8010) on the macOS host so ARTEX (inside
-Docker via host.docker.internal:8010) can see and control real macOS applications
-when Computer Use runs in "Host Mac" mode.
+Imported by pipeline/control_plane.py (:8010) on the macOS or Windows host so ARTEX
+(inside Docker via host.docker.internal:8010) can see and control real desktop
+applications when Computer Use runs in Host Desktop mode.
 
-Uses pure macOS frameworks via ctypes (ApplicationServices + CoreFoundation +
-ImageIO) — zero third-party Python dependencies and zero subprocesses on the hot
-capture/window-info path!
-
-Speed & parity highlights:
-  - Native in-memory CGDisplayCreateImage + CGBitmapContext downscale + ImageIO
-    JPEG q=72 capture (~150-200ms, ~100KB, zero temp files, zero screencapture/sips forks)
-  - Native CGWindowListCopyWindowInfo frontmost window lookup (~50ms, cached 0.4s)
-    instead of 275ms AppleScript subprocesses
-  - Fast in-memory RGBA patch Target-Moved Guard (<2ms vs 1000ms PNG decode!)
-  - Live AXIsProcessTrusted() detection + clean LaunchAgent respawn for Screen Recording
-  - Full Unsloth safety guards: Corner Failsafe, Target-Moved Guard, Own-Window Guard,
-    Repeated-Miss Warning, OS Security Prompt Guard, allowed_apps / blocked_apps
+  - macOS: pure ctypes (ApplicationServices + CoreFoundation + ImageIO + AXUIElement)
+  - Windows 10/11: pure Win32 ctypes (BitBlt/GDI+ or mss/Pillow + SendInput + UIAutomationCore)
+  - Shared Unsloth-parity safety guards on both OSes: Corner Failsafe, Target-Moved Guard
+    (with lenient mode for video/ads), Own-Window Guard, Repeated-Miss Warning, OS Security
+    Prompt Guard (macOS SecurityAgent & Windows UAC consent.exe), allowed_apps / blocked_apps
 """
 from __future__ import annotations
 
@@ -37,6 +29,13 @@ import time
 import urllib.parse
 from collections import deque
 from typing import Any, Optional
+
+import computer_use_host_win as _win
+
+_IS_MAC = sys.platform == "darwin"
+_IS_WIN = sys.platform == "win32"
+_IS_SUPPORTED_HOST = _IS_MAC or _IS_WIN
+_HOST_PLATFORM = "macos" if _IS_MAC else ("windows" if _IS_WIN else sys.platform)
 
 _LOCK = threading.Lock()
 _FRAME_LOCK = threading.Lock()
@@ -246,7 +245,9 @@ def _ensure_frameworks():
 
 
 def list_displays() -> list[dict[str, Any]]:
-    """Return active macOS displays ordered with main display as index 1."""
+    """Return active host displays ordered with main/primary display as index 1."""
+    if _IS_WIN:
+        return _win.list_displays_win()
     cg, _ = _ensure_frameworks()
     if cg is None:
         return [{"index": 1, "id": 0, "main": True, "x": 0, "y": 0, "width": 1440, "height": 900}]
@@ -294,6 +295,8 @@ def _display_bounds(display_index: int = 1) -> tuple[float, float, float, float,
 
 
 def cursor_position() -> Optional[tuple[float, float]]:
+    if _IS_WIN:
+        return _win.cursor_position_win()
     cg, cf = _ensure_frameworks()
     if cg is None or not hasattr(cg, "CGEventCreate") or not hasattr(cg, "CGEventGetLocation"):
         return None
@@ -383,7 +386,9 @@ def _ax_prompt_trust() -> Optional[bool]:
 
 
 def permissions() -> dict[str, Optional[bool]]:
-    if sys.platform != "darwin":
+    if _IS_WIN:
+        return _win.permissions_win()
+    if not _IS_MAC:
         return {"screen": None, "input": None}
     cg, _ = _ensure_frameworks()
     if cg is None:
@@ -401,8 +406,17 @@ def permissions() -> dict[str, Optional[bool]]:
 
 
 def request_permission(kind: str) -> dict[str, Any]:
-    if sys.platform != "darwin":
-        return {"ok": False, "error": "Host desktop bridge requires macOS"}
+    if _IS_WIN:
+        if kind == "recheck":
+            return {"ok": True, "permissions": permissions(), "platform": "windows"}
+        return {
+            "ok": True,
+            "permissions": permissions(),
+            "platform": "windows",
+            "note": "Windows Host Bridge uses native Win32 desktop APIs (no separate Screen/Accessibility toggle required).",
+        }
+    if not _IS_MAC:
+        return {"ok": False, "error": "Host desktop bridge requires macOS or Windows"}
     if kind == "recheck":
         # macOS caches CGPreflightScreenCaptureAccess() per-process lifetime; exiting cleanly
         # lets launchd (KeepAlive=true) respawn a fresh PID in <0.5s with live TCC state.
@@ -449,9 +463,11 @@ def _cf_str_to_py(cf, ptr) -> str:
 
 
 def frontmost_window(force_refresh: bool = False) -> dict[str, Any]:
-    """Fast native CoreGraphics frontmost window lookup (~50ms, cached 0.4s) — 5x faster than osascript."""
+    """Fast native frontmost window lookup (CoreGraphics on macOS, Win32 on Windows)."""
     global _FW_CACHE
-    if sys.platform != "darwin":
+    if _IS_WIN:
+        return _win.frontmost_window_win(force_refresh=force_refresh)
+    if not _IS_MAC:
         return {"app": "", "title": "", "pid": 0}
     now = time.monotonic()
     if not force_refresh and (now - _FW_CACHE[0]) < 0.4 and _FW_CACHE[1].get("app"):
@@ -647,7 +663,56 @@ def extract_ax_ui_elements(
     return out
 
 
+def extract_host_ui_elements(
+    fw: dict[str, Any],
+    session_key: str,
+    display_index: int = 1,
+    coord_mode: str = "grid",
+    img_w: int = 1024,
+    img_h: int = 665,
+    query: str = "",
+    max_items: int = 45,
+    time_budget: float = 0.13,
+) -> list[dict[str, Any]]:
+    """Cross-platform clickable UI element extractor (AXUIElement on macOS, UI Automation on Windows)."""
+    if _IS_WIN:
+        hwnd = int(fw.get("hwnd") or 0)
+        ox, oy, dw, dh, _ = _display_bounds(display_index)
+        items, ref_map = _win.extract_win_ui_elements(
+            hwnd=hwnd,
+            ox=ox,
+            oy=oy,
+            dw=dw,
+            dh=dh,
+            coord_mode=coord_mode,
+            img_w=img_w,
+            img_h=img_h,
+            query=query,
+            max_items=max_items,
+            time_budget=time_budget,
+        )
+        if not query.strip():
+            _HOST_UI_REFS[session_key] = ref_map
+        elif ref_map:
+            existing = _HOST_UI_REFS.setdefault(session_key, {})
+            existing.update(ref_map)
+        return items
+    return extract_ax_ui_elements(
+        int(fw.get("pid") or 0),
+        session_key=session_key,
+        display_index=display_index,
+        coord_mode=coord_mode,
+        img_w=img_w,
+        img_h=img_h,
+        query=query,
+        max_items=max_items,
+        time_budget=time_budget,
+    )
+
+
 def idle_seconds() -> Optional[float]:
+    if _IS_WIN:
+        return _win.idle_seconds_win()
     cg, _ = _ensure_frameworks()
     if cg is None or not hasattr(cg, "CGEventSourceSecondsSinceLastEventType"):
         return None
@@ -660,7 +725,7 @@ def idle_seconds() -> Optional[float]:
 def _normalize_chord(raw: str) -> tuple[list[str], str]:
     parts = [p.strip().lower() for p in re.split(r"[+\s]+", str(raw or "").strip()) if p.strip()]
     aliases = {
-        "command": "cmd", "meta": "cmd", "super": "cmd",
+        "command": "cmd", "meta": "cmd", "super": "cmd", "win": "cmd", "windows": "cmd", "lwin": "cmd",
         "control": "ctrl", "option": "alt", "opt": "alt",
         "return": "enter", "esc": "escape",
         "arrowup": "up", "arrowdown": "down", "arrowleft": "left", "arrowright": "right",
@@ -687,9 +752,13 @@ def _whole_word_match(candidate: str, pattern: str) -> bool:
     return bool(re.search(rf"(?<!\w){re.escape(p)}(?!\w)", c))
 
 
-def is_protected_security_prompt(front_app: str) -> bool:
+def is_protected_security_prompt(front_app: str, platform_name: Optional[str] = None) -> bool:
     low = str(front_app or "").strip().casefold()
-    return bool(low and any(p in low for p in _PROTECTED_PROMPTS))
+    if not low:
+        return False
+    plat = (platform_name or _HOST_PLATFORM).lower()
+    prompts = _win.WIN_PROTECTED_PROMPTS if plat == "windows" else _PROTECTED_PROMPTS
+    return any(p in low for p in prompts)
 
 
 def is_own_malaria_window(fw: dict[str, str]) -> bool:
@@ -715,24 +784,31 @@ def classify_action_risk(
     allowed_apps: Optional[list[str]] = None,
     front_title: str = "",
     is_human_takeover: bool = False,
+    platform_name: Optional[str] = None,
+    front_exe: str = "",
 ) -> dict[str, Any]:
+    plat = (platform_name or _HOST_PLATFORM).lower()
+    is_win_plat = plat == "windows"
     op = str(action.get("action") or "").strip().lower()
     low_front = front_app.lower()
+    low_exe = str(front_exe or "").strip().lower()
     target_app = str(action.get("name") or "").strip()
     low_target = target_app.lower()
     allowed_list = allowed_apps or []
 
-    if op not in ("screenshot", "zoom", "wait", "navigate") and is_protected_security_prompt(front_app):
+    if op not in ("screenshot", "zoom", "wait", "navigate") and (
+        is_protected_security_prompt(front_app, plat) or (low_exe and is_protected_security_prompt(low_exe, plat))
+    ):
         return {
             "blocked": True,
             "reason": (
-                f'An operating system security prompt ({front_app}) is on screen, and only the user can answer it. '
+                f'An operating system security prompt ({front_app or front_exe}) is on screen, and only the user can answer it. '
                 "Ask the user to deal with it."
             ),
         }
 
     for b in blocked_apps:
-        if _whole_word_match(front_app, b) or _whole_word_match(target_app, b):
+        if _whole_word_match(front_app, b) or (low_exe and _whole_word_match(low_exe, b)) or _whole_word_match(target_app, b):
             return {
                 "blocked": True,
                 "reason": f'Application "{b}" is blocked in Computer Use settings. Do not try again; tell the user.',
@@ -751,24 +827,30 @@ def classify_action_risk(
     if op == "key":
         mods, key = _normalize_chord(str(action.get("keys") or action.get("text") or ""))
         chord = "+".join([*mods, key]) if key else "+".join(mods)
-        if chord in _BLOCKED_SHORTCUTS:
+        blocked_set = _win.WIN_BLOCKED_SHORTCUTS if is_win_plat else _BLOCKED_SHORTCUTS
+        risky_set = _win.WIN_RISKY_SHORTCUTS if is_win_plat else _RISKY_SHORTCUTS
+        if chord in blocked_set:
             return {"blocked": True, "reason": f'OS shortcut "{chord}" is permanently blocked for safety.'}
-        if chord in _RISKY_SHORTCUTS:
+        if chord in risky_set:
             return {"requires_approval": True, "reason": f'Shortcut "{chord}" may close apps or delete files.'}
 
     mutating_ops = ("click", "double_click", "triple_click", "right_click", "middle_click", "drag", "type", "fill", "key", "open_app")
     if op in mutating_ops:
-        check_name = low_target if op == "open_app" and low_target else low_front
-        for sens in _SENSITIVE_APPS:
-            if sens in check_name:
-                label = target_app or front_app or sens
-                return {
-                    "requires_approval": True,
-                    "reason": f'Target application "{label}" is a sensitive macOS system/terminal/credential app.',
-                }
-        if allowed_list and check_name:
+        check_names = [low_target] if (op == "open_app" and low_target) else [x for x in (low_front, low_exe) if x]
+        sens_list = _win.WIN_SENSITIVE_APPS if is_win_plat else _SENSITIVE_APPS
+        os_label = "Windows" if is_win_plat else "macOS"
+        for cname in check_names:
+            for sens in sens_list:
+                if sens in cname:
+                    label = target_app or front_app or front_exe or sens
+                    return {
+                        "requires_approval": True,
+                        "reason": f'Target application "{label}" is a sensitive {os_label} system/terminal/credential app.',
+                    }
+        if allowed_list and check_names:
             subject = target_app if (op == "open_app" and target_app) else front_app
-            if subject and not any(_whole_word_match(subject, a) for a in allowed_list):
+            candidates = [subject] + ([front_exe] if (op != "open_app" and front_exe) else [])
+            if subject and not any(_whole_word_match(c, a) for c in candidates for a in allowed_list):
                 return {
                     "requires_approval": True,
                     "reason": f'Application "{subject}" is not in Computer Use allowed_apps.',
@@ -904,10 +986,10 @@ def capture_screenshot(
 ) -> tuple[bytes, int, int, str]:
     """Capture host display. Returns (image_bytes, width, height, mime_type)."""
     global _LAST_IMG, _LAST_IMG_MIME, _LAST_IMG_SHA, _LAST_IMG_SIZE, _LAST_RGBA, _LAST_IMG_DISPLAY, _LAST_IMG_AT, _FRAME_VERSION
-    if sys.platform != "darwin":
-        raise RuntimeError("Host desktop screenshots are only supported on macOS")
+    if not _IS_SUPPORTED_HOST:
+        raise RuntimeError("Host desktop screenshots are only supported on macOS or Windows")
 
-    did, _, _, dw, dh, norm_disp = _display_info(display_index)
+    did, ox, oy, dw, dh, norm_disp = _display_info(display_index)
 
     # Fast cache hit for UI polling (avoids duplicate captures within cache_ttl seconds)
     if cache_ttl > 0.0:
@@ -918,35 +1000,40 @@ def capture_screenshot(
     mime = "image/png" if fmt == "png" else "image/jpeg"
     rgba = b""
     jpg_quality = 0.68 if (max_width > 0 and max_width <= 1024) else 0.72
-    native = _capture_native_cg(did, max_width=max_width, fmt=fmt, quality=jpg_quality)
-    if native is not None:
-        img_bytes, img_w, img_h, rgba = native
+    if _IS_WIN:
+        img_bytes, img_w, img_h, mime, rgba = _win.capture_display_win(
+            ox, oy, dw, dh, max_width=max_width, fmt=fmt, quality=int(round(jpg_quality * 100))
+        )
     else:
-        # Fallback to screencapture CLI if CGDisplayCreateImage is unavailable
-        ext = ".png" if fmt == "png" else ".jpg"
-        with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tf:
-            tmp_path = tf.name
-        try:
-            cmd = ["screencapture", "-x", "-t", "png" if fmt == "png" else "jpg"]
-            if norm_disp >= 1:
-                cmd.extend(["-D", str(norm_disp)])
-            cmd.append(tmp_path)
-            subprocess.check_call(cmd, timeout=8.0)
-            if max_width > 0:
-                sips_cmd = ["sips", "--resampleWidth", str(max_width)]
-                if fmt != "png":
-                    sips_cmd.extend(["-s", "formatOptions", "72"])
-                sips_cmd.extend([tmp_path, "--out", tmp_path])
-                subprocess.call(sips_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6.0)
-            with open(tmp_path, "rb") as f:
-                img_bytes = f.read()
-        finally:
+        native = _capture_native_cg(did, max_width=max_width, fmt=fmt, quality=jpg_quality)
+        if native is not None:
+            img_bytes, img_w, img_h, rgba = native
+        else:
+            # Fallback to screencapture CLI if CGDisplayCreateImage is unavailable
+            ext = ".png" if fmt == "png" else ".jpg"
+            with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tf:
+                tmp_path = tf.name
             try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        img_w = min(max_width, int(dw)) if max_width > 0 else int(dw)
-        img_h = int(round(dh * (img_w / float(dw or 1))))
+                cmd = ["screencapture", "-x", "-t", "png" if fmt == "png" else "jpg"]
+                if norm_disp >= 1:
+                    cmd.extend(["-D", str(norm_disp)])
+                cmd.append(tmp_path)
+                subprocess.check_call(cmd, timeout=8.0)
+                if max_width > 0:
+                    sips_cmd = ["sips", "--resampleWidth", str(max_width)]
+                    if fmt != "png":
+                        sips_cmd.extend(["-s", "formatOptions", "72"])
+                    sips_cmd.extend([tmp_path, "--out", tmp_path])
+                    subprocess.call(sips_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6.0)
+                with open(tmp_path, "rb") as f:
+                    img_bytes = f.read()
+            finally:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            img_w = min(max_width, int(dw)) if max_width > 0 else int(dw)
+            img_h = int(round(dh * (img_w / float(dw or 1))))
 
     if update_cache:
         with _FRAME_LOCK:
@@ -966,10 +1053,10 @@ def capture_zoom_region(
     coord_mode: str = "pixels",
     display_index: int = 1,
 ) -> tuple[bytes, int, int, dict[str, int]]:
-    """Fast native zoom crop [left, top, right, bottom] via CGDisplayCreateImageForRect + ImageIO PNG."""
+    """Fast native zoom crop [left, top, right, bottom] (CoreGraphics on macOS, Win32 on Windows)."""
     if not isinstance(region, (list, tuple)) or len(region) != 4:
         raise ValueError("zoom requires region: [left, top, right, bottom]")
-    did, _, _, dw, dh, norm_disp = _display_info(display_index)
+    did, ox, oy, dw, dh, norm_disp = _display_info(display_index)
     with _FRAME_LOCK:
         ref_w, ref_h = _LAST_IMG_SIZE
 
@@ -992,6 +1079,10 @@ def capture_zoom_region(
         y1, y2 = y2, y1
     cw = max(48.0, min(dw - x1, x2 - x1))
     ch = max(48.0, min(dh - y1, y2 - y1))
+
+    if _IS_WIN:
+        png, pw, ph = _win.capture_zoom_win(ox, oy, x1, y1, cw, ch)
+        return png, pw, ph, {"left": int(x1), "top": int(y1), "width": int(cw), "height": int(ch)}
 
     cg, _ = _ensure_frameworks()
     if cg is not None and _IIO is not None and hasattr(cg, "CGDisplayCreateImageForRect"):
@@ -1048,26 +1139,36 @@ def _post(ev):
         time.sleep(0.002)
 
 
-def _modifier_flags(modifiers: Any) -> int:
+def _parse_modifier_list(modifiers: Any) -> list[str]:
     if not modifiers:
-        return 0
+        return []
     if isinstance(modifiers, str):
         mods, _ = _normalize_chord(modifiers)
-    elif isinstance(modifiers, (list, tuple)):
-        mods = []
+        return mods
+    if isinstance(modifiers, (list, tuple)):
+        mods: list[str] = []
         for m in modifiers:
             mm, _ = _normalize_chord(str(m))
-            mods.extend(mm)
-    else:
-        return 0
+            for x in mm:
+                if x not in mods:
+                    mods.append(x)
+        return mods
+    return []
+
+
+def _modifier_flags(modifiers: Any) -> int:
     flags = 0
-    for m in mods:
+    for m in _parse_modifier_list(modifiers):
         flags |= _FLAGS.get(m, 0)
     return flags
 
 
 def _click(pt: _Point, button: str = "left", count: int = 1, modifiers: Any = None):
     global _AI_PLACED_CURSOR
+    if _IS_WIN:
+        _win.click_win(float(pt.x), float(pt.y), button=button, count=count, mods=_parse_modifier_list(modifiers))
+        _AI_PLACED_CURSOR = (float(pt.x), float(pt.y))
+        return
     cg, _ = _ensure_frameworks()
     if cg is None:
         raise RuntimeError("CoreGraphics unavailable")
@@ -1090,7 +1191,40 @@ def _click(pt: _Point, button: str = "left", count: int = 1, modifiers: Any = No
     _AI_PLACED_CURSOR = (float(pt.x), float(pt.y))
 
 
+def _move_cursor(pt: _Point):
+    global _AI_PLACED_CURSOR
+    if _IS_WIN:
+        _win.move_mouse_win(float(pt.x), float(pt.y))
+        _AI_PLACED_CURSOR = (float(pt.x), float(pt.y))
+        return
+    cg, _ = _ensure_frameworks()
+    if cg is None:
+        raise RuntimeError("CoreGraphics unavailable")
+    _post(cg.CGEventCreateMouseEvent(None, _MOUSE_MOVED, pt, 0))
+    _AI_PLACED_CURSOR = (float(pt.x), float(pt.y))
+
+
+def _drag_mouse(p1: _Point, p2: _Point):
+    global _AI_PLACED_CURSOR
+    if _IS_WIN:
+        _win.drag_win(float(p1.x), float(p1.y), float(p2.x), float(p2.y))
+        _AI_PLACED_CURSOR = (float(p2.x), float(p2.y))
+        return
+    cg, _ = _ensure_frameworks()
+    if cg is None:
+        raise RuntimeError("CoreGraphics unavailable")
+    _post(cg.CGEventCreateMouseEvent(None, _MOUSE_DOWN["left"], p1, 0))
+    for step in range(1, _DRAG_STEPS + 1):
+        t = step / float(_DRAG_STEPS)
+        pm = _Point(p1.x + (p2.x - p1.x) * t, p1.y + (p2.y - p1.y) * t)
+        _post(cg.CGEventCreateMouseEvent(None, _MOUSE_DRAGGED["left"], pm, 0))
+    _post(cg.CGEventCreateMouseEvent(None, _MOUSE_UP["left"], p2, 0))
+    _AI_PLACED_CURSOR = (float(p2.x), float(p2.y))
+
+
 def _type_unicode(text: str, check_failsafe: bool = True) -> Optional[str]:
+    if _IS_WIN:
+        return _win.type_unicode_win(text, check_failsafe_fn=(_check_corner_failsafe if check_failsafe else None))
     cg, _ = _ensure_frameworks()
     if cg is None:
         raise RuntimeError("CoreGraphics unavailable")
@@ -1116,10 +1250,13 @@ def _type_unicode(text: str, check_failsafe: bool = True) -> Optional[str]:
 
 
 def _press_chord(raw: str):
+    mods, key = _normalize_chord(raw)
+    if _IS_WIN:
+        _win.press_chord_win(mods, key)
+        return
     cg, _ = _ensure_frameworks()
     if cg is None:
         raise RuntimeError("CoreGraphics unavailable")
-    mods, key = _normalize_chord(raw)
     if key not in _KEYCODES:
         raise ValueError(f"unsupported key: {raw}")
     code = _KEYCODES[key]
@@ -1138,6 +1275,12 @@ def _press_chord(raw: str):
 
 def _scroll(direction: str, amount: int, pt: Optional[_Point] = None):
     global _AI_PLACED_CURSOR
+    if _IS_WIN:
+        win_pt = (float(pt.x), float(pt.y)) if pt is not None else None
+        _win.scroll_win(direction, amount, win_pt)
+        if win_pt is not None:
+            _AI_PLACED_CURSOR = win_pt
+        return
     cg, _ = _ensure_frameworks()
     if cg is None:
         raise RuntimeError("CoreGraphics unavailable")
@@ -1152,11 +1295,11 @@ def _scroll(direction: str, amount: int, pt: Optional[_Point] = None):
 
 
 def host_status() -> dict[str, Any]:
-    if sys.platform != "darwin":
+    if not _IS_SUPPORTED_HOST:
         return {
             "available": False,
             "platform": sys.platform,
-            "reason": "Host desktop bridge requires macOS",
+            "reason": "Host desktop bridge requires macOS or Windows",
             "permissions": {"screen": None, "input": None},
         }
     perms = permissions()
@@ -1169,7 +1312,7 @@ def host_status() -> dict[str, Any]:
         active_disp = _LAST_IMG_DISPLAY
     return {
         "available": True,
-        "platform": "macos",
+        "platform": _HOST_PLATFORM,
         "permissions": perms,
         "display": {"width": int(d0["width"]), "height": int(d0["height"])},
         "displays": displays,
@@ -1203,8 +1346,8 @@ def _track_repeated_miss(session_key: str, click_pt: Optional[tuple[int, int]], 
 
 def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
     global _AI_PLACED_CURSOR, _LAST_REST_CORNER
-    if sys.platform != "darwin":
-        return {"ok": False, "error": "Host desktop bridge requires macOS"}
+    if not _IS_SUPPORTED_HOST:
+        return {"ok": False, "error": "Host desktop bridge requires macOS or Windows"}
     perms = permissions()
     coord_mode = str(payload.get("coord_mode") or "pixels")
     approved = bool(payload.get("approved", False))
@@ -1223,7 +1366,7 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
             elif any(str(a.get("action") or "").lower() not in ("screenshot", "zoom", "wait") for a in actions):
                 halt = _check_corner_failsafe()
                 if halt:
-                    return {"ok": False, "stopped_by_user": True, "blocked": True, "error": halt, "permissions": perms}
+                    return {"ok": False, "platform": _HOST_PLATFORM, "stopped_by_user": True, "blocked": True, "error": halt, "permissions": perms}
 
         fw = frontmost_window(force_refresh=True)
         for act in actions:
@@ -1234,11 +1377,12 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
                 allowed_apps=allowed_apps,
                 front_title=fw.get("title", ""),
                 is_human_takeover=is_human,
+                front_exe=str(fw.get("exe") or ""),
             )
             if risk.get("blocked"):
-                return {"ok": False, "blocked": True, "error": risk["reason"], "front_window": fw, "permissions": perms}
+                return {"ok": False, "platform": _HOST_PLATFORM, "blocked": True, "error": risk["reason"], "front_window": fw, "permissions": perms}
             if risk.get("requires_approval") and not approved:
-                return {"ok": False, "requires_approval": True, "reason": risk["reason"], "front_window": fw, "permissions": perms}
+                return {"ok": False, "platform": _HOST_PLATFORM, "requires_approval": True, "reason": risk["reason"], "front_window": fw, "permissions": perms}
 
         with _FRAME_LOCK:
             display_idx = int(payload.get("display") or _LAST_IMG_DISPLAY or 1)
@@ -1267,13 +1411,14 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
             if not is_human and op not in ("screenshot", "zoom", "wait"):
                 halt = _check_corner_failsafe()
                 if halt:
-                    return {"ok": False, "stopped_by_user": True, "blocked": True, "error": halt, "permissions": perms}
+                    return {"ok": False, "platform": _HOST_PLATFORM, "stopped_by_user": True, "blocked": True, "error": halt, "permissions": perms}
 
             if op in ("click", "double_click", "triple_click", "right_click", "middle_click", "move", "hover", "drag", "scroll", "type", "fill", "key"):
                 if perms.get("input") is False:
                     app_label = os.environ.get("MALARIA_HOST_APP_NAME") or "Malaria Host Bridge"
                     return {
                         "ok": False,
+                        "platform": _HOST_PLATFORM,
                         "error": (
                             f'macOS Accessibility (Input) permission is OFF for "{app_label}". '
                             f'Click "เปิดสิทธิ์" in the Computer Use panel and toggle "{app_label}" ON in System Settings → Privacy & Security → Accessibility. '
@@ -1290,9 +1435,9 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
             elif op == "find":
                 q_str = str(act.get("query") or act.get("text") or "").strip()
                 if not q_str:
-                    return {"ok": False, "error": "query is required for find", "permissions": perms}
-                matches = extract_ax_ui_elements(
-                    int(fw.get("pid") or 0),
+                    return {"ok": False, "platform": _HOST_PLATFORM, "error": "query is required for find", "permissions": perms}
+                matches = extract_host_ui_elements(
+                    fw,
                     session_key=session_key,
                     display_index=display_idx,
                     coord_mode=coord_mode,
@@ -1310,19 +1455,23 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
                     zoom_result = (crop_png, zw, zh, crop_box)
                     results.append({"ok": True, "op": op, "region": crop_box, "size": {"width": zw, "height": zh}})
                 except Exception as ze:
-                    return {"ok": False, "error": f"zoom failed: {ze}", "permissions": perms}
+                    return {"ok": False, "platform": _HOST_PLATFORM, "error": f"zoom failed: {ze}", "permissions": perms}
 
             elif op in ("navigate", "open_url"):
                 raw_url = str(act.get("url") or act.get("text") or "").strip()
                 try:
                     valid_url = validate_host_url(raw_url)
                 except ValueError as ve:
-                    return {"ok": False, "blocked": True, "error": str(ve), "permissions": perms}
+                    return {"ok": False, "platform": _HOST_PLATFORM, "blocked": True, "error": str(ve), "permissions": perms}
                 app_name = str(act.get("name") or "").strip()
-                cmd = ["open", "-a", app_name, valid_url] if app_name else ["open", valid_url]
-                subprocess.check_call(cmd, timeout=8.0)
+                if _IS_WIN:
+                    used_app = _win.navigate_win(valid_url, app_name)
+                else:
+                    cmd = ["open", "-a", app_name, valid_url] if app_name else ["open", valid_url]
+                    subprocess.check_call(cmd, timeout=8.0)
+                    used_app = app_name or "default_browser"
                 time.sleep(0.55)
-                results.append({"ok": True, "op": "navigate", "url": valid_url, "app": app_name or "default_browser"})
+                results.append({"ok": True, "op": "navigate", "url": valid_url, "app": used_app})
 
             elif op in ("click", "double_click", "triple_click", "right_click", "middle_click"):
                 ref_id = str(act.get("ref") or "").strip()
@@ -1336,7 +1485,7 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
                 elif act.get("x") is not None and act.get("y") is not None:
                     pt, ix, iy = _map_point(act["x"], act["y"], coord_mode, img_w, img_h, display_idx)
                 else:
-                    return {"ok": False, "error": f'{op} requires either valid `ref` (e.g. "u1") or `x` and `y`', "permissions": perms}
+                    return {"ok": False, "platform": _HOST_PLATFORM, "error": f'{op} requires either valid `ref` (e.g. "u1") or `x` and `y`', "permissions": perms}
 
                 # Target-Moved Guard (Unsloth parity with `lenient` flag so video players / ads NEVER loop-block!)
                 is_lenient = used_ax_ref or (session_key in _LENIENT_NEXT_CLICK)
@@ -1349,9 +1498,10 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
                         # Mark lenient for the next click (exact Unsloth tool.py:372 behavior!)
                         _LENIENT_NEXT_CLICK.add(session_key)
                         fw_now = frontmost_window(force_refresh=True)
-                        ui_els = extract_ax_ui_elements(int(fw_now.get("pid") or 0), session_key, display_idx, coord_mode, nw, nh)
+                        ui_els = extract_host_ui_elements(fw_now, session_key, display_idx, coord_mode, nw, nh)
                         return {
                             "ok": True,
+                            "platform": _HOST_PLATFORM,
                             "target_moved": True,
                             "steps": results,
                             "notes": [
@@ -1375,28 +1525,19 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
                 results.append({"ok": True, "op": op, "ref": ref_id or None, "x": round(pt.x), "y": round(pt.y)})
 
             elif op in ("move", "hover"):
-                cg, _ = _ensure_frameworks()
                 ref_id = str(act.get("ref") or "").strip()
                 if ref_id and ref_id in _HOST_UI_REFS.get(session_key, {}):
                     dx, dy = _HOST_UI_REFS[session_key][ref_id]
                     pt = _Point(dx, dy)
                 else:
                     pt, _, _ = _map_point(act["x"], act["y"], coord_mode, img_w, img_h, display_idx)
-                _post(cg.CGEventCreateMouseEvent(None, _MOUSE_MOVED, pt, 0))
-                _AI_PLACED_CURSOR = (float(pt.x), float(pt.y))
+                _move_cursor(pt)
                 results.append({"ok": True, "op": op})
 
             elif op == "drag":
-                cg, _ = _ensure_frameworks()
                 p1, _, _ = _map_point(act["x"], act["y"], coord_mode, img_w, img_h, display_idx)
                 p2, _, _ = _map_point(act["to_x"], act["to_y"], coord_mode, img_w, img_h, display_idx)
-                _post(cg.CGEventCreateMouseEvent(None, _MOUSE_DOWN["left"], p1, 0))
-                for step in range(1, _DRAG_STEPS + 1):
-                    t = step / float(_DRAG_STEPS)
-                    pm = _Point(p1.x + (p2.x - p1.x) * t, p1.y + (p2.y - p1.y) * t)
-                    _post(cg.CGEventCreateMouseEvent(None, _MOUSE_DRAGGED["left"], pm, 0))
-                _post(cg.CGEventCreateMouseEvent(None, _MOUSE_UP["left"], p2, 0))
-                _AI_PLACED_CURSOR = (float(p2.x), float(p2.y))
+                _drag_mouse(p1, p2)
                 results.append({"ok": True, "op": op})
 
             elif op in ("type", "fill"):
@@ -1408,12 +1549,12 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
                     pt, _, _ = _map_point(act["x"], act["y"], coord_mode, img_w, img_h, display_idx)
                     _click(pt)
                 if act.get("clear"):
-                    _press_chord("cmd+a")
+                    _press_chord("ctrl+a" if _IS_WIN else "cmd+a")
                     _press_chord("backspace")
                 text = str(act.get("text") or "")
                 halt = _type_unicode(text, check_failsafe=not is_human)
                 if halt:
-                    return {"ok": False, "stopped_by_user": True, "blocked": True, "error": halt, "permissions": perms}
+                    return {"ok": False, "platform": _HOST_PLATFORM, "stopped_by_user": True, "blocked": True, "error": halt, "permissions": perms}
                 if act.get("submit"):
                     _press_chord("enter")
                 results.append({"ok": True, "op": op, "length": len(text), "submit": bool(act.get("submit"))})
@@ -1422,7 +1563,7 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
                 try:
                     _press_chord(str(act.get("keys") or act.get("text") or ""))
                 except ValueError as ke:
-                    return {"ok": False, "error": str(ke), "permissions": perms}
+                    return {"ok": False, "platform": _HOST_PLATFORM, "error": str(ke), "permissions": perms}
                 results.append({"ok": True, "op": op})
 
             elif op == "scroll":
@@ -1439,15 +1580,21 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
                     if not is_human:
                         halt = _check_corner_failsafe()
                         if halt:
-                            return {"ok": False, "stopped_by_user": True, "blocked": True, "error": halt, "permissions": perms}
+                            return {"ok": False, "platform": _HOST_PLATFORM, "stopped_by_user": True, "blocked": True, "error": halt, "permissions": perms}
                     time.sleep(min(0.12, max(0.01, end_t - time.monotonic())))
                 results.append({"ok": True, "op": op})
 
             elif op == "open_app":
                 app_name = str(act.get("name") or "").strip()
                 if not app_name or len(app_name) > 80:
-                    return {"ok": False, "error": "invalid application name", "permissions": perms}
-                subprocess.check_call(["open", "-a", app_name], timeout=6.0)
+                    return {"ok": False, "platform": _HOST_PLATFORM, "error": "invalid application name", "permissions": perms}
+                try:
+                    if _IS_WIN:
+                        _win.open_app_win(app_name)
+                    else:
+                        subprocess.check_call(["open", "-a", app_name], timeout=6.0)
+                except Exception as oe:
+                    return {"ok": False, "platform": _HOST_PLATFORM, "error": f'failed to open "{app_name}": {oe}', "permissions": perms}
                 time.sleep(0.4)
                 fw_opened = frontmost_window(force_refresh=True)
                 if fw_opened.get("app") and not _whole_word_match(fw_opened["app"], app_name):
@@ -1457,7 +1604,7 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
                 results.append({"ok": True, "op": op, "name": app_name})
 
             else:
-                return {"ok": False, "error": f'unsupported host macOS action "{op}"', "permissions": perms}
+                return {"ok": False, "platform": _HOST_PLATFORM, "error": f'unsupported host {_HOST_PLATFORM} action "{op}"', "permissions": perms}
 
         # Short settle after mutating actions so UI repaints cleanly
         if any(str(a.get("action") or "").lower() not in ("screenshot", "zoom", "wait") for a in actions):
@@ -1468,6 +1615,7 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
             fw_after = frontmost_window(force_refresh=True)
             return {
                 "ok": True,
+                "platform": _HOST_PLATFORM,
                 "zoomed": True,
                 "zoom_region": crop_box,
                 "steps": results,
@@ -1493,8 +1641,8 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
             _SESSION_MISSES.pop(session_key, None)
 
         fw_after = frontmost_window(force_refresh=True)
-        ui_elements = [] if is_human else extract_ax_ui_elements(
-            int(fw_after.get("pid") or 0),
+        ui_elements = [] if is_human else extract_host_ui_elements(
+            fw_after,
             session_key=session_key,
             display_index=display_idx,
             coord_mode=coord_mode,
@@ -1503,6 +1651,7 @@ def execute_host_actions(payload: dict[str, Any]) -> dict[str, Any]:
         )
         return {
             "ok": True,
+            "platform": _HOST_PLATFORM,
             "steps": results,
             "notes": notes,
             "front_window": fw_after,

@@ -294,6 +294,10 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
   }
 
   const hostAvailable = Boolean(status?.host?.available);
+  const hostPlatform = status?.host?.platform;
+  const isWindowsHost = hostPlatform === "windows";
+  const hostModeLabel = isWindowsHost ? "Host Windows" : hostPlatform === "macos" ? "Host Mac" : "Host Desktop";
+  const hostOsName = isWindowsHost ? "Windows" : hostPlatform === "macos" ? "macOS" : "Desktop";
   const paused = Boolean(state?.paused);
   const cfg = status?.settings;
 
@@ -354,10 +358,10 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
               "inline-flex items-center gap-1 rounded px-2 py-0.5 transition-colors",
               mode === "host" ? "bg-background font-medium text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
             )}
-            title={hostAvailable ? "macOS Host Bridge online" : status?.host?.reason || "macOS Host Bridge offline"}
+            title={hostAvailable ? `${hostOsName} Host Bridge online` : status?.host?.reason || "Host Desktop Bridge offline"}
           >
             <LaptopIcon className="size-3" />
-            Host Mac
+            {hostModeLabel}
             <span className={cn("size-1.5 rounded-full", hostAvailable ? "bg-emerald-500" : "bg-amber-500/70")} />
           </button>
         </div>
@@ -438,7 +442,7 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
 
           <div className="grid grid-cols-2 gap-2">
             <div className="space-y-1">
-              <Label className="text-[11px] text-muted-foreground">Allowed Apps (Mac)</Label>
+              <Label className="text-[11px] text-muted-foreground">Allowed Apps ({hostOsName})</Label>
               <Input
                 value={allowedAppsDraft}
                 onChange={(e) => setAllowedAppsDraft(e.target.value)}
@@ -447,12 +451,12 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
                     allowed_apps: allowedAppsDraft.split(",").map((s) => s.trim()).filter(Boolean),
                   })
                 }
-                placeholder="Safari, Chrome (เว้นว่าง = อนุญาตทั่วไป)"
+                placeholder={isWindowsHost ? "Chrome, Edge, Notepad" : "Safari, Chrome (เว้นว่าง = อนุญาตทั่วไป)"}
                 className="h-7 text-xs"
               />
             </div>
             <div className="space-y-1">
-              <Label className="text-[11px] text-muted-foreground">Blocked Mac Apps</Label>
+              <Label className="text-[11px] text-muted-foreground">Blocked Apps ({hostOsName})</Label>
               <Input
                 value={blockedAppsDraft}
                 onChange={(e) => setBlockedAppsDraft(e.target.value)}
@@ -461,7 +465,7 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
                     blocked_apps: blockedAppsDraft.split(",").map((s) => s.trim()).filter(Boolean),
                   })
                 }
-                placeholder="1Password, Keychain"
+                placeholder={isWindowsHost ? "1Password, PowerShell, Regedit" : "1Password, Keychain"}
                 className="h-7 text-xs"
               />
             </div>
@@ -498,38 +502,44 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
             </div>
           </div>
 
-          {/* Host macOS bridge permissions */}
+          {/* Host Desktop bridge permissions */}
           <div className="rounded-md border bg-background/80 p-2">
             <div className="flex items-center justify-between">
-              <span className="font-medium text-[11px]">macOS Host Bridge ({cfg.host_url})</span>
+              <span className="font-medium text-[11px]">{hostOsName} Host Bridge ({cfg.host_url})</span>
               <Badge variant={hostAvailable ? "default" : "secondary"} className="h-4 px-1.5 text-[10px]">
                 {hostAvailable ? "Online" : "Offline"}
               </Badge>
             </div>
             {hostAvailable ? (
-              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={status?.host?.permissions?.screen ? "secondary" : "outline"}
-                  className="h-6 px-2 text-[11px]"
-                  onClick={() => void requestHostPerm("screen")}
-                >
-                  Screen Recording: {status?.host?.permissions?.screen ? "OK ✓" : "Grant"}
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={status?.host?.permissions?.input ? "secondary" : "outline"}
-                  className="h-6 px-2 text-[11px]"
-                  onClick={() => void requestHostPerm("input")}
-                >
-                  Accessibility: {status?.host?.permissions?.input ? "OK ✓" : "Grant"}
-                </Button>
-              </div>
+              isWindowsHost ? (
+                <p className="mt-1 text-[11px] text-emerald-700 dark:text-emerald-400">
+                  Win32 Screen Capture + SendInput + UI Automation พร้อมใช้งานแล้ว ✓
+                </p>
+              ) : (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={status?.host?.permissions?.screen ? "secondary" : "outline"}
+                    className="h-6 px-2 text-[11px]"
+                    onClick={() => void requestHostPerm("screen")}
+                  >
+                    Screen Recording: {status?.host?.permissions?.screen ? "OK ✓" : "Grant"}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={status?.host?.permissions?.input ? "secondary" : "outline"}
+                    className="h-6 px-2 text-[11px]"
+                    onClick={() => void requestHostPerm("input")}
+                  >
+                    Accessibility: {status?.host?.permissions?.input ? "OK ✓" : "Grant"}
+                  </Button>
+                </div>
+              )
             ) : (
               <p className="mt-1 text-[11px] text-muted-foreground">
-                รัน <code className="font-mono">python3 pipeline/control_plane.py</code> บน Mac เพื่อเปิดโหมดควบคุมแอปจริง
+                รัน <code className="font-mono">start.command</code> (macOS) หรือ <code className="font-mono">start-windows.ps1</code> (Windows) เพื่อเปิดโหมดควบคุมแอปจริง
               </p>
             )}
           </div>
@@ -673,7 +683,7 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
               </Button>
             </div>
           </div>
-          {hostAvailable && (state?.permissions?.input === false || status?.host?.permissions?.input === false) && (
+          {hostAvailable && !isWindowsHost && (state?.permissions?.input === false || status?.host?.permissions?.input === false) && (
             <div className="flex items-center justify-between gap-2 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-800 dark:text-amber-300">
               <span>สิทธิ์ Accessibility ยังไม่เปิด (AI เปิด URL/แอปและดูจอได้ แต่ยังคลิก/พิมพ์ไม่ได้)</span>
               <Button
@@ -748,14 +758,16 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
               <MonitorIcon className="size-5" />
             </div>
             <p className="font-medium text-foreground">
-              {mode === "browser" ? "พร้อมเปิดหน้าเว็บแบบสด" : hostAvailable ? "พร้อมดูหน้าจอ macOS" : "macOS Host Bridge ออฟไลน์"}
+              {mode === "browser" ? "พร้อมเปิดหน้าเว็บแบบสด" : hostAvailable ? `พร้อมดูหน้าจอ ${hostOsName}` : "Host Desktop Bridge ออฟไลน์"}
             </p>
             <p className="leading-relaxed">
               {mode === "browser"
                 ? "พิมพ์ URL ด้านบนเพื่อเปิดดูเอง หรือสั่ง AI ในแชทให้เปิดเว็บด้วย Computer Use — ทราฟฟิกเข้า Proxy :8788 อัตโนมัติ"
                 : hostAvailable
-                  ? "กดปุ่ม Refresh ด้านบนเพื่อดึงภาพหน้าจอปัจจุบัน (ต้องอนุญาต Screen Recording บน macOS)"
-                  : "รัน control_plane.py บนเครื่อง Mac เพื่อใช้งานโหมดควบคุมแอปจริง"}
+                  ? isWindowsHost
+                    ? "กดปุ่ม Refresh ด้านบนเพื่อดึงภาพหน้าจอ Windows ปัจจุบัน"
+                    : "กดปุ่ม Refresh ด้านบนเพื่อดึงภาพหน้าจอปัจจุบัน (ต้องอนุญาต Screen Recording บน macOS)"
+                  : "รัน start.command (macOS) หรือ start-windows.ps1 (Windows) เพื่อใช้งานโหมดควบคุมแอปจริง"}
             </p>
           </div>
         )}
@@ -859,6 +871,9 @@ export function ComputerUseComposerButton({
   const enabled = cfg?.enabled ?? true;
   const mode = cfg?.mode ?? "browser";
   const hostOnline = Boolean(status?.host?.available);
+  const hostPlatform = status?.host?.platform;
+  const isWindowsHost = hostPlatform === "windows";
+  const hostLabel = isWindowsHost ? "Host Windows" : hostPlatform === "macos" ? "Host Mac" : "Host Desktop";
   const screenOk = Boolean(status?.host?.permissions?.screen);
   const inputOk = Boolean(status?.host?.permissions?.input);
 
@@ -879,7 +894,7 @@ export function ComputerUseComposerButton({
             "h-7 shrink-0 gap-1.5 px-2 text-[11px]",
             enabled && "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300",
           )}
-          title="Computer Use — เปิด/ปิดให้ AI ควบคุมเบราว์เซอร์หรือหน้าจอ Mac แบบสด"
+          title="Computer Use — เปิด/ปิดให้ AI ควบคุมเบราว์เซอร์หรือหน้าจอ Desktop (macOS / Windows) แบบสด"
         >
           <MonitorIcon className="size-3" />
           <span className="hidden sm:inline">Computer Use</span>
@@ -935,7 +950,7 @@ export function ComputerUseComposerButton({
               )}
             >
               <span className="inline-flex items-center gap-1 text-[11px]">
-                <LaptopIcon className="size-3 shrink-0" /> Host Mac
+                <LaptopIcon className="size-3 shrink-0" /> {hostLabel}
                 <span className={cn("size-1.5 shrink-0 rounded-full", hostOnline ? "bg-emerald-500" : "bg-amber-500")} />
               </span>
               <span className="w-full truncate text-[10px] opacity-75">{hostOnline ? "Bridge Online" : "Bridge Offline"}</span>
@@ -969,50 +984,61 @@ export function ComputerUseComposerButton({
 
         {mode === "host" && hostOnline && (
           <div className="space-y-2 rounded-lg border bg-muted/25 p-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-medium text-muted-foreground">สิทธิ์ macOS (Malaria Host Bridge)</span>
-              <button
-                type="button"
-                onClick={() => void requestPerm("recheck")}
-                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
-                title="รีสตาร์ท Host Bridge เพื่ออัปเดตสถานะสิทธิ์ Screen Recording สดจาก macOS"
-              >
-                <RefreshCwIcon className="size-2.5" />
-                รีเช็ค
-              </button>
-            </div>
-            <div className="grid grid-cols-2 gap-1.5">
-              <Button
-                type="button"
-                size="sm"
-                variant={screenOk ? "secondary" : "outline"}
-                className={cn(
-                  "h-7 w-full justify-between px-2 text-[11px]",
-                  screenOk
-                    ? "border border-emerald-500/25 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
-                    : "border-amber-500/40 bg-amber-500/10 text-amber-800 hover:bg-amber-500/15 dark:text-amber-300",
-                )}
-                onClick={() => void requestPerm("screen")}
-              >
-                <span className="truncate">Screen</span>
-                <span className="shrink-0 font-medium">{screenOk ? "OK ✓" : "Grant"}</span>
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant={inputOk ? "secondary" : "outline"}
-                className={cn(
-                  "h-7 w-full justify-between px-2 text-[11px]",
-                  inputOk
-                    ? "border border-emerald-500/25 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
-                    : "border-amber-500/40 bg-amber-500/10 text-amber-800 hover:bg-amber-500/15 dark:text-amber-300",
-                )}
-                onClick={() => void requestPerm("input")}
-              >
-                <span className="truncate">Input</span>
-                <span className="shrink-0 font-medium">{inputOk ? "OK ✓" : "Grant"}</span>
-              </Button>
-            </div>
+            {isWindowsHost ? (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-muted-foreground">Windows Host Bridge (Win32 + UIA)</span>
+                <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                  Ready ✓
+                </span>
+              </div>
+            ) : (
+              <>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-muted-foreground">สิทธิ์ macOS (Malaria Host Bridge)</span>
+                  <button
+                    type="button"
+                    onClick={() => void requestPerm("recheck")}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
+                    title="รีสตาร์ท Host Bridge เพื่ออัปเดตสถานะสิทธิ์ Screen Recording สดจาก macOS"
+                  >
+                    <RefreshCwIcon className="size-2.5" />
+                    รีเช็ค
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={screenOk ? "secondary" : "outline"}
+                    className={cn(
+                      "h-7 w-full justify-between px-2 text-[11px]",
+                      screenOk
+                        ? "border border-emerald-500/25 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+                        : "border-amber-500/40 bg-amber-500/10 text-amber-800 hover:bg-amber-500/15 dark:text-amber-300",
+                    )}
+                    onClick={() => void requestPerm("screen")}
+                  >
+                    <span className="truncate">Screen</span>
+                    <span className="shrink-0 font-medium">{screenOk ? "OK ✓" : "Grant"}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={inputOk ? "secondary" : "outline"}
+                    className={cn(
+                      "h-7 w-full justify-between px-2 text-[11px]",
+                      inputOk
+                        ? "border border-emerald-500/25 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+                        : "border-amber-500/40 bg-amber-500/10 text-amber-800 hover:bg-amber-500/15 dark:text-amber-300",
+                    )}
+                    onClick={() => void requestPerm("input")}
+                  >
+                    <span className="truncate">Input</span>
+                    <span className="shrink-0 font-medium">{inputOk ? "OK ✓" : "Grant"}</span>
+                  </Button>
+                </div>
+              </>
+            )}
             <div className="space-y-1.5 border-t pt-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] text-foreground">Floating Overlay + Mini-Chat</span>
@@ -1107,6 +1133,9 @@ export function ComputerUseSettingsCard() {
 
   const cfg = status?.settings;
   const hostOnline = Boolean(status?.host?.available);
+  const hostPlatform = status?.host?.platform;
+  const isWindowsHost = hostPlatform === "windows";
+  const hostOsName = isWindowsHost ? "Windows" : hostPlatform === "macos" ? "macOS" : "Desktop (macOS / Windows)";
 
   return (
     <Card className="mb-4 break-inside-avoid md:mb-6">
@@ -1114,7 +1143,7 @@ export function ComputerUseSettingsCard() {
         <div className="flex items-center justify-between gap-2">
           <CardTitle className="flex items-center gap-2 text-base">
             <MonitorIcon className="size-4 text-primary" />
-            Computer Use (Interactive Browser &amp; Host Mac)
+            Computer Use (Interactive Browser &amp; Host Desktop)
           </CardTitle>
           <Switch
             checked={cfg?.enabled ?? true}
@@ -1123,7 +1152,7 @@ export function ComputerUseSettingsCard() {
           />
         </div>
         <CardDescription>
-          ให้ AI โต้ตอบกับหน้าเว็บผ่านเบราว์เซอร์ Sandbox (ทราฟฟิกเข้า Proxy :8788 อัตโนมัติ) และเลือกสลับไปควบคุมแอปบนเครื่อง macOS ผ่าน Host Bridge ได้ พร้อมจอสดและปุ่ม Takeover ข้างห้องแชท
+          ให้ AI โต้ตอบกับหน้าเว็บผ่านเบราว์เซอร์ Sandbox (ทราฟฟิกเข้า Proxy :8788 อัตโนมัติ) และเลือกสลับไปควบคุมแอปบนเครื่อง macOS หรือ Windows ผ่าน Host Bridge ได้ พร้อมจอสดและปุ่ม Takeover ข้างห้องแชท
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
@@ -1140,7 +1169,7 @@ export function ComputerUseSettingsCard() {
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="browser">Browser (Sandboxed · Proxy :8788)</SelectItem>
-                <SelectItem value="host">Host Mac (Desktop Bridge)</SelectItem>
+                <SelectItem value="host">Host Desktop (macOS / Windows Bridge)</SelectItem>
               </SelectContent>
             </Select>
           </div>
@@ -1206,26 +1235,26 @@ export function ComputerUseSettingsCard() {
             />
           </div>
           <div className="space-y-1">
-            <Label className="text-xs text-muted-foreground">Allowed macOS Apps (อนุญาตอัตโนมัติในโหมด Host)</Label>
+            <Label className="text-xs text-muted-foreground">Allowed Desktop Apps (อนุญาตอัตโนมัติในโหมด Host)</Label>
             <Input
               value={allowedApps}
               onChange={(e) => setAllowedApps(e.target.value)}
               onBlur={() =>
                 void save({ allowed_apps: allowedApps.split(",").map((s) => s.trim()).filter(Boolean) })
               }
-              placeholder="Safari, Google Chrome, Notes"
+              placeholder="Safari, Google Chrome, Edge, Notes"
               className="h-8 text-xs"
             />
           </div>
           <div className="space-y-1">
-            <Label className="text-xs text-muted-foreground">Blocked macOS Apps (บล็อกถาวรในโหมด Host)</Label>
+            <Label className="text-xs text-muted-foreground">Blocked Desktop Apps (บล็อกถาวรในโหมด Host)</Label>
             <Input
               value={blockedApps}
               onChange={(e) => setBlockedApps(e.target.value)}
               onBlur={() =>
                 void save({ blocked_apps: blockedApps.split(",").map((s) => s.trim()).filter(Boolean) })
               }
-              placeholder="1Password, Keychain Access"
+              placeholder="1Password, Keychain Access, PowerShell"
               className="h-8 text-xs"
             />
           </div>
@@ -1234,8 +1263,8 @@ export function ComputerUseSettingsCard() {
         <div className="grid gap-3 sm:grid-cols-2">
           <div className="flex items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3 py-2 text-xs">
             <div className="space-y-0.5">
-              <div className="font-medium">Floating Overlay + Mini-Chat (Host Mac)</div>
-              <p className="text-[11px] text-muted-foreground">แถบสถานะลอยสไตล์ Zoom/Teams พร้อมแชทสั่งงานต่อได้ทุกหน้าต่าง (ล่องหนต่อสายตา AI)</p>
+              <div className="font-medium">Floating Overlay + Mini-Chat (Host Desktop)</div>
+              <p className="text-[11px] text-muted-foreground">แถบสถานะลอยสไตล์ Zoom/Teams พร้อมแชทสั่งงานต่อได้ทุกหน้าต่าง (ล่องหนต่อสายตา AI ทั้ง macOS &amp; Windows)</p>
             </div>
             <Switch
               checked={cfg?.overlay_enabled ?? true}
@@ -1260,7 +1289,7 @@ export function ComputerUseSettingsCard() {
           <div className="space-y-0.5">
             <div className="flex items-center gap-2 font-medium">
               <LaptopIcon className="size-3.5" />
-              <span>macOS Host Desktop Bridge</span>
+              <span>{hostOsName} Host Bridge</span>
               <Badge variant={hostOnline ? "default" : "secondary"} className="h-4 px-1.5 text-[10px]">
                 {hostOnline ? "Online" : "Offline"}
               </Badge>
@@ -1268,10 +1297,10 @@ export function ComputerUseSettingsCard() {
             <p className="text-[11px] text-muted-foreground">
               {hostOnline
                 ? `เชื่อมต่อแล้ว (${cfg?.host_url}) · หน้าจอ ${status?.host?.display?.width ?? 0}×${status?.host?.display?.height ?? 0}`
-                : "รัน python3 pipeline/control_plane.py บนเครื่อง Mac เพื่อเปิดโหมดควบคุมแอปจริง"}
+                : "รัน start.command (macOS) หรือ start-windows.ps1 (Windows) เพื่อเปิดโหมดควบคุมแอปจริง"}
             </p>
           </div>
-          {hostOnline && (
+          {hostOnline && !isWindowsHost && (
             <div className="flex flex-wrap gap-1.5">
               <Button
                 type="button"

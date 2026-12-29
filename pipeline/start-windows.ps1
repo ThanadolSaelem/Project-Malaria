@@ -22,24 +22,30 @@ if (-not (Test-Path $EnvFile)) {
     Write-Warning "Created pipeline\.env from the template. Add API keys and change default login credentials before exposing the service."
 }
 
-$HealthUrl = "http://127.0.0.1:8010/healthz"
-$Health = try { Invoke-WebRequest -Uri $HealthUrl -TimeoutSec 2 -UseBasicParsing } catch { $null }
-if (-not $Health) {
-    $Occupied = Get-NetTCPConnection -State Listen -LocalPort 8010 -ErrorAction SilentlyContinue
-    if ($Occupied) { throw "Port 8010 is already in use by PID(s) $($Occupied.OwningProcess -join ', '). Stop the conflicting service or configure CONTROL_PORT." }
-    $ControlScript = Join-Path $Pipeline "control_plane.py"
-    $Stdout = Join-Path $LogDir "control-plane.stdout.log"
-    $Stderr = Join-Path $LogDir "control-plane.stderr.log"
-    Start-Process -FilePath $Python.Source -ArgumentList @("`"$ControlScript`"") -WorkingDirectory $Pipeline -RedirectStandardOutput $Stdout -RedirectStandardError $Stderr -WindowStyle Hidden | Out-Null
-    $Ready = $false
-    for ($i = 0; $i -lt 30; $i++) {
-        Start-Sleep -Seconds 1
-        try {
-            $Health = Invoke-WebRequest -Uri $HealthUrl -TimeoutSec 2 -UseBasicParsing
-            if ($Health.StatusCode -eq 200) { $Ready = $true; break }
-        } catch { }
+$HostInstaller = Join-Path $Pipeline "windows\install-host-bridge.ps1"
+if (Test-Path $HostInstaller) {
+    Write-Host "[1/2] Installing/starting Windows Computer Use Host Bridge & Floating Overlay (:8010)..." -ForegroundColor Cyan
+    & $HostInstaller -Quiet
+} else {
+    $HealthUrl = "http://127.0.0.1:8010/healthz"
+    $Health = try { Invoke-WebRequest -Uri $HealthUrl -TimeoutSec 2 -UseBasicParsing } catch { $null }
+    if (-not $Health) {
+        $Occupied = Get-NetTCPConnection -State Listen -LocalPort 8010 -ErrorAction SilentlyContinue
+        if ($Occupied) { throw "Port 8010 is already in use by PID(s) $($Occupied.OwningProcess -join ', '). Stop the conflicting service or configure CONTROL_PORT." }
+        $ControlScript = Join-Path $Pipeline "control_plane.py"
+        $Stdout = Join-Path $LogDir "control-plane.stdout.log"
+        $Stderr = Join-Path $LogDir "control-plane.stderr.log"
+        Start-Process -FilePath $Python.Source -ArgumentList @("`"$ControlScript`"") -WorkingDirectory $Pipeline -RedirectStandardOutput $Stdout -RedirectStandardError $Stderr -WindowStyle Hidden | Out-Null
+        $Ready = $false
+        for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Seconds 1
+            try {
+                $Health = Invoke-WebRequest -Uri $HealthUrl -TimeoutSec 2 -UseBasicParsing
+                if ($Health.StatusCode -eq 200) { $Ready = $true; break }
+            } catch { }
+        }
+        if (-not $Ready) { throw "Control Plane did not become ready. Check $Stderr and $Stdout." }
     }
-    if (-not $Ready) { throw "Control Plane did not become ready. Check $Stderr and $Stdout." }
 }
 
 Push-Location $Pipeline
