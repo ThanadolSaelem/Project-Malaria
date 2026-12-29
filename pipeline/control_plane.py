@@ -3214,14 +3214,16 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                     disp = max(1, int((qs.get("display") or ["1"])[0]))
                 except Exception:
                     disp = 1
-                png, _, _ = computer_use_host.capture_screenshot(max_width=1280, display_index=disp)
+                img_bytes, _, _, img_mime = computer_use_host.capture_screenshot(
+                    max_width=1280, display_index=disp, fmt="jpeg", cache_ttl=0.35
+                )
                 self.send_response(200)
-                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Type", img_mime)
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Content-Length", str(len(png)))
+                self.send_header("Content-Length", str(len(img_bytes)))
                 self.end_headers()
-                self.wfile.write(png)
+                self.wfile.write(img_bytes)
             except Exception as e:
                 self._send_json({"ok": False, "error": str(e)}, status=500)
             return

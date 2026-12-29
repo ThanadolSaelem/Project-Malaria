@@ -1403,6 +1403,7 @@ func (s *Server) executeHostComputerUse(
 			Height int `json:"height"`
 		} `json:"viewport"`
 		FrameVersion int    `json:"frame_version"`
+		ImgMime      string `json:"img_mime"`
 		PngBase64    string `json:"png_base64"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
@@ -1421,15 +1422,19 @@ func (s *Server) executeHostComputerUse(
 
 	savedPath := ""
 	if resp.PngBase64 != "" && s.m != nil && s.m.dir != "" {
-		if pngBytes, decErr := base64.StdEncoding.DecodeString(resp.PngBase64); decErr == nil {
+		if imgBytes, decErr := base64.StdEncoding.DecodeString(resp.PngBase64); decErr == nil {
 			dir := filepath.Join(s.m.dir, "sessions", sanitizeSessionKey(sessionKey), "screenshots")
 			if mkErr := os.MkdirAll(dir, 0o755); mkErr == nil {
-				suffix := "host.png"
+				ext := ".jpg"
+				if resp.ImgMime == "image/png" || resp.Zoomed {
+					ext = ".png"
+				}
+				suffix := "host" + ext
 				if resp.Zoomed {
-					suffix = "host_zoom.png"
+					suffix = "host_zoom" + ext
 				}
 				savedPath = filepath.Join(dir, fmt.Sprintf("%d_%s", time.Now().UnixMilli(), suffix))
-				_ = os.WriteFile(savedPath, pngBytes, 0o644)
+				_ = os.WriteFile(savedPath, imgBytes, 0o644)
 			}
 		}
 	}

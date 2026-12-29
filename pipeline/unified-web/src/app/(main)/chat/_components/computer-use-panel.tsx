@@ -106,6 +106,16 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
 
   React.useEffect(() => {
     void loadStatus();
+    const onFocus = () => void loadStatus();
+    const onVis = () => {
+      if (document.visibilityState === "visible") void loadStatus();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, [loadStatus]);
 
   const refreshFrame = React.useCallback(
@@ -816,6 +826,7 @@ export function ComputerUseComposerButton({
   const [open, setOpen] = React.useState(false);
   const [status, setStatus] = React.useState<ComputerUseStatus | null>(null);
   const [saving, setSaving] = React.useState(false);
+  const pendingScreenRecheckRef = React.useRef(false);
 
   const refresh = React.useCallback(async () => {
     try {
@@ -825,9 +836,37 @@ export function ComputerUseComposerButton({
     }
   }, []);
 
+  // Auto-refresh permissions whenever the user returns from macOS System Settings
   React.useEffect(() => {
     void refresh();
+    const onReturn = () => {
+      if (document.visibilityState === "hidden") return;
+      if (pendingScreenRecheckRef.current) {
+        pendingScreenRecheckRef.current = false;
+        void api
+          .computerUseRequestHostPermission("recheck")
+          .catch(() => {})
+          .finally(() => {
+            window.setTimeout(() => void refresh(), 1200);
+          });
+      } else {
+        void refresh();
+      }
+    };
+    window.addEventListener("focus", onReturn);
+    document.addEventListener("visibilitychange", onReturn);
+    return () => {
+      window.removeEventListener("focus", onReturn);
+      document.removeEventListener("visibilitychange", onReturn);
+    };
   }, [refresh]);
+
+  // Live 2s polling while the popover is open so toggling Accessibility updates immediately
+  React.useEffect(() => {
+    if (!open) return;
+    const id = window.setInterval(() => void refresh(), 2000);
+    return () => window.clearInterval(id);
+  }, [open, refresh]);
 
   async function patchSettings(patch: Partial<ComputerUseSettings>) {
     setSaving(true);
@@ -849,12 +888,15 @@ export function ComputerUseComposerButton({
         window.setTimeout(() => void refresh(), 1200);
         return;
       }
+      if (kind === "screen") {
+        pendingScreenRecheckRef.current = true;
+      }
       toast.info(
         kind === "screen"
-          ? "เปิดหน้าต่างขอสิทธิ์ Screen Recording บน macOS แล้ว (หลังปรับสิทธิ์กดปุ่มรีเช็คเพื่ออัปเดตทันที)"
-          : "เปิดหน้าต่างขอสิทธิ์ Accessibility บน macOS แล้ว",
+          ? "เปิดหน้าต่าง Screen Recording บน macOS แล้ว — กลับมาที่หน้านี้ระบบจะรีเช็คสิทธิ์ให้อัตโนมัติ"
+          : "เปิดหน้าต่าง Accessibility บน macOS แล้ว — เปิดสวิตช์แล้วสถานะจะอัปเดตอัตโนมัติ",
       );
-      window.setTimeout(() => void refresh(), 2000);
+      window.setTimeout(() => void refresh(), 2500);
     } catch (e) {
       toast.error((e as Error).message);
     }
