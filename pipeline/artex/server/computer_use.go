@@ -442,13 +442,23 @@ func parseComputerUseInput(raw json.RawMessage) (computerUseToolInput, []compute
 	return in, steps, nil
 }
 
-// --- Persistent Playwright browser RPC daemon ---
+// --- Persistent Playwright browser RPC daemon (multiplexed reader, deadlock-free) ---
+
+type browserRPCResp struct {
+	ID     int64           `json:"id"`
+	Result json.RawMessage `json:"result"`
+	Error  string          `json:"error"`
+}
 
 type browserDaemon struct {
-	mu      sync.Mutex
+	writeMu sync.Mutex
 	cmd     *exec.Cmd
 	stdin   io.WriteCloser
-	scanner *bufio.Scanner
+	gen     uint64
+
+	pendMu  sync.Mutex
+	pending map[int64]chan browserRPCResp
+
 	seq     atomic.Int64
 	script  string
 	proxy   string
@@ -461,6 +471,7 @@ func newBrowserDaemon(dataDir, proxy string) *browserDaemon {
 		script:  script,
 		proxy:   proxy,
 		dataDir: dataDir,
+		pending: map[int64]chan browserRPCResp{},
 	}
 }
 
@@ -485,7 +496,7 @@ func (d *browserDaemon) ensureRunningLocked() error {
 	if d.cmd != nil && d.cmd.Process != nil && d.cmd.ProcessState == nil {
 		return nil
 	}
-	d.closeLocked()
+	d.closeLocked("restarting browser daemon")
 	if _, err := os.Stat(d.script); err != nil {
 		return fmt.Errorf("browser daemon script missing at %s: %w", d.script, err)
 	}
@@ -513,17 +524,56 @@ func (d *browserDaemon) ensureRunningLocked() error {
 		return fmt.Errorf("start browser daemon: %w", err)
 	}
 	sc := bufio.NewScanner(stdout)
-	sc.Buffer(make([]byte, 64*1024), 24*1024*1024) // up to 24MB for base64 PNG frames
+	sc.Buffer(make([]byte, 64*1024), 24*1024*1024) // up to 24MB for base64 frames
+	d.gen++
+	gen := d.gen
 	d.cmd = cmd
 	d.stdin = stdin
-	d.scanner = sc
-	go func(c *exec.Cmd) {
-		_ = c.Wait()
-	}(cmd)
+
+	go d.readLoop(sc, cmd, gen)
 	return nil
 }
 
-func (d *browserDaemon) closeLocked() {
+func (d *browserDaemon) readLoop(sc *bufio.Scanner, cmd *exec.Cmd, gen uint64) {
+	for sc.Scan() {
+		line := sc.Bytes()
+		var resp browserRPCResp
+		if err := json.Unmarshal(line, &resp); err != nil {
+			continue
+		}
+		d.pendMu.Lock()
+		ch, ok := d.pending[resp.ID]
+		if ok {
+			delete(d.pending, resp.ID)
+		}
+		d.pendMu.Unlock()
+		if ok {
+			ch <- resp
+		}
+	}
+	_ = cmd.Wait()
+	d.writeMu.Lock()
+	if d.gen == gen {
+		d.cmd = nil
+		d.stdin = nil
+		d.failAllPending("browser daemon exited")
+	}
+	d.writeMu.Unlock()
+}
+
+func (d *browserDaemon) failAllPending(reason string) {
+	d.pendMu.Lock()
+	defer d.pendMu.Unlock()
+	for id, ch := range d.pending {
+		select {
+		case ch <- browserRPCResp{ID: id, Error: reason}:
+		default:
+		}
+		delete(d.pending, id)
+	}
+}
+
+func (d *browserDaemon) closeLocked(reason string) {
 	if d.stdin != nil {
 		_ = d.stdin.Close()
 		d.stdin = nil
@@ -532,15 +582,10 @@ func (d *browserDaemon) closeLocked() {
 		_ = d.cmd.Process.Kill()
 	}
 	d.cmd = nil
-	d.scanner = nil
+	d.failAllPending(reason)
 }
 
 func (d *browserDaemon) call(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if err := d.ensureRunningLocked(); err != nil {
-		return nil, err
-	}
 	id := d.seq.Add(1)
 	reqBytes, err := json.Marshal(map[string]any{
 		"id":     id,
@@ -550,40 +595,34 @@ func (d *browserDaemon) call(ctx context.Context, method string, params map[stri
 	if err != nil {
 		return nil, err
 	}
+	ch := make(chan browserRPCResp, 1)
+
+	d.writeMu.Lock()
+	if err := d.ensureRunningLocked(); err != nil {
+		d.writeMu.Unlock()
+		return nil, err
+	}
+	d.pendMu.Lock()
+	d.pending[id] = ch
+	d.pendMu.Unlock()
 	if _, err := d.stdin.Write(append(reqBytes, '\n')); err != nil {
-		d.closeLocked()
+		d.pendMu.Lock()
+		delete(d.pending, id)
+		d.pendMu.Unlock()
+		d.closeLocked("write error: " + err.Error())
+		d.writeMu.Unlock()
 		return nil, fmt.Errorf("write browser daemon: %w", err)
 	}
-	type scanRes struct {
-		line string
-		ok   bool
-		err  error
-	}
-	ch := make(chan scanRes, 1)
-	go func(sc *bufio.Scanner) {
-		ok := sc.Scan()
-		ch <- scanRes{line: sc.Text(), ok: ok, err: sc.Err()}
-	}(d.scanner)
+	d.writeMu.Unlock()
 
 	select {
 	case <-ctx.Done():
+		// Safe cancellation: late response with this ID is cleanly discarded by readLoop!
+		d.pendMu.Lock()
+		delete(d.pending, id)
+		d.pendMu.Unlock()
 		return nil, ctx.Err()
-	case r := <-ch:
-		if !r.ok {
-			d.closeLocked()
-			if r.err != nil {
-				return nil, fmt.Errorf("browser daemon read error: %w", r.err)
-			}
-			return nil, errors.New("browser daemon exited unexpectedly")
-		}
-		var resp struct {
-			ID     int64           `json:"id"`
-			Result json.RawMessage `json:"result"`
-			Error  string          `json:"error"`
-		}
-		if err := json.Unmarshal([]byte(r.line), &resp); err != nil {
-			return nil, fmt.Errorf("browser daemon malformed json: %w", err)
-		}
+	case resp := <-ch:
 		if resp.Error != "" {
 			return nil, errors.New(resp.Error)
 		}
@@ -593,14 +632,26 @@ func (d *browserDaemon) call(ctx context.Context, method string, params map[stri
 
 // --- Computer Use Manager on Server ---
 
+type browserCachedFrame struct {
+	URL         string          `json:"url"`
+	Title       string          `json:"title"`
+	Viewport    map[string]int  `json:"viewport"`
+	Tabs        json.RawMessage `json:"tabs"`
+	Version     int             `json:"version"`
+	LastUpdated int64           `json:"last_updated"`
+	ImgBytes    []byte          `json:"-"`
+	ImgMIME     string          `json:"-"`
+}
+
 type computerUseManager struct {
 	browser    *browserDaemon
 	httpClient *http.Client
 
-	stateMu    sync.RWMutex
-	paused     map[string]bool   // sessionKey -> true when user clicked Takeover / Pause AI
-	activeMode map[string]string // sessionKey -> last used mode ("browser" | "host")
-	lastUsedAt map[string]int64  // sessionKey -> unix ms of last AI/human activity
+	stateMu      sync.RWMutex
+	paused       map[string]bool                // sessionKey -> true when user clicked Takeover / Pause AI
+	activeMode   map[string]string              // sessionKey -> last used mode ("browser" | "host")
+	lastUsedAt   map[string]int64               // sessionKey -> unix ms of last AI/human activity
+	browserCache map[string]*browserCachedFrame // sessionKey -> instant RAM cache for UI polling (<1ms)
 }
 
 func (s *Server) computerUse() *computerUseManager {
@@ -622,14 +673,111 @@ func (s *Server) computerUse() *computerUseManager {
 			dataDir = s.m.dir
 		}
 		s.compUse = &computerUseManager{
-			browser:    newBrowserDaemon(dataDir, proxyURL),
-			httpClient: &http.Client{Timeout: 25 * time.Second},
-			paused:     map[string]bool{},
-			activeMode: map[string]string{},
-			lastUsedAt: map[string]int64{},
+			browser:      newBrowserDaemon(dataDir, proxyURL),
+			httpClient:   &http.Client{Timeout: 25 * time.Second},
+			paused:       map[string]bool{},
+			activeMode:   map[string]string{},
+			lastUsedAt:   map[string]int64{},
+			browserCache: map[string]*browserCachedFrame{},
 		}
 	})
 	return s.compUse
+}
+
+func (m *computerUseManager) updateBrowserCacheFromExec(sessionKey string, raw json.RawMessage) {
+	var parsed struct {
+		URL           string          `json:"url"`
+		Title         string          `json:"title"`
+		Viewport      map[string]int  `json:"viewport"`
+		Tabs          json.RawMessage `json:"tabs"`
+		Version       int             `json:"version"`
+		PreviewBase64 string          `json:"preview_base64"`
+		PreviewMIME   string          `json:"preview_mime"`
+		Snapshot      *struct {
+			URL      string          `json:"url"`
+			Title    string          `json:"title"`
+			Viewport map[string]int  `json:"viewport"`
+			Tabs     json.RawMessage `json:"tabs"`
+		} `json:"snapshot"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return
+	}
+	urlVal := parsed.URL
+	titleVal := parsed.Title
+	vpVal := parsed.Viewport
+	tabsVal := parsed.Tabs
+	if parsed.Snapshot != nil {
+		if parsed.Snapshot.URL != "" {
+			urlVal = parsed.Snapshot.URL
+		}
+		if parsed.Snapshot.Title != "" {
+			titleVal = parsed.Snapshot.Title
+		}
+		if len(parsed.Snapshot.Viewport) > 0 {
+			vpVal = parsed.Snapshot.Viewport
+		}
+		if len(parsed.Snapshot.Tabs) > 0 {
+			tabsVal = parsed.Snapshot.Tabs
+		}
+	}
+	var imgBytes []byte
+	mime := parsed.PreviewMIME
+	if mime == "" {
+		mime = "image/jpeg"
+	}
+	if parsed.PreviewBase64 != "" {
+		if b, err := base64.StdEncoding.DecodeString(parsed.PreviewBase64); err == nil && len(b) > 0 {
+			imgBytes = b
+		}
+	}
+
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	prev := m.browserCache[sessionKey]
+	if prev == nil {
+		prev = &browserCachedFrame{
+			Viewport: map[string]int{"width": 1280, "height": 800},
+		}
+		m.browserCache[sessionKey] = prev
+	}
+	if urlVal != "" {
+		prev.URL = urlVal
+	}
+	if titleVal != "" {
+		prev.Title = titleVal
+	}
+	if len(vpVal) > 0 {
+		prev.Viewport = vpVal
+	}
+	if len(tabsVal) > 0 {
+		prev.Tabs = tabsVal
+	}
+	if parsed.Version > 0 {
+		prev.Version = parsed.Version
+	}
+	if len(imgBytes) > 0 {
+		prev.ImgBytes = imgBytes
+		prev.ImgMIME = mime
+	}
+	prev.LastUpdated = time.Now().UnixMilli()
+}
+
+func (m *computerUseManager) clearBrowserCache(sessionKey string) {
+	m.stateMu.Lock()
+	delete(m.browserCache, sessionKey)
+	m.stateMu.Unlock()
+}
+
+func (m *computerUseManager) getBrowserCache(sessionKey string) *browserCachedFrame {
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
+	c := m.browserCache[sessionKey]
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	return &cp
 }
 
 func (m *computerUseManager) isPaused(sessionKey string) bool {
@@ -1033,6 +1181,7 @@ func (s *Server) executeBrowserComputerUse(
 	if err != nil {
 		return actool.Errorf("browser computer_use error: " + err.Error()), nil
 	}
+	s.computerUse().updateBrowserCacheFromExec(sessionKey, rawResp)
 	s.computerUse().touchSession(sessionKey, "browser")
 	s.emitComputerUseAudit(ctx, sessionKey, "browser", audit.TypeToolAllowed, audit.SeverityInfo, map[string]any{
 		"steps": len(steps),
@@ -1541,27 +1690,42 @@ func (s *Server) compUseSessionState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	raw, err := s.computerUse().browser.call(ctx, "get_state", map[string]any{"session": key})
-	if err != nil {
+	// Serve browser session state straight from Go RAM cache (<1ms, zero contention with AI RPCs!).
+	if cached := s.computerUse().getBrowserCache(key); cached != nil {
+		var tabs any = []any{}
+		if len(cached.Tabs) > 0 {
+			_ = json.Unmarshal(cached.Tabs, &tabs)
+		}
 		writeJSON(w, 200, map[string]any{
 			"session":      key,
 			"mode":         "browser",
-			"active":       false,
+			"active":       true,
 			"paused":       paused,
+			"url":          cached.URL,
+			"title":        cached.Title,
+			"viewport":     cached.Viewport,
+			"tabs":         tabs,
+			"version":      cached.Version,
+			"last_updated": cached.LastUpdated,
+			"has_frame":    len(cached.ImgBytes) > 0,
 			"last_used_at": lastUsedAt,
-			"error":        err.Error(),
 		})
 		return
 	}
-	var m map[string]any
-	_ = json.Unmarshal(raw, &m)
-	if m == nil {
-		m = map[string]any{}
-	}
-	m["mode"] = "browser"
-	m["paused"] = paused
-	m["last_used_at"] = lastUsedAt
-	writeJSON(w, 200, m)
+
+	writeJSON(w, 200, map[string]any{
+		"session":      key,
+		"mode":         "browser",
+		"active":       false,
+		"paused":       paused,
+		"url":          "",
+		"title":        "",
+		"viewport":     map[string]int{"width": 1280, "height": 800},
+		"tabs":         []any{},
+		"version":      0,
+		"has_frame":    false,
+		"last_used_at": lastUsedAt,
+	})
 }
 
 // GET /api/computer-use/session/{key}/screenshot
@@ -1599,6 +1763,21 @@ func (s *Server) compUseSessionScreenshot(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// Serve live browser preview directly from Go RAM cache (<1ms, never blocks Playwright!)
+	if !fresh {
+		if cached := s.computerUse().getBrowserCache(key); cached != nil && len(cached.ImgBytes) > 0 {
+			mime := cached.ImgMIME
+			if mime == "" {
+				mime = "image/jpeg"
+			}
+			w.Header().Set("Content-Type", mime)
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Frame-Version", fmt.Sprintf("%d", cached.Version))
+			_, _ = w.Write(cached.ImgBytes)
+			return
+		}
+	}
+
 	raw, err := s.computerUse().browser.call(ctx, "get_screenshot", map[string]any{
 		"session": key,
 		"fresh":   fresh,
@@ -1610,21 +1789,26 @@ func (s *Server) compUseSessionScreenshot(w http.ResponseWriter, r *http.Request
 	var res struct {
 		HasFrame  bool   `json:"has_frame"`
 		PngBase64 string `json:"png_base64"`
+		Mime      string `json:"mime"`
 		Version   int    `json:"version"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil || !res.HasFrame || res.PngBase64 == "" {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	png, err := base64.StdEncoding.DecodeString(res.PngBase64)
+	img, err := base64.StdEncoding.DecodeString(res.PngBase64)
 	if err != nil {
-		writeErr(w, 500, "decode png: "+err.Error())
+		writeErr(w, 500, "decode frame: "+err.Error())
 		return
 	}
-	w.Header().Set("Content-Type", "image/png")
+	mime := res.Mime
+	if mime == "" {
+		mime = "image/jpeg"
+	}
+	w.Header().Set("Content-Type", mime)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Frame-Version", fmt.Sprintf("%d", res.Version))
-	_, _ = w.Write(png)
+	_, _ = w.Write(img)
 }
 
 // POST /api/computer-use/session/{key}/interact — Human Takeover live controls from Chat Side Panel.
@@ -1656,6 +1840,7 @@ func (s *Server) compUseSessionInteract(w http.ResponseWriter, r *http.Request) 
 	}
 	if op == "close" {
 		s.computerUse().setPaused(key, false)
+		s.computerUse().clearBrowserCache(key)
 		_, _ = s.computerUse().browser.call(r.Context(), "close_session", map[string]any{"session": key})
 		writeJSON(w, 200, map[string]any{"ok": true, "closed": true})
 		return
@@ -1703,6 +1888,7 @@ func (s *Server) compUseSessionInteract(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 400, err.Error())
 		return
 	}
+	s.computerUse().updateBrowserCacheFromExec(key, raw)
 	s.computerUse().touchSession(key, "browser")
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(200)
@@ -1718,6 +1904,7 @@ func (s *Server) compUseSessionStop(w http.ResponseWriter, r *http.Request) {
 	_ = decode(r, &req)
 	s.computerUse().setPaused(key, !req.Close)
 	if req.Close {
+		s.computerUse().clearBrowserCache(key)
 		_, _ = s.computerUse().browser.call(r.Context(), "close_session", map[string]any{"session": key})
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "paused": !req.Close, "closed": req.Close})

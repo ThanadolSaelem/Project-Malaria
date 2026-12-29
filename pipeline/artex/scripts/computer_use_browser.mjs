@@ -28,8 +28,8 @@ try {
 }
 
 const VIEWPORT = { width: 1280, height: 800 };
-const MAX_REFS = 120;
-const MAX_TEXT_CHARS = 6000;
+const MAX_REFS = 60;
+const MAX_TEXT_CHARS = 3000;
 const PROXY_URL = (process.env.ARTEX_BROWSER_PROXY || process.env.HTTP_PROXY || "").trim();
 const DATA_DIR = (process.env.ARTEX_DATA_DIR || "/app/data").trim();
 const CHROMIUM_EXEC = (process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || "").trim();
@@ -94,15 +94,16 @@ async function ensureSession(sessionKey) {
     ctxOpts.proxy = { server: PROXY_URL };
   }
   const context = await b.newContext(ctxOpts);
-  context.setDefaultTimeout(15000);
-  context.setDefaultNavigationTimeout(25000);
+  context.setDefaultTimeout(8000);
+  context.setDefaultNavigationTimeout(18000);
 
   sess = {
     key,
     context,
     pages: [],
     activeIdx: 0,
-    lastPngBase64: "",
+    lastFrameBase64: "",
+    lastFrameMime: "image/jpeg",
     lastUpdated: 0,
     version: 0,
     refsMeta: new Map(), // ref -> { role, tag, type, label, sensitive }
@@ -352,12 +353,22 @@ async function listTabs(sess) {
 
 async function captureFrame(sess, page, { saveToDisk = false, label = "" } = {}) {
   let buf;
+  let mime = "image/jpeg";
   try {
-    buf = await page.screenshot({ type: "png", timeout: 8000 });
+    if (saveToDisk) {
+      buf = await page.screenshot({ type: "png", animations: "disabled", timeout: 5000 });
+      mime = "image/png";
+    } else {
+      // JPEG q=72 is 3-5x faster on headless Chromium and 5-8x smaller for live UI streaming
+      buf = await page.screenshot({ type: "jpeg", quality: 72, animations: "disabled", timeout: 4500 });
+      mime = "image/jpeg";
+    }
   } catch {
-    return { savedPath: "", hasFrame: Boolean(sess.lastPngBase64) };
+    return { savedPath: "", hasFrame: Boolean(sess.lastFrameBase64), base64: sess.lastFrameBase64, mime: sess.lastFrameMime };
   }
-  sess.lastPngBase64 = buf.toString("base64");
+  const b64 = buf.toString("base64");
+  sess.lastFrameBase64 = b64;
+  sess.lastFrameMime = mime;
   sess.lastUpdated = Date.now();
   sess.version += 1;
 
@@ -370,7 +381,7 @@ async function captureFrame(sess, page, { saveToDisk = false, label = "" } = {})
     savedPath = path.join(dir, fname);
     fs.writeFileSync(savedPath, buf);
   }
-  return { savedPath, hasFrame: true };
+  return { savedPath, hasFrame: true, base64: b64, mime };
 }
 
 function refLocator(page, ref) {
@@ -449,7 +460,7 @@ async function runSingleAction(sess, page, act, coordMode) {
           throw new Error(`only http://, https://, or workspace:// URLs are allowed (got "${target}")`);
         }
         await page.goto(target, { waitUntil: "domcontentloaded" });
-        await page.waitForLoadState("networkidle", { timeout: 3500 }).catch(() => {});
+        await page.waitForLoadState("networkidle", { timeout: 900 }).catch(() => {});
       }
       return { ok: true, op, url: page.url() };
     }
@@ -510,16 +521,27 @@ async function runSingleAction(sess, page, act, coordMode) {
         : undefined;
       if (act.ref) {
         const loc = refLocator(page, act.ref);
-        await loc.scrollIntoViewIfNeeded().catch(() => {});
-        await loc.click({ button, clickCount, modifiers, timeout: 8000 });
+        await loc.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+        try {
+          await loc.click({ button, clickCount, modifiers, timeout: 4500 });
+        } catch (clickErr) {
+          // On overlay-heavy sites (e.g. YouTube thumbnails), Playwright's strict hit-test
+          // can time out even when the card is visible; fall back to clicking its box center.
+          const box = await loc.boundingBox({ timeout: 1500 }).catch(() => null);
+          if (box && box.width > 1 && box.height > 1) {
+            await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2, { button, clickCount });
+          } else {
+            throw clickErr;
+          }
+        }
       } else if (act.x !== undefined && act.y !== undefined) {
         const pt = mapCoords(act.x, act.y, coordMode);
         await page.mouse.click(pt.x, pt.y, { button, clickCount });
       } else {
         throw new Error(`${op} requires either ref or x,y`);
       }
-      await page.waitForTimeout(350);
-      await page.waitForLoadState("networkidle", { timeout: 2500 }).catch(() => {});
+      await page.waitForTimeout(200);
+      await page.waitForLoadState("networkidle", { timeout: 800 }).catch(() => {});
       return { ok: true, op };
     }
     case "move":
@@ -564,16 +586,16 @@ async function runSingleAction(sess, page, act, coordMode) {
       const text = String(act.text ?? "");
       if (act.ref) {
         const loc = refLocator(page, act.ref);
-        await loc.scrollIntoViewIfNeeded().catch(() => {});
+        await loc.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
         if (act.clear !== false && op === "fill") {
-          await loc.fill(text, { timeout: 8000 });
+          await loc.fill(text, { timeout: 5000 });
         } else {
-          await loc.click({ timeout: 8000 });
+          await loc.click({ timeout: 5000 });
           if (act.clear) {
             await page.keyboard.press("Control+a").catch(() => {});
             await page.keyboard.press("Backspace").catch(() => {});
           }
-          await page.keyboard.type(text, { delay: 12 });
+          await page.keyboard.type(text, { delay: 8 });
         }
       } else {
         if (act.x !== undefined && act.y !== undefined) {
@@ -584,12 +606,12 @@ async function runSingleAction(sess, page, act, coordMode) {
           await page.keyboard.press("Control+a").catch(() => {});
           await page.keyboard.press("Backspace").catch(() => {});
         }
-        await page.keyboard.type(text, { delay: 12 });
+        await page.keyboard.type(text, { delay: 8 });
       }
       if (act.submit) {
         await page.keyboard.press("Enter");
-        await page.waitForTimeout(450);
-        await page.waitForLoadState("networkidle", { timeout: 2500 }).catch(() => {});
+        await page.waitForTimeout(300);
+        await page.waitForLoadState("networkidle", { timeout: 900 }).catch(() => {});
       }
       return { ok: true, op, length: text.length, submit: Boolean(act.submit) };
     }
@@ -740,7 +762,7 @@ async function handleRpc(req) {
       tabs: await listTabs(sess),
       version: sess.version,
       last_updated: sess.lastUpdated,
-      has_frame: Boolean(sess.lastPngBase64),
+      has_frame: Boolean(sess.lastFrameBase64),
     };
   }
 
@@ -748,13 +770,18 @@ async function handleRpc(req) {
     const key = String(params.session || "default").replace(/[^a-zA-Z0-9._-]/g, "_") || "default";
     const sess = sessions.get(key);
     if (!sess) {
-      return { has_frame: false, png_base64: "", version: 0 };
+      return { has_frame: false, png_base64: "", mime: "image/jpeg", version: 0 };
     }
-    if (params.fresh || !sess.lastPngBase64) {
+    if (params.fresh || !sess.lastFrameBase64) {
       const page = activePage(sess);
       await captureFrame(sess, page, { saveToDisk: false });
     }
-    return { has_frame: Boolean(sess.lastPngBase64), png_base64: sess.lastPngBase64, version: sess.version };
+    return {
+      has_frame: Boolean(sess.lastFrameBase64),
+      png_base64: sess.lastFrameBase64,
+      mime: sess.lastFrameMime || "image/jpeg",
+      version: sess.version,
+    };
   }
 
   if (method === "execute") {
@@ -780,11 +807,25 @@ async function handleRpc(req) {
     const needFull = Boolean(params.full_page);
     const refFilter = typeof params.ref_filter === "string" ? params.ref_filter : "";
     const snap = params.skip_snapshot || onlyFind ? null : await collectSnapshot(sess, page, { fullPage: needFull, refFilter });
+    let pageTitle = "";
+    if (!snap) {
+      try {
+        pageTitle = await page.title();
+      } catch {
+        pageTitle = "";
+      }
+    }
     return {
       ok: true,
       session: sess.key,
+      url: snap ? snap.url : page.url(),
+      title: snap ? snap.title : pageTitle,
+      viewport: VIEWPORT,
+      tabs: snap ? snap.tabs : await listTabs(sess),
       steps: stepResults,
       saved_screenshot: zoomStep?.saved_path || stepResults.find((s) => s.saved_path)?.saved_path || frame.savedPath || "",
+      preview_base64: frame.base64 || sess.lastFrameBase64 || "",
+      preview_mime: frame.mime || sess.lastFrameMime || "image/jpeg",
       zoomed: Boolean(zoomStep),
       version: sess.version,
       snapshot: snap,

@@ -173,9 +173,9 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
     };
   }, []);
 
-  // Poll interval: faster while agent is running or host screen is live
+  // Poll interval: smooth updates backed by Go RAM cache (<1ms in browser mode)
   React.useEffect(() => {
-    const intervalMs = agentRunning ? 900 : mode === "host" ? 1800 : 2500;
+    const intervalMs = agentRunning ? 1200 : mode === "host" ? 1800 : 2500;
     const id = window.setInterval(() => {
       void pollStateAndFrame(false);
     }, intervalMs);
