@@ -74,8 +74,12 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
   }, []);
 
   // Settings form drafts
+  const [allowedDomainsDraft, setAllowedDomainsDraft] = React.useState("");
   const [blockedDomainsDraft, setBlockedDomainsDraft] = React.useState("");
+  const [allowedAppsDraft, setAllowedAppsDraft] = React.useState("");
   const [blockedAppsDraft, setBlockedAppsDraft] = React.useState("");
+  const [selectedDisplay, setSelectedDisplay] = React.useState<number>(1);
+  const modeSyncedRef = React.useRef<boolean>(false);
 
   const frameUrlRef = React.useRef<string>("");
   const lastFrameVerRef = React.useRef<number>(-1);
@@ -86,7 +90,13 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
     try {
       const s = await api.computerUseStatus();
       setStatus(s);
+      if (!modeSyncedRef.current && (s.settings.mode === "browser" || s.settings.mode === "host")) {
+        modeSyncedRef.current = true;
+        setMode(s.settings.mode);
+      }
+      setAllowedDomainsDraft((s.settings.allowed_domains ?? []).join(", "));
       setBlockedDomainsDraft((s.settings.blocked_domains ?? []).join(", "));
+      setAllowedAppsDraft((s.settings.allowed_apps ?? []).join(", "));
       setBlockedAppsDraft((s.settings.blocked_apps ?? []).join(", "));
     } catch {
       /* ignore transient */
@@ -100,7 +110,7 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
   const refreshFrame = React.useCallback(
     async (fresh = false) => {
       try {
-        const blob = await api.computerUseFetchScreenshot(sessionKey, mode, fresh);
+        const blob = await api.computerUseFetchScreenshot(sessionKey, mode, fresh, mode === "host" ? selectedDisplay : undefined);
         if (!blob) return;
         const nextUrl = URL.createObjectURL(blob);
         if (frameUrlRef.current) URL.revokeObjectURL(frameUrlRef.current);
@@ -110,7 +120,7 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
         /* ignore */
       }
     },
-    [sessionKey, mode],
+    [sessionKey, mode, selectedDisplay],
   );
 
   const pollStateAndFrame = React.useCallback(
@@ -166,7 +176,11 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
   async function interact(payload: Record<string, unknown>, quiet = false) {
     setBusy(true);
     try {
-      await api.computerUseInteract(sessionKey, { mode, ...payload });
+      await api.computerUseInteract(sessionKey, {
+        mode,
+        ...(mode === "host" ? { display: selectedDisplay } : {}),
+        ...payload,
+      });
       await pollStateAndFrame(true);
     } catch (e) {
       if (!quiet) toast.error((e as Error).message);
@@ -399,16 +413,16 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
 
           <div className="grid grid-cols-2 gap-2">
             <div className="space-y-1">
-              <Label className="text-[11px] text-muted-foreground">Blocked Domains (คั่นด้วยจุลภาค)</Label>
+              <Label className="text-[11px] text-muted-foreground">Allowed Apps (Mac)</Label>
               <Input
-                value={blockedDomainsDraft}
-                onChange={(e) => setBlockedDomainsDraft(e.target.value)}
+                value={allowedAppsDraft}
+                onChange={(e) => setAllowedAppsDraft(e.target.value)}
                 onBlur={() =>
                   void saveSettingsPatch({
-                    blocked_domains: blockedDomainsDraft.split(",").map((s) => s.trim()).filter(Boolean),
+                    allowed_apps: allowedAppsDraft.split(",").map((s) => s.trim()).filter(Boolean),
                   })
                 }
-                placeholder="bank.com, admin.corp"
+                placeholder="Safari, Chrome (เว้นว่าง = อนุญาตทั่วไป)"
                 className="h-7 text-xs"
               />
             </div>
@@ -423,6 +437,37 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
                   })
                 }
                 placeholder="1Password, Keychain"
+                className="h-7 text-xs"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div className="space-y-1">
+              <Label className="text-[11px] text-muted-foreground">Allowed Domains</Label>
+              <Input
+                value={allowedDomainsDraft}
+                onChange={(e) => setAllowedDomainsDraft(e.target.value)}
+                onBlur={() =>
+                  void saveSettingsPatch({
+                    allowed_domains: allowedDomainsDraft.split(",").map((s) => s.trim()).filter(Boolean),
+                  })
+                }
+                placeholder="เว้นว่าง = เปิดได้ทุกเว็บ"
+                className="h-7 text-xs"
+              />
+            </div>
+            <div className="space-y-1">
+              <Label className="text-[11px] text-muted-foreground">Blocked Domains</Label>
+              <Input
+                value={blockedDomainsDraft}
+                onChange={(e) => setBlockedDomainsDraft(e.target.value)}
+                onBlur={() =>
+                  void saveSettingsPatch({
+                    blocked_domains: blockedDomainsDraft.split(",").map((s) => s.trim()).filter(Boolean),
+                  })
+                }
+                placeholder="bank.com, admin.corp"
                 className="h-7 text-xs"
               />
             </div>
@@ -573,15 +618,50 @@ export function ComputerUsePanel({ sessionKey, agentRunning, onClose }: Computer
           )}
         </div>
       ) : (
-        <div className="flex shrink-0 items-center justify-between border-b bg-muted/20 px-3 py-1.5 text-[11px] text-muted-foreground">
-          <span className="truncate">
-            Active app: <strong className="text-foreground">{state?.front_window?.app || "—"}</strong>
-            {state?.front_window?.title ? ` · ${state.front_window.title}` : ""}
-          </span>
-          <Button type="button" size="sm" variant="ghost" className="h-6 gap-1 px-2 text-[11px]" onClick={() => void pollStateAndFrame(true)}>
-            <RefreshCwIcon className={cn("size-3", busy && "animate-spin")} />
-            Refresh
-          </Button>
+        <div className="shrink-0 space-y-1 border-b bg-muted/20 px-3 py-1.5 text-[11px] text-muted-foreground">
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate">
+              Active app: <strong className="text-foreground">{state?.front_window?.app || "—"}</strong>
+              {state?.front_window?.title ? ` · ${state.front_window.title}` : ""}
+            </span>
+            <div className="flex shrink-0 items-center gap-1">
+              {(state?.displays ?? status?.host?.displays ?? []).length > 1 &&
+                (state?.displays ?? status?.host?.displays ?? []).map((d) => (
+                  <button
+                    key={d.index}
+                    type="button"
+                    onClick={() => setSelectedDisplay(d.index)}
+                    className={cn(
+                      "rounded border px-1.5 py-0.5 text-[10px]",
+                      selectedDisplay === d.index
+                        ? "border-primary/40 bg-background font-medium text-foreground"
+                        : "border-transparent bg-muted/50 text-muted-foreground hover:text-foreground",
+                    )}
+                    title={`Display ${d.index} (${d.width}×${d.height})`}
+                  >
+                    จอ {d.index}
+                  </button>
+                ))}
+              <Button type="button" size="sm" variant="ghost" className="h-6 gap-1 px-2 text-[11px]" onClick={() => void pollStateAndFrame(true)}>
+                <RefreshCwIcon className={cn("size-3", busy && "animate-spin")} />
+                Refresh
+              </Button>
+            </div>
+          </div>
+          {hostAvailable && (state?.permissions?.input === false || status?.host?.permissions?.input === false) && (
+            <div className="flex items-center justify-between gap-2 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-800 dark:text-amber-300">
+              <span>สิทธิ์ Accessibility ยังไม่เปิด (AI เปิด URL/แอปและดูจอได้ แต่ยังคลิก/พิมพ์ไม่ได้)</span>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-5 shrink-0 px-1.5 text-[10px]"
+                onClick={() => void requestHostPerm("input")}
+              >
+                เปิดสิทธิ์
+              </Button>
+            </div>
+          )}
         </div>
       )}
 
@@ -913,7 +993,9 @@ export function ComputerUseComposerButton({
  */
 export function ComputerUseSettingsCard() {
   const [status, setStatus] = React.useState<ComputerUseStatus | null>(null);
+  const [allowedDomains, setAllowedDomains] = React.useState("");
   const [blockedDomains, setBlockedDomains] = React.useState("");
+  const [allowedApps, setAllowedApps] = React.useState("");
   const [blockedApps, setBlockedApps] = React.useState("");
   const [saving, setSaving] = React.useState(false);
 
@@ -921,7 +1003,9 @@ export function ComputerUseSettingsCard() {
     try {
       const s = await api.computerUseStatus();
       setStatus(s);
+      setAllowedDomains((s.settings.allowed_domains ?? []).join(", "));
       setBlockedDomains((s.settings.blocked_domains ?? []).join(", "));
+      setAllowedApps((s.settings.allowed_apps ?? []).join(", "));
       setBlockedApps((s.settings.blocked_apps ?? []).join(", "));
     } catch {
       /* ignore */
@@ -1032,6 +1116,18 @@ export function ComputerUseSettingsCard() {
 
         <div className="grid gap-3 sm:grid-cols-2">
           <div className="space-y-1">
+            <Label className="text-xs text-muted-foreground">Allowed Domains (เว้นว่าง = เปิดได้ทุกเว็บ)</Label>
+            <Input
+              value={allowedDomains}
+              onChange={(e) => setAllowedDomains(e.target.value)}
+              onBlur={() =>
+                void save({ allowed_domains: allowedDomains.split(",").map((s) => s.trim()).filter(Boolean) })
+              }
+              placeholder="example.com, target.local"
+              className="h-8 text-xs"
+            />
+          </div>
+          <div className="space-y-1">
             <Label className="text-xs text-muted-foreground">Blocked Domains (คั่นด้วยจุลภาค)</Label>
             <Input
               value={blockedDomains}
@@ -1044,7 +1140,19 @@ export function ComputerUseSettingsCard() {
             />
           </div>
           <div className="space-y-1">
-            <Label className="text-xs text-muted-foreground">Blocked macOS Apps (คั่นด้วยจุลภาค)</Label>
+            <Label className="text-xs text-muted-foreground">Allowed macOS Apps (อนุญาตอัตโนมัติในโหมด Host)</Label>
+            <Input
+              value={allowedApps}
+              onChange={(e) => setAllowedApps(e.target.value)}
+              onBlur={() =>
+                void save({ allowed_apps: allowedApps.split(",").map((s) => s.trim()).filter(Boolean) })
+              }
+              placeholder="Safari, Google Chrome, Notes"
+              className="h-8 text-xs"
+            />
+          </div>
+          <div className="space-y-1">
+            <Label className="text-xs text-muted-foreground">Blocked macOS Apps (บล็อกถาวรในโหมด Host)</Label>
             <Input
               value={blockedApps}
               onChange={(e) => setBlockedApps(e.target.value)}

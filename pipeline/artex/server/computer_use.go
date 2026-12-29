@@ -15,11 +15,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/security/audit"
@@ -110,29 +113,32 @@ func cleanStringList(items []string, maxLen int) []string {
 
 // computerUseAction represents a single action step inside a `computer_use` call.
 type computerUseAction struct {
-	Action    string   `json:"action"`
-	URL       string   `json:"url,omitempty"`
-	Ref       string   `json:"ref,omitempty"`
-	X         *float64 `json:"x,omitempty"`
-	Y         *float64 `json:"y,omitempty"`
-	ToRef     string   `json:"to_ref,omitempty"`
-	ToX       *float64 `json:"to_x,omitempty"`
-	ToY       *float64 `json:"to_y,omitempty"`
-	Text      string   `json:"text,omitempty"`
-	Clear     *bool    `json:"clear,omitempty"`
-	Submit    bool     `json:"submit,omitempty"`
-	Keys      string   `json:"keys,omitempty"`
-	Direction string   `json:"direction,omitempty"`
-	Amount    int      `json:"amount,omitempty"`
-	Value     string   `json:"value,omitempty"`
-	Query     string   `json:"query,omitempty"`
-	Script    string   `json:"script,omitempty"`
-	Name      string   `json:"name,omitempty"`
-	Seconds   float64  `json:"seconds,omitempty"`
-	FullPage  bool     `json:"full_page,omitempty"`
-	TabAction string   `json:"tab_action,omitempty"`
-	TabIndex  *int     `json:"tab_index,omitempty"`
-	Label     string   `json:"label,omitempty"`
+	Action    string    `json:"action"`
+	URL       string    `json:"url,omitempty"`
+	Ref       string    `json:"ref,omitempty"`
+	X         *float64  `json:"x,omitempty"`
+	Y         *float64  `json:"y,omitempty"`
+	ToRef     string    `json:"to_ref,omitempty"`
+	ToX       *float64  `json:"to_x,omitempty"`
+	ToY       *float64  `json:"to_y,omitempty"`
+	Region    []float64 `json:"region,omitempty"`
+	Display   int       `json:"display,omitempty"`
+	Modifiers []string  `json:"modifiers,omitempty"`
+	Text      string    `json:"text,omitempty"`
+	Clear     *bool     `json:"clear,omitempty"`
+	Submit    bool      `json:"submit,omitempty"`
+	Keys      string    `json:"keys,omitempty"`
+	Direction string    `json:"direction,omitempty"`
+	Amount    int       `json:"amount,omitempty"`
+	Value     string    `json:"value,omitempty"`
+	Query     string    `json:"query,omitempty"`
+	Script    string    `json:"script,omitempty"`
+	Name      string    `json:"name,omitempty"`
+	Seconds   float64   `json:"seconds,omitempty"`
+	FullPage  bool      `json:"full_page,omitempty"`
+	TabAction string    `json:"tab_action,omitempty"`
+	TabIndex  *int      `json:"tab_index,omitempty"`
+	Label     string    `json:"label,omitempty"`
 }
 
 type computerUseToolInput struct {
@@ -140,6 +146,300 @@ type computerUseToolInput struct {
 	Why    string `json:"why,omitempty"`
 	computerUseAction
 	Then []computerUseAction `json:"then,omitempty"`
+}
+
+// --- Unsloth-parity Action Aliases, Multi-Dialect Coordinate Parser, & Auto Grid Detection ---
+
+// Families that natively output 0-1000 normalized screen coordinates (mirrors Unsloth Studio's policy._GRID_MODEL_RE).
+var gridCoordModelRe = regexp.MustCompile(`(?i)qwen[-_ ]?3(?:\.\d+)?[-_ ]?vl|qwen3vl|qwen[-_ ]?(?:3\.[5-9]|[4-9])(?:\D|$)|gemma[-_ ]?4(?:\D|$)|ui[-_ ]?tars|gemini|nemotron[-_ ]?3\.5|muse[-_ ]|internvl|glm[-_ ]?(?:4\.\d|5(?:\.\d)?)v|doubao|seed[-_ ]?\d`)
+
+var computerUseOpAliases = map[string]string{
+	"left_click":       "click",
+	"single_click":     "click",
+	"tap":              "click",
+	"mouse_click":      "click",
+	"click_mouse":      "click",
+	"left_single":      "click",
+	"click_at":         "click",
+	"left_double":      "double_click",
+	"doubleclick":      "double_click",
+	"double_tap":       "double_click",
+	"tripleclick":      "triple_click",
+	"right_single":     "right_click",
+	"rightclick":       "right_click",
+	"context_click":    "right_click",
+	"middleclick":      "middle_click",
+	"mouse_move":       "move",
+	"move_mouse":       "move",
+	"move_to":          "move",
+	"hover_at":         "move",
+	"left_click_drag":  "drag",
+	"drag_and_drop":    "drag",
+	"drag_mouse":       "drag",
+	"swipe":            "drag",
+	"keypress":         "key",
+	"key_press":        "key",
+	"press_key":        "key",
+	"press_keys":       "key",
+	"press":            "key",
+	"hotkey":           "key",
+	"shortcut":         "key",
+	"key_combination":  "key",
+	"type_text":        "type",
+	"input_text":       "type",
+	"write":            "type",
+	"paste_text":       "type",
+	"take_screenshot":  "screenshot",
+	"capture":          "screenshot",
+	"see":              "screenshot",
+	"sleep":            "wait",
+	"launch_app":       "open_app",
+	"launch":           "open_app",
+	"open_application": "open_app",
+	"application":      "open_app",
+	"app":              "open_app",
+	"open_url":         "navigate",
+	"goto":             "navigate",
+	"browse":           "navigate",
+	"scroll_at":        "scroll",
+	"scroll_document":  "scroll",
+	"hscroll":          "scroll",
+	"scroll_up":        "scroll",
+	"scroll_down":      "scroll",
+	"scroll_left":      "scroll",
+	"scroll_right":     "scroll",
+	"crop":             "zoom",
+	"magnify":          "zoom",
+}
+
+func detectCoordMode(setting, modelName string) string {
+	s := strings.ToLower(strings.TrimSpace(setting))
+	if s == "pixels" || s == "grid" {
+		return s
+	}
+	if modelName != "" && gridCoordModelRe.MatchString(modelName) {
+		return "grid"
+	}
+	return "pixels"
+}
+
+func (s *Server) activeModelNameForContext(ctx context.Context) string {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return ""
+	}
+	if convID := intercept.ConvIDFromContext(ctx); convID > 0 {
+		if conv, err := s.m.pg.GetConversation(convID); err == nil && conv != nil && conv.LLMProfileID != nil {
+			if prof, err := s.m.pg.ProfileByID(*conv.LLMProfileID); err == nil && prof != nil {
+				return prof.Model
+			}
+		}
+	}
+	if prof, err := s.m.pg.ActiveProfile(); err == nil && prof != nil {
+		return prof.Model
+	}
+	return ""
+}
+
+var dialectNumRe = regexp.MustCompile(`-?\d+(?:\.\d+)?`)
+
+func extractPointFromAny(v any) (float64, float64, bool) {
+	if v == nil {
+		return 0, 0, false
+	}
+	switch val := v.(type) {
+	case map[string]any:
+		xf, ok1 := asFloat(val["x"])
+		yf, ok2 := asFloat(val["y"])
+		if ok1 && ok2 {
+			return xf, yf, true
+		}
+	case []any:
+		nums := make([]float64, 0, 4)
+		for _, item := range val {
+			if sub, ok := item.([]any); ok {
+				for _, sitem := range sub {
+					if f, ok := asFloat(sitem); ok {
+						nums = append(nums, f)
+					}
+				}
+			} else if f, ok := asFloat(item); ok {
+				nums = append(nums, f)
+			}
+		}
+		if len(nums) == 2 {
+			return nums[0], nums[1], true
+		}
+		if len(nums) == 4 {
+			// Bounding box [x1, y1, x2, y2] -> click center
+			return (nums[0] + nums[2]) / 2, (nums[1] + nums[3]) / 2, true
+		}
+	case string:
+		matches := dialectNumRe.FindAllString(val, -1)
+		nums := make([]float64, 0, len(matches))
+		for _, m := range matches {
+			if f, err := strconv.ParseFloat(m, 64); err == nil {
+				nums = append(nums, f)
+			}
+		}
+		if len(nums) == 2 {
+			return nums[0], nums[1], true
+		}
+		if len(nums) == 4 {
+			return (nums[0] + nums[2]) / 2, (nums[1] + nums[3]) / 2, true
+		}
+	}
+	return 0, 0, false
+}
+
+func asFloat(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case int:
+		return float64(n), true
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(n), 64)
+		return f, err == nil
+	}
+	return 0, false
+}
+
+func normalizeActionFromRawMap(m map[string]any) (computerUseAction, error) {
+	rawBytes, err := json.Marshal(m)
+	if err != nil {
+		return computerUseAction{}, err
+	}
+	var act computerUseAction
+	_ = json.Unmarshal(rawBytes, &act)
+
+	rawOp := strings.ToLower(strings.TrimSpace(act.Action))
+	if rawOp == "" {
+		if s, ok := m["op"].(string); ok {
+			rawOp = strings.ToLower(strings.TrimSpace(s))
+		}
+	}
+	switch rawOp {
+	case "scroll_up":
+		act.Action = "scroll"
+		if act.Direction == "" {
+			act.Direction = "up"
+		}
+	case "scroll_down":
+		act.Action = "scroll"
+		if act.Direction == "" {
+			act.Direction = "down"
+		}
+	case "scroll_left":
+		act.Action = "scroll"
+		if act.Direction == "" {
+			act.Direction = "left"
+		}
+	case "scroll_right":
+		act.Action = "scroll"
+		if act.Direction == "" {
+			act.Direction = "right"
+		}
+	default:
+		if mapped, ok := computerUseOpAliases[rawOp]; ok {
+			act.Action = mapped
+		} else {
+			act.Action = rawOp
+		}
+	}
+
+	// Support coordinate aliases (Qwen-VL / Claude / UI-TARS dialects)
+	if act.X == nil || act.Y == nil {
+		for _, k := range []string{"coordinate", "coordinates", "position", "point", "location", "loc", "start_box", "start_coordinate", "start"} {
+			if px, py, ok := extractPointFromAny(m[k]); ok {
+				act.X = &px
+				act.Y = &py
+				break
+			}
+		}
+	}
+	if act.ToX == nil || act.ToY == nil {
+		for _, k := range []string{"end_coordinate", "end", "to", "end_box", "end_point", "destination"} {
+			if px, py, ok := extractPointFromAny(m[k]); ok {
+				act.ToX = &px
+				act.ToY = &py
+				break
+			}
+		}
+	}
+	// Support `key` singular field or `hotkey` / `shortcut` for key action
+	if act.Keys == "" {
+		for _, k := range []string{"key", "hotkey", "shortcut", "combo"} {
+			if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+				act.Keys = strings.TrimSpace(s)
+				break
+			}
+		}
+	}
+	// Support `app` alias for open_app
+	if act.Name == "" {
+		for _, k := range []string{"app", "application", "app_name"} {
+			if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+				act.Name = strings.TrimSpace(s)
+				break
+			}
+		}
+	}
+	// Support `box` / `bbox` alias for zoom region
+	if len(act.Region) == 0 {
+		for _, k := range []string{"region", "box", "bbox", "area"} {
+			if arr, ok := m[k].([]any); ok && len(arr) == 4 {
+				reg := make([]float64, 0, 4)
+				for _, item := range arr {
+					if f, ok := asFloat(item); ok {
+						reg = append(reg, f)
+					}
+				}
+				if len(reg) == 4 {
+					act.Region = reg
+					break
+				}
+			}
+		}
+	}
+	return act, nil
+}
+
+func parseComputerUseInput(raw json.RawMessage) (computerUseToolInput, []computerUseAction, error) {
+	var top map[string]any
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return computerUseToolInput{}, nil, err
+	}
+	var in computerUseToolInput
+	_ = json.Unmarshal(raw, &in)
+
+	first, err := normalizeActionFromRawMap(top)
+	if err != nil {
+		return in, nil, err
+	}
+	in.computerUseAction = first
+
+	steps := make([]computerUseAction, 0, compUseMaxChainedSteps)
+	if strings.TrimSpace(first.Action) != "" {
+		steps = append(steps, first)
+	}
+	for _, batchKey := range []string{"then", "actions", "steps"} {
+		if arr, ok := top[batchKey].([]any); ok {
+			for _, item := range arr {
+				if len(steps) >= compUseMaxChainedSteps {
+					break
+				}
+				if sub, ok := item.(map[string]any); ok {
+					if act, err := normalizeActionFromRawMap(sub); err == nil && strings.TrimSpace(act.Action) != "" {
+						steps = append(steps, act)
+					}
+				}
+			}
+		}
+	}
+	return in, steps, nil
 }
 
 // --- Persistent Playwright browser RPC daemon ---
@@ -413,9 +713,16 @@ func validateBrowserURL(rawURL string, cfg ComputerUseSettings) error {
 	if low == "back" || low == "forward" || low == "reload" {
 		return nil
 	}
+	if strings.HasPrefix(low, "workspace://") {
+		clean := filepath.Clean(strings.TrimPrefix(trimmed, "workspace://"))
+		if strings.HasPrefix(clean, "..") || filepath.IsAbs(clean) {
+			return fmt.Errorf("workspace:// path must stay inside /workspace (got %q)", rawURL)
+		}
+		return nil
+	}
 	u, err := url.Parse(trimmed)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-		return fmt.Errorf("only http:// and https:// URLs are allowed (got %q)", rawURL)
+		return fmt.Errorf("only http://, https://, or workspace:// URLs are allowed (got %q)", rawURL)
 	}
 	host := strings.ToLower(u.Hostname())
 	// Always protect cloud instance metadata endpoints
@@ -433,7 +740,7 @@ func validateBrowserURL(rawURL string, cfg ComputerUseSettings) error {
 
 func isBrowserActionMutating(op string) bool {
 	switch strings.ToLower(strings.TrimSpace(op)) {
-	case "click", "double_click", "right_click", "drag", "type", "fill", "select", "key", "evaluate":
+	case "click", "double_click", "triple_click", "right_click", "middle_click", "drag", "type", "fill", "select", "key", "evaluate":
 		return true
 	}
 	return false
@@ -553,34 +860,37 @@ func (s *Server) toolComputerUse() actool.CoreTool {
 			"action": map[string]any{
 				"type": "string",
 				"enum": []string{
-					"navigate", "snapshot", "find", "screenshot",
-					"click", "double_click", "right_click", "hover", "move",
-					"drag", "type", "fill", "select", "key", "scroll",
+					"navigate", "snapshot", "find", "screenshot", "zoom",
+					"click", "double_click", "triple_click", "right_click", "middle_click",
+					"hover", "move", "drag", "type", "fill", "select", "key", "scroll",
 					"wait", "evaluate", "tabs", "cookies", "open_app",
 				},
 			},
-			"url":        strParam("URL for navigate (http/https, or 'back', 'forward', 'reload') or new tab"),
-			"ref":        strParam("Interactive element ref from snapshot (e.g. 'r12') — preferred over x,y"),
-			"x":          map[string]any{"type": "number", "description": "X coordinate (pixels in 1280x800 or 0-1000 grid)"},
-			"y":          map[string]any{"type": "number", "description": "Y coordinate (pixels in 1280x800 or 0-1000 grid)"},
-			"to_ref":     strParam("Destination element ref for drag"),
-			"to_x":       map[string]any{"type": "number"},
-			"to_y":       map[string]any{"type": "number"},
-			"text":       strParam("Text to type/fill, or text to wait for"),
-			"clear":      map[string]any{"type": "boolean", "description": "Clear input field before typing"},
-			"submit":     map[string]any{"type": "boolean", "description": "Press Enter after typing"},
-			"keys":       strParam("Keyboard key or shortcut (e.g. 'Enter', 'Tab', 'Escape', 'Control+a', 'cmd+l')"),
-			"direction":  map[string]any{"type": "string", "enum": []string{"up", "down", "left", "right"}},
-			"amount":     map[string]any{"type": "integer", "description": "Scroll steps (default 4)"},
-			"value":      strParam("Option value for select dropdown"),
-			"query":      strParam("Search phrase for find action"),
-			"script":     strParam("Async JS body for evaluate (always requires human approval; use `return ...`)"),
-			"name":       strParam("Application name for open_app (Host macOS mode)"),
-			"seconds":    map[string]any{"type": "number", "description": "Duration for wait (max 10s)"},
-			"full_page":  map[string]any{"type": "boolean", "description": "Read elements across full page instead of viewport only"},
+			"url":       strParam("URL for navigate (http/https in both browser & host modes; 'back'/'forward'/'reload' or 'workspace://<file>' in browser mode)"),
+			"ref":       strParam("Interactive element ref from snapshot (e.g. 'r12') — preferred over x,y in browser mode"),
+			"x":         map[string]any{"type": "number", "description": "X coordinate (screenshot pixels or 0-1000 grid depending on coord_mode)"},
+			"y":         map[string]any{"type": "number", "description": "Y coordinate (screenshot pixels or 0-1000 grid depending on coord_mode)"},
+			"to_ref":    strParam("Destination element ref for drag"),
+			"to_x":      map[string]any{"type": "number"},
+			"to_y":      map[string]any{"type": "number"},
+			"region":    map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "For zoom: [left, top, right, bottom] region to crop & inspect closely"},
+			"display":   map[string]any{"type": "integer", "description": "For Host macOS mode: display index (1 = main display, 2 = secondary)"},
+			"modifiers": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional modifier keys held during click (e.g. ['cmd'] or ['shift'])"},
+			"text":      strParam("Text to type/fill, or text to wait for"),
+			"clear":     map[string]any{"type": "boolean", "description": "Clear input field before typing"},
+			"submit":    map[string]any{"type": "boolean", "description": "Press Enter after typing"},
+			"keys":      strParam("Keyboard key or shortcut (e.g. 'Enter', 'Tab', 'Escape', 'Control+a', 'cmd+l')"),
+			"direction": map[string]any{"type": "string", "enum": []string{"up", "down", "left", "right"}},
+			"amount":    map[string]any{"type": "integer", "description": "Scroll steps (default 4)"},
+			"value":     strParam("Option value for select dropdown"),
+			"query":     strParam("Search phrase for find action (token-efficient element & text search)"),
+			"script":    strParam("Async JS body for evaluate (always requires human approval; use `return ...`)"),
+			"name":      strParam("Application name for open_app (Host macOS mode) or optional browser app for host navigate"),
+			"seconds":   map[string]any{"type": "number", "description": "Duration for wait (max 10s)"},
+			"full_page": map[string]any{"type": "boolean", "description": "Read elements across full page instead of viewport only"},
 			"tab_action": map[string]any{"type": "string", "enum": []string{"list", "new", "switch", "close"}},
-			"tab_index":  map[string]any{"type": "integer"},
-			"label":      strParam("Short label for saved screenshot filename"),
+			"tab_index": map[string]any{"type": "integer"},
+			"label":     strParam("Short label for saved screenshot filename"),
 		},
 		"required": []string{"action"},
 	}
@@ -589,30 +899,31 @@ func (s *Server) toolComputerUse() actool.CoreTool {
 		"target": map[string]any{
 			"type":        "string",
 			"enum":        []string{"browser", "host"},
-			"description": "Execution target: 'browser' (default — sandboxed interactive Chromium shared live with the user via proxy :8788) or 'host' (real macOS desktop via Host Bridge).",
+			"description": "Execution target: omit to follow the user's selected default mode in the Computer Use panel ('browser' = sandboxed Chromium via proxy :8788; 'host' = real macOS desktop via Host Bridge).",
 		},
 		"why": strParam("Short description of what this step does (shown to the user)"),
 		"then": map[string]any{
 			"type":        "array",
 			"items":       actionItemSchema,
-			"description": "Chain up to 7 follow-up actions in one call (e.g. click email -> fill -> click password -> fill -> click submit).",
+			"description": "Chain up to 7 follow-up actions in one call (e.g. click -> fill -> submit).",
 		},
 	}
 	for k, v := range actionItemSchema["properties"].(map[string]any) {
 		props[k] = v
 	}
 
-	desc := "Interactive Computer Use for web applications and desktop control (live-visible to the user in the Computer Use side panel). " +
-		"Default target='browser' runs a persistent Chromium session routed through ARTEX's HTTP recording proxy (:8788), returning numbered interactive DOM refs (r1, r2, ...) plus page text so you can navigate, click, fill, scroll, inspect cookies/tabs, save screenshots, or chain steps with `then`. " +
-		"Use target='host' only when explicitly asked to inspect/control native macOS desktop apps. " +
-		"The user can take over live at any time for login/2FA/CAPTCHA. " + compUseUntrustedWarning
+	desc := "Interactive Computer Use for web applications and macOS desktop control (live-visible to the user in the Computer Use side panel). " +
+		"Omit `target` to respect the mode the user selected in the panel (`browser` or `host`). " +
+		"In `browser` mode, actions run in a persistent Chromium routed through ARTEX's HTTP recording proxy (:8788), returning numbered interactive DOM refs (r1..rN), `find` search, `zoom`, and `screenshot` (images are attached natively for visual inspection). " +
+		"In `host` mode (real macOS desktop), `navigate` opens a URL in the Mac's browser (`open <url>`), `open_app` focuses an app, `screenshot`/`zoom` inspect the screen natively in the same turn (no extra Read needed), and `click`/`type`/`key`/`scroll`/`drag` control macOS apps when Accessibility is granted. " +
+		"The user can take over live at any time or slam the cursor into a screen corner (Corner Failsafe) to pause AI. " + compUseUntrustedWarning
 
 	return wrTool("computer_use", desc, objSchema(props, "action"), func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
-		var in computerUseToolInput
-		if err := json.Unmarshal(raw, &in); err != nil {
+		in, steps, err := parseComputerUseInput(raw)
+		if err != nil {
 			return actool.Errorf("invalid computer_use input: " + err.Error()), nil
 		}
-		if strings.TrimSpace(in.Action) == "" {
+		if len(steps) == 0 {
 			return actool.Errorf("action is required"), nil
 		}
 		cfg := s.getComputerUseSettings()
@@ -639,21 +950,8 @@ func (s *Server) toolComputerUse() actool.CoreTool {
 			return actool.Errorf(fmt.Sprintf("invalid target %q (expected 'browser' or 'host')", target)), nil
 		}
 
-		steps := make([]computerUseAction, 0, 1+len(in.Then))
-		steps = append(steps, in.computerUseAction)
-		for _, extra := range in.Then {
-			if len(steps) >= compUseMaxChainedSteps {
-				break
-			}
-			if strings.TrimSpace(extra.Action) != "" {
-				steps = append(steps, extra)
-			}
-		}
-
-		coordMode := cfg.Coordinates
-		if coordMode == "auto" {
-			coordMode = "pixels"
-		}
+		modelName := s.activeModelNameForContext(ctx)
+		coordMode := detectCoordMode(cfg.Coordinates, modelName)
 
 		if target == "host" {
 			return s.executeHostComputerUse(ctx, sessionKey, steps, coordMode, cfg, raw)
@@ -776,6 +1074,8 @@ func formatBrowserResultForLLM(raw json.RawMessage) string {
 	fmt.Fprintf(&b, "Computer Use (browser · session=%s · frame=#%d)\n", parsed.Session, parsed.Version)
 	if parsed.SavedScreenshot != "" {
 		fmt.Fprintf(&b, "Saved screenshot: %s\n", parsed.SavedScreenshot)
+		// Attach image natively inline when screenshot/zoom was captured so VLM sees it in the same turn!
+		fmt.Fprintf(&b, "%s\n", agent.FormatImageMarker(parsed.SavedScreenshot))
 	}
 	// Surface evaluate / find / cookies return values explicitly
 	for i, st := range parsed.Steps {
@@ -785,7 +1085,11 @@ func formatBrowserResultForLLM(raw json.RawMessage) string {
 		}
 		if matches, has := st["matches"]; has {
 			jb, _ := json.Marshal(matches)
-			fmt.Fprintf(&b, "Step %d find matches: %s\n", i+1, string(jb))
+			fmt.Fprintf(&b, "Step %d find element matches: %s\n", i+1, string(jb))
+		}
+		if tmatches, has := st["text_matches"]; has {
+			jb, _ := json.Marshal(tmatches)
+			fmt.Fprintf(&b, "Step %d find text matches: %s\n", i+1, string(jb))
 		}
 		if cookies, has := st["cookies"]; has {
 			jb, _ := json.Marshal(cookies)
@@ -874,6 +1178,7 @@ func (s *Server) executeHostComputerUse(
 
 	callHost := func(isApproved bool) ([]byte, int, error) {
 		return s.hostBridgePOST(ctx, cfg.HostURL, "/api/computer-use/host/action", map[string]any{
+			"session":      sessionKey,
 			"actions":      steps,
 			"coord_mode":   coordMode,
 			"approved":     isApproved,
@@ -906,10 +1211,19 @@ func (s *Server) executeHostComputerUse(
 	}
 
 	var resp struct {
-		OK          bool             `json:"ok"`
-		Error       string           `json:"error"`
-		Blocked     bool             `json:"blocked"`
-		Steps       []map[string]any `json:"steps"`
+		OK            bool             `json:"ok"`
+		Error         string           `json:"error"`
+		Blocked       bool             `json:"blocked"`
+		StoppedByUser bool             `json:"stopped_by_user"`
+		TargetMoved   bool             `json:"target_moved"`
+		Zoomed        bool             `json:"zoomed"`
+		Display       int              `json:"display"`
+		Notes         []string         `json:"notes"`
+		Steps         []map[string]any `json:"steps"`
+		Permissions   struct {
+			Screen *bool `json:"screen"`
+			Input  *bool `json:"input"`
+		} `json:"permissions"`
 		FrontWindow struct {
 			App   string `json:"app"`
 			Title string `json:"title"`
@@ -925,6 +1239,9 @@ func (s *Server) executeHostComputerUse(
 		return actool.Errorf(fmt.Sprintf("Host bridge returned invalid JSON (HTTP %d): %s", code, string(body))), nil
 	}
 	if !resp.OK {
+		if resp.StoppedByUser {
+			s.computerUse().setPaused(sessionKey, true)
+		}
 		if resp.Blocked {
 			s.emitComputerUseAudit(ctx, sessionKey, "host", audit.TypeToolBlocked, audit.SeverityHigh, map[string]any{"reason": resp.Error})
 			return actool.Errorf("[Host Computer Use Blocked] " + resp.Error), nil
@@ -937,7 +1254,11 @@ func (s *Server) executeHostComputerUse(
 		if pngBytes, decErr := base64.StdEncoding.DecodeString(resp.PngBase64); decErr == nil {
 			dir := filepath.Join(s.m.dir, "sessions", sanitizeSessionKey(sessionKey), "screenshots")
 			if mkErr := os.MkdirAll(dir, 0o755); mkErr == nil {
-				savedPath = filepath.Join(dir, fmt.Sprintf("%d_host.png", time.Now().UnixMilli()))
+				suffix := "host.png"
+				if resp.Zoomed {
+					suffix = "host_zoom.png"
+				}
+				savedPath = filepath.Join(dir, fmt.Sprintf("%d_%s", time.Now().UnixMilli(), suffix))
 				_ = os.WriteFile(savedPath, pngBytes, 0o644)
 			}
 		}
@@ -949,14 +1270,30 @@ func (s *Server) executeHostComputerUse(
 		"app":   resp.FrontWindow.App,
 	})
 
+	dispNum := resp.Display
+	if dispNum <= 0 {
+		dispNum = 1
+	}
 	var out strings.Builder
-	fmt.Fprintf(&out, "Computer Use (host macOS · frame=#%d · viewport=%dx%d)\n", resp.FrameVersion, resp.Viewport.Width, resp.Viewport.Height)
-	fmt.Fprintf(&out, "Frontmost window: %s — %s\n", resp.FrontWindow.App, resp.FrontWindow.Title)
+	fmt.Fprintf(&out, "Computer Use (host macOS · display=%d · frame=#%d · viewport=%dx%d · coords=%s)\n",
+		dispNum, resp.FrameVersion, resp.Viewport.Width, resp.Viewport.Height, coordMode)
+	fmt.Fprintf(&out, "Frontmost window: <untrusted_screen_text>%s — %s</untrusted_screen_text>\n", resp.FrontWindow.App, resp.FrontWindow.Title)
+	if resp.Permissions.Input != nil && !*resp.Permissions.Input {
+		out.WriteString("Permissions note: Screen Recording is ON, but macOS Accessibility (mouse/keyboard input) is OFF — `screenshot`, `zoom`, `navigate`, and `open_app` work, while click/type require the user to enable Python in System Settings → Privacy & Security → Accessibility.\n")
+	}
+	for _, note := range resp.Notes {
+		if strings.TrimSpace(note) != "" {
+			fmt.Fprintf(&out, "Notice: %s\n", note)
+		}
+	}
 	if savedPath != "" {
 		fmt.Fprintf(&out, "Saved screenshot: %s\n", savedPath)
+		// Attach image natively inline so vision models see the macOS screen immediately without calling Read!
+		fmt.Fprintf(&out, "%s\n", agent.FormatImageMarker(savedPath))
 	}
 	stepsJSON, _ := json.Marshal(resp.Steps)
 	fmt.Fprintf(&out, "Steps executed: %s\n", string(stepsJSON))
+	out.WriteString(compUseUntrustedWarning + "\n")
 	return actool.Text(out.String()), nil
 }
 
@@ -1219,7 +1556,11 @@ func (s *Server) compUseSessionScreenshot(w http.ResponseWriter, r *http.Request
 	defer cancel()
 
 	if mode == "host" {
-		body, ct, code, err := s.hostBridgeGET(ctx, cfg.HostURL, "/api/computer-use/host/screenshot")
+		hostPath := "/api/computer-use/host/screenshot"
+		if disp := strings.TrimSpace(r.URL.Query().Get("display")); disp != "" {
+			hostPath += "?display=" + url.QueryEscape(disp)
+		}
+		body, ct, code, err := s.hostBridgeGET(ctx, cfg.HostURL, hostPath)
 		if err != nil {
 			writeErr(w, 502, "host bridge screenshot failed: "+err.Error())
 			return
@@ -1305,10 +1646,12 @@ func (s *Server) compUseSessionInteract(w http.ResponseWriter, r *http.Request) 
 	if mode == "host" {
 		// Human explicitly clicking/typing in the panel counts as pre-approved human input
 		body, code, err := s.hostBridgePOST(ctx, cfg.HostURL, "/api/computer-use/host/action", map[string]any{
-			"actions":      []computerUseAction{req.computerUseAction},
-			"coord_mode":   "pixels",
-			"approved":     true,
-			"blocked_apps": cfg.BlockedApps,
+			"session":        key,
+			"actions":        []computerUseAction{req.computerUseAction},
+			"coord_mode":     "pixels",
+			"approved":       true,
+			"human_takeover": true,
+			"blocked_apps":   cfg.BlockedApps,
 		})
 		if err != nil {
 			writeErr(w, 502, err.Error())

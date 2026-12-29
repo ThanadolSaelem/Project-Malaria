@@ -3120,10 +3120,12 @@ export const api = {
     sessionKey: string,
     mode?: "browser" | "host",
     fresh = false,
+    display?: number,
   ): Promise<Blob | null> => {
     const sp = new URLSearchParams();
     if (mode) sp.set("mode", mode);
     if (fresh) sp.set("fresh", "1");
+    if (display && display > 0) sp.set("display", String(display));
     const q = sp.toString();
     const token = getToken();
     const r = await fetch(

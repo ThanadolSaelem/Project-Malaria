@@ -358,7 +358,7 @@ func transformOpenAIMultimodal(payload map[string]any, rawMsgs []any, origBody [
 		wireParts := make([]any, 0, len(pendingToolImages)+1)
 		logParts := make([]any, 0, len(pendingToolImages)+1)
 
-		intro := fmt.Sprintf("[Native multimodal image(s) loaded via Read tool: %s — inspect visually now]", strings.Join(pendingToolNotes, ", "))
+		intro := fmt.Sprintf("[Native multimodal image(s) attached from tool output: %s — inspect visually now]", strings.Join(pendingToolNotes, ", "))
 		if mergeWithUser != nil {
 			existingText, _ := mergeWithUser["content"].(string)
 			combined := intro

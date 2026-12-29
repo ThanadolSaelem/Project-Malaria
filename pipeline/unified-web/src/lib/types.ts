@@ -2168,6 +2168,8 @@ export interface ComputerUseStatus {
     reason?: string;
     permissions?: { screen: boolean | null; input: boolean | null };
     display?: { width: number; height: number };
+    displays?: Array<{ index: number; id: number; main: boolean; x: number; y: number; width: number; height: number }>;
+    active_display?: number;
     front_window?: { app: string; title: string };
     idle_seconds?: number | null;
   };
@@ -2189,6 +2191,9 @@ export interface ComputerUseSessionState {
   title?: string;
   viewport?: { width: number; height: number };
   display?: { width: number; height: number };
+  displays?: Array<{ index: number; id: number; main: boolean; x: number; y: number; width: number; height: number }>;
+  active_display?: number;
+  permissions?: { screen: boolean | null; input: boolean | null };
   front_window?: { app: string; title: string };
   tabs?: ComputerUseTab[];
   version?: number;

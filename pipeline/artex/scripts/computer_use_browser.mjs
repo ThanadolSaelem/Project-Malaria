@@ -429,9 +429,24 @@ async function runSingleAction(sess, page, act, coordMode) {
         await page.goForward({ waitUntil: "domcontentloaded" }).catch(() => {});
       } else if (target === "reload") {
         await page.reload({ waitUntil: "domcontentloaded" });
+      } else if (/^file:\/\//i.test(target) || /^workspace:\/\//i.test(target)) {
+        // Safe local workspace HTML/artifact preview (strictly confined to /app/data/sessions/<key> or /workspace)
+        const rawPath = target.replace(/^workspace:\/\//i, "/workspace/").replace(/^file:\/\//i, "");
+        const resolved = path.resolve(rawPath);
+        const allowedRoots = [
+          path.resolve(DATA_DIR, "sessions", sess.key),
+          path.resolve("/workspace"),
+        ];
+        if (!allowedRoots.some((root) => resolved === root || resolved.startsWith(root + path.sep))) {
+          throw new Error(`local file access outside workspace/session directory is blocked: "${target}"`);
+        }
+        if (!fs.existsSync(resolved)) {
+          throw new Error(`workspace file not found: "${resolved}"`);
+        }
+        await page.goto("file://" + resolved, { waitUntil: "domcontentloaded" });
       } else {
         if (!/^https?:\/\//i.test(target)) {
-          throw new Error(`only http:// and https:// URLs are allowed (got "${target}")`);
+          throw new Error(`only http://, https://, or workspace:// URLs are allowed (got "${target}")`);
         }
         await page.goto(target, { waitUntil: "domcontentloaded" });
         await page.waitForLoadState("networkidle", { timeout: 3500 }).catch(() => {});
@@ -444,6 +459,24 @@ async function runSingleAction(sess, page, act, coordMode) {
       const { savedPath } = await captureFrame(sess, page, { saveToDisk: true, label: act.label || "capture" });
       return { ok: true, op, saved_path: savedPath };
     }
+    case "zoom": {
+      const region = act.region;
+      if (!Array.isArray(region) || region.length !== 4) {
+        throw new Error("zoom requires region: [left, top, right, bottom]");
+      }
+      const p1 = mapCoords(region[0], region[1], coordMode);
+      const p2 = mapCoords(region[2], region[3], coordMode);
+      const x = Math.min(p1.x, p2.x);
+      const y = Math.min(p1.y, p2.y);
+      const width = Math.max(48, Math.min(VIEWPORT.width - x, Math.abs(p2.x - p1.x)));
+      const height = Math.max(48, Math.min(VIEWPORT.height - y, Math.abs(p2.y - p1.y)));
+      const buf = await page.screenshot({ type: "png", clip: { x, y, width, height }, timeout: 8000 });
+      const dir = path.join(DATA_DIR, "sessions", sess.key, "screenshots");
+      fs.mkdirSync(dir, { recursive: true });
+      const savedPath = path.join(dir, `${Date.now()}_zoom.png`);
+      fs.writeFileSync(savedPath, buf);
+      return { ok: true, op, region: { x, y, width, height }, saved_path: savedPath, zoomed: true };
+    }
     case "find": {
       const q = String(act.query || "").trim().toLowerCase();
       if (!q) throw new Error("query is required for find");
@@ -451,17 +484,34 @@ async function runSingleAction(sess, page, act, coordMode) {
       const matches = snap.elements.filter((e) =>
         `${e.ref} ${e.role} ${e.label} ${e.name} ${e.href} ${e.value}`.toLowerCase().includes(q),
       );
-      return { ok: true, op, query: act.query, matches: matches.slice(0, 30), total: matches.length };
+      const textLines = String(snap.text || "")
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line && line.toLowerCase().includes(q))
+        .slice(0, 15);
+      return {
+        ok: true,
+        op,
+        query: act.query,
+        matches: matches.slice(0, 30),
+        text_matches: textLines,
+        total: matches.length,
+      };
     }
     case "click":
     case "double_click":
-    case "right_click": {
-      const button = op === "right_click" ? "right" : "left";
-      const clickCount = op === "double_click" ? 2 : 1;
+    case "triple_click":
+    case "right_click":
+    case "middle_click": {
+      const button = op === "right_click" ? "right" : op === "middle_click" ? "middle" : "left";
+      const clickCount = op === "triple_click" ? 3 : op === "double_click" ? 2 : 1;
+      const modifiers = Array.isArray(act.modifiers)
+        ? act.modifiers.map((m) => normalizeKey(m)).filter((m) => ["Alt", "Control", "Meta", "Shift"].includes(m))
+        : undefined;
       if (act.ref) {
         const loc = refLocator(page, act.ref);
         await loc.scrollIntoViewIfNeeded().catch(() => {});
-        await loc.click({ button, clickCount, timeout: 8000 });
+        await loc.click({ button, clickCount, modifiers, timeout: 8000 });
       } else if (act.x !== undefined && act.y !== undefined) {
         const pt = mapCoords(act.x, act.y, coordMode);
         await page.mouse.click(pt.x, pt.y, { button, clickCount });
@@ -718,16 +768,24 @@ async function handleRpc(req) {
       stepResults.push(res);
     }
     const page = activePage(sess);
-    const saveDisk = Boolean(params.save_screenshot) || steps.some((a) => String(a.action).toLowerCase() === "screenshot");
-    const frame = await captureFrame(sess, page, { saveToDisk: saveDisk, label: params.label || "step" });
+    const zoomStep = stepResults.find((s) => s.zoomed && s.saved_path);
+    const saveDisk =
+      Boolean(params.save_screenshot) ||
+      steps.some((a) => {
+        const op = String(a.action).toLowerCase();
+        return op === "screenshot" || op === "zoom";
+      });
+    const frame = await captureFrame(sess, page, { saveToDisk: saveDisk && !zoomStep, label: params.label || "step" });
+    const onlyFind = steps.length === 1 && String(steps[0].action || "").toLowerCase() === "find";
     const needFull = Boolean(params.full_page);
     const refFilter = typeof params.ref_filter === "string" ? params.ref_filter : "";
-    const snap = params.skip_snapshot ? null : await collectSnapshot(sess, page, { fullPage: needFull, refFilter });
+    const snap = params.skip_snapshot || onlyFind ? null : await collectSnapshot(sess, page, { fullPage: needFull, refFilter });
     return {
       ok: true,
       session: sess.key,
       steps: stepResults,
-      saved_screenshot: frame.savedPath || stepResults.find((s) => s.saved_path)?.saved_path || "",
+      saved_screenshot: zoomStep?.saved_path || stepResults.find((s) => s.saved_path)?.saved_path || frame.savedPath || "",
+      zoomed: Boolean(zoomStep),
       version: sess.version,
       snapshot: snap,
     };

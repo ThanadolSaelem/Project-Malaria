@@ -17,6 +17,12 @@ func TestValidateBrowserURL(t *testing.T) {
 	if err := validateBrowserURL("back", cfg); err != nil {
 		t.Fatalf("expected back navigation keyword to pass, got %v", err)
 	}
+	if err := validateBrowserURL("workspace://report.html", cfg); err != nil {
+		t.Fatalf("expected safe workspace:// URL to pass, got %v", err)
+	}
+	if err := validateBrowserURL("workspace://../../etc/passwd", cfg); err == nil {
+		t.Fatal("expected workspace:// path traversal to be blocked")
+	}
 	if err := validateBrowserURL("file:///etc/passwd", cfg); err == nil {
 		t.Fatal("expected file:// URL to be blocked")
 	}
@@ -90,6 +96,67 @@ func TestClassifyBrowserRiskPolicies(t *testing.T) {
 	}
 }
 
+func TestParseComputerUseInputDialectsAndAliases(t *testing.T) {
+	// Qwen-VL / Claude / UI-TARS dialects: left_click + start_box + chained actions + hotkey + scroll_down
+	raw := json.RawMessage(`{
+		"action": "left_click",
+		"start_box": [100, 200, 300, 400],
+		"actions": [
+			{"action": "type_text", "text": "cat", "submit": true},
+			{"action": "hotkey", "shortcut": "cmd+l"},
+			{"action": "scroll_down", "amount": 5},
+			{"action": "open_url", "url": "https://www.youtube.com/"},
+			{"action": "launch_app", "app": "Safari"}
+		]
+	}`)
+	_, steps, err := parseComputerUseInput(raw)
+	if err != nil {
+		t.Fatalf("parseComputerUseInput failed: %v", err)
+	}
+	if len(steps) != 6 {
+		t.Fatalf("expected 6 steps, got %d", len(steps))
+	}
+	if steps[0].Action != "click" || steps[0].X == nil || steps[0].Y == nil || *steps[0].X != 200 || *steps[0].Y != 300 {
+		t.Fatalf("expected midpoint click @(200,300), got %+v", steps[0])
+	}
+	if steps[1].Action != "type" || steps[1].Text != "cat" || !steps[1].Submit {
+		t.Fatalf("expected type_text -> type, got %+v", steps[1])
+	}
+	if steps[2].Action != "key" || steps[2].Keys != "cmd+l" {
+		t.Fatalf("expected hotkey -> key cmd+l, got %+v", steps[2])
+	}
+	if steps[3].Action != "scroll" || steps[3].Direction != "down" || steps[3].Amount != 5 {
+		t.Fatalf("expected scroll_down -> scroll down 5, got %+v", steps[3])
+	}
+	if steps[4].Action != "navigate" || steps[4].URL != "https://www.youtube.com/" {
+		t.Fatalf("expected open_url -> navigate, got %+v", steps[4])
+	}
+	if steps[5].Action != "open_app" || steps[5].Name != "Safari" {
+		t.Fatalf("expected launch_app -> open_app Safari, got %+v", steps[5])
+	}
+}
+
+func TestDetectCoordMode(t *testing.T) {
+	if got := detectCoordMode("auto", "Qwen3-VL-32B-Instruct"); got != "grid" {
+		t.Fatalf("expected grid for Qwen3-VL, got %q", got)
+	}
+	if got := detectCoordMode("auto", "google/gemini-2.5-pro"); got != "grid" {
+		t.Fatalf("expected grid for Gemini, got %q", got)
+	}
+	if got := detectCoordMode("auto", "gemma-4-27b-it"); got != "grid" {
+		t.Fatalf("expected grid for Gemma 4, got %q", got)
+	}
+	if got := detectCoordMode("auto", "claude-sonnet-4-5"); got != "pixels" {
+		t.Fatalf("expected pixels for Claude, got %q", got)
+	}
+	if got := detectCoordMode("pixels", "Qwen3-VL-32B"); got != "pixels" {
+		t.Fatalf("expected explicit pixels override, got %q", got)
+	}
+	if got := detectCoordMode("grid", "claude-sonnet-4-5"); got != "grid" {
+		t.Fatalf("expected explicit grid override, got %q", got)
+	}
+}
+
 func TestFormatBrowserResultForLLM(t *testing.T) {
 	payload, _ := json.Marshal(map[string]any{
 		"ok":               true,
@@ -109,7 +176,14 @@ func TestFormatBrowserResultForLLM(t *testing.T) {
 		},
 	})
 	out := formatBrowserResultForLLM(payload)
-	for _, want := range []string{"[r1] input[password]", "[sensitive]", "<untrusted_page_content>", "Sign in to continue", "Saved screenshot:"} {
+	for _, want := range []string{
+		"[r1] input[password]",
+		"[sensitive]",
+		"<untrusted_page_content>",
+		"Sign in to continue",
+		"Saved screenshot:",
+		"[[ARTEX_IMAGE:/app/data/sessions/conv-9/screenshots/1.png]]",
+	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("formatted LLM output missing %q:\n%s", want, out)
 		}

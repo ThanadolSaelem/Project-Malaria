@@ -3209,7 +3209,12 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
 
         if path == "/api/computer-use/host/screenshot":
             try:
-                png, _, _ = computer_use_host.capture_screenshot(max_width=1280)
+                disp = 1
+                try:
+                    disp = max(1, int((qs.get("display") or ["1"])[0]))
+                except Exception:
+                    disp = 1
+                png, _, _ = computer_use_host.capture_screenshot(max_width=1280, display_index=disp)
                 self.send_response(200)
                 self.send_header("Content-Type", "image/png")
                 self.send_header("Cache-Control", "no-store")
