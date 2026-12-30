@@ -29,6 +29,7 @@ pub struct GatewayState {
     pub rewrite_hdi: Option<String>,
     pub config: RwLock<GatewayConfig>,
     pub client: reqwest::Client,
+    pub local_client: reqwest::Client,
     pub probe_client: reqwest::Client,
     slots: RwLock<HashMap<String, InternalSlotStatus>>,
     pub total_requests: AtomicU64,
@@ -45,15 +46,31 @@ impl GatewayState {
     ) -> Arc<Self> {
         let timeout_secs = initial_cfg.timeout_secs;
         let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
+            .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(timeout_secs))
-            .pool_max_idle_per_host(16)
+            .tcp_keepalive(Some(Duration::from_secs(15)))
+            .pool_idle_timeout(Some(Duration::from_secs(30)))
+            .pool_max_idle_per_host(8)
             .build()
             .expect("failed to build HTTP client");
 
+        // Dedicated fresh-TCP client for local llama-server (cpp-httplib HTTP/1.1):
+        // pool_max_idle_per_host(0) eliminates stale keep-alive socket errors after idle gaps,
+        // and connect_timeout(15s) survives transient Docker Desktop host.docker.internal stalls.
+        let local_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(timeout_secs))
+            .tcp_keepalive(Some(Duration::from_secs(15)))
+            .pool_max_idle_per_host(0)
+            .http1_only()
+            .build()
+            .expect("failed to build local HTTP client");
+
         let probe_client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_millis(800))
-            .timeout(Duration::from_millis(1500))
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(3))
+            .pool_max_idle_per_host(0)
+            .http1_only()
             .build()
             .expect("failed to build probe client");
 
@@ -62,6 +79,7 @@ impl GatewayState {
             rewrite_hdi,
             config: RwLock::new(initial_cfg),
             client,
+            local_client,
             probe_client,
             slots: RwLock::new(HashMap::new()),
             total_requests: AtomicU64::new(0),

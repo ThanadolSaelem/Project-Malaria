@@ -155,17 +155,8 @@ async fn proxy_openai_endpoint(
             prepare_upstream_body(&body, &route.upstream_model, route.is_local_llama);
 
         let target_url = format!("{}/{}", route.api_base.trim_end_matches('/'), endpoint_suffix);
-        let mut req = state
-            .client
-            .post(&target_url)
-            .header(header::CONTENT_TYPE, "application/json")
-            .json(&upstream_body);
 
-        if !route.api_key.is_empty() {
-            req = req.header(header::AUTHORIZATION, format!("Bearer {}", route.api_key));
-        }
-
-        match req.send().await {
+        match send_upstream_with_retry(&state, route, &target_url, &upstream_body).await {
             Ok(resp) => {
                 let status = resp.status();
                 // Retry next fallback on upstream 5xx / 429
@@ -224,8 +215,9 @@ async fn proxy_openai_endpoint(
                 if route.is_local_llama {
                     state.mark_dead(&route.server_origin).await;
                 }
-                last_err = format!("{} ({}): {e}", route.alias, route.api_base);
-                tracing::warn!(alias = %route.alias, error = %e, "upstream request failed");
+                let detail = format_reqwest_err(&e);
+                last_err = format!("{} ({}): {detail}", route.alias, route.api_base);
+                tracing::warn!(alias = %route.alias, error = %detail, "upstream request failed");
             }
         }
     }
@@ -240,6 +232,63 @@ async fn proxy_openai_endpoint(
         })),
     )
         .into_response()
+}
+
+fn format_reqwest_err(e: &reqwest::Error) -> String {
+    use std::error::Error;
+    let mut parts = vec![e.to_string()];
+    let mut src = e.source();
+    while let Some(cause) = src {
+        let s = cause.to_string();
+        if !parts.last().map(|p| p.contains(&s)).unwrap_or(false) {
+            parts.push(s);
+        }
+        src = cause.source();
+    }
+    parts.join(": ")
+}
+
+async fn send_upstream_with_retry(
+    state: &GatewayState,
+    route: &config::ModelRoute,
+    target_url: &str,
+    upstream_body: &Value,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let max_attempts: usize = if route.is_local_llama { 2 } else { 1 };
+    let http_client = if route.is_local_llama {
+        &state.local_client
+    } else {
+        &state.client
+    };
+    let mut last_err = None;
+    for attempt in 1..=max_attempts {
+        let mut req = http_client
+            .post(target_url)
+            .header(header::CONTENT_TYPE, "application/json")
+            .json(upstream_body);
+        if route.is_local_llama {
+            req = req.header(header::CONNECTION, "close");
+        }
+        if !route.api_key.is_empty() {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {}", route.api_key));
+        }
+        match req.send().await {
+            Ok(resp) => return Ok(resp),
+            Err(e) => {
+                if attempt < max_attempts {
+                    tracing::warn!(
+                        alias = %route.alias,
+                        attempt,
+                        error = %format_reqwest_err(&e),
+                        "transient local upstream error; retrying with fresh TCP connection"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.expect("at least one attempt"))
 }
 
 async fn chat_completions(
