@@ -1955,7 +1955,7 @@ def create_slot(payload: dict[str, Any]) -> dict[str, Any]:
             "context_shift": bool((payload or {}).get("context_shift", False)),
             "flash_attn": bool((payload or {}).get("flash_attn", True)),
             "sandbox": bool((payload or {}).get("sandbox", False)),
-            "n_predict": int((payload or {}).get("n_predict") or (-1 if is_inkling_new else 4096)),
+            "n_predict": int((payload or {}).get("n_predict") or (-1 if is_inkling_new else 8192)),
             "extra_args": str((payload or {}).get("extra_args") or "").strip(),
             "presets": {},
             **(

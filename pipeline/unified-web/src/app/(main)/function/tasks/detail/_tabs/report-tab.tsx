@@ -317,6 +317,24 @@ export function ReportTab({ taskId }: { taskId: string }) {
   }, []);
   const [extraNotes, setExtraNotes] = React.useState<string>("");
   const [assessmentMode, setAssessmentMode] = React.useState<"auto" | "attacker_infra" | "webapp" | "own_asset">("auto");
+  const [thinkingMode, setThinkingMode] = React.useState<"low" | "model_default" | "off">(() => {
+    if (typeof window === "undefined") return "low";
+    try {
+      const saved = window.localStorage.getItem("malaria.reportStudio.thinkingMode");
+      if (saved === "low" || saved === "model_default" || saved === "off") return saved;
+    } catch {
+      /* ignore storage errors */
+    }
+    return "low";
+  });
+  const handleThinkingModeChange = React.useCallback((v: "low" | "model_default" | "off") => {
+    setThinkingMode(v);
+    try {
+      window.localStorage.setItem("malaria.reportStudio.thinkingMode", v);
+    } catch {
+      /* ignore storage errors */
+    }
+  }, []);
   const [activeJob, setActiveJob] = React.useState<ReportJobState | null>(null);
 
   const [generatedReports, setGeneratedReports] = React.useState<GeneratedReportMeta[]>([]);
@@ -634,6 +652,7 @@ export function ReportTab({ taskId }: { taskId: string }) {
           model: modelAlias,
           extra_notes: extraNotes.trim(),
           assessment_mode: assessmentMode === "auto" ? "" : assessmentMode,
+          thinking_mode: thinkingMode,
           wait: false,
         },
       });
@@ -1058,6 +1077,20 @@ export function ReportTab({ taskId }: { taskId: string }) {
                 <SelectItem value="attacker_infra">Attacker Infra / C2 (เครื่องภายนอก)</SelectItem>
                 <SelectItem value="webapp">WebApp Pentest / VA</SelectItem>
                 <SelectItem value="own_asset">Own Asset / Host (ระบบองค์กร)</SelectItem>
+              </SelectContent>
+            </Select>
+            <Select
+              value={thinkingMode}
+              onValueChange={(v) => handleThinkingModeChange(v as "low" | "model_default" | "off")}
+              disabled={isGenerating}
+            >
+              <SelectTrigger className="w-48 text-xs" title="โหมดการคิด (Reasoning) ตอนเขียนรายงาน">
+                <SelectValue placeholder="Reasoning Mode" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="low">Reasoning: Low (สมดุล·แนะนำ)</SelectItem>
+                <SelectItem value="model_default">ตามค่าโมเดล (Model Default)</SelectItem>
+                <SelectItem value="off">ปิด Thinking (เร็วที่สุด)</SelectItem>
               </SelectContent>
             </Select>
             <Input

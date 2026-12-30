@@ -4786,8 +4786,25 @@ def _resolve_report_endpoints(model: str) -> list[dict[str, Any]]:
     return endpoints
 
 
-def _call_litellm_json(model: str, system_prompt: str, user_prompt: str, max_tokens: int = 4096, timeout: int = 150) -> str:
+def _normalize_thinking_mode(mode: Any) -> str:
+    m = str(mode or "").strip().lower()
+    if m in ("off", "none", "disabled", "false"):
+        return "off"
+    if m in ("model_default", "default", "auto", "on", "medium", "high"):
+        return "model_default"
+    return "low"
+
+
+def _call_litellm_json(
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    max_tokens: int = 4096,
+    timeout: int = 150,
+    thinking_mode: str = "low",
+) -> str:
     chosen_model = (model or "").strip()
+    eff_thinking = _normalize_thinking_mode(thinking_mode)
     endpoints = _resolve_report_endpoints(chosen_model)
     if not endpoints:
         raise RuntimeError(f"ไม่พบปลายทางที่พร้อมใช้งานสำหรับโมเดล '{chosen_model or 'default'}'")
@@ -4799,11 +4816,20 @@ def _call_litellm_json(model: str, system_prompt: str, user_prompt: str, max_tok
         key = ep["key"]
         target_m = ep["model"]
         fmt = ep.get("format") or "openai"
-        disable_think = bool(ep.get("disable_think", True))
         skip_ssl = bool(ep.get("skip_ssl", False))
         lower_t = target_m.lower()
-        is_reasoning = any(k in lower_t for k in ("inkling", "deepseek", "r1", "qwq", "dark-frost"))
-        effective_max_tokens = max(max_tokens, 8192) if is_reasoning else max_tokens
+        is_reasoning = any(k in lower_t for k in ("inkling", "deepseek", "r1", "qwq", "dark-frost", "bonsai", "qwen3"))
+        # When reasoning is enabled ("low" or "model_default"), reserve ample completion budget
+        # and timeout so brief <think> reasoning + full structured JSON never truncate.
+        if eff_thinking == "off":
+            effective_max_tokens = max(max_tokens, 6144) if is_reasoning else max_tokens
+            effective_timeout = timeout
+        elif eff_thinking == "model_default":
+            effective_max_tokens = max(max_tokens, 8192)
+            effective_timeout = max(timeout, 240)
+        else:
+            effective_max_tokens = max(max_tokens, 8192)
+            effective_timeout = max(timeout, 210)
         ssl_ctx = ssl._create_unverified_context() if (skip_ssl and url.lower().startswith("https://")) else None
 
         strip_think_kwargs = False
@@ -4831,14 +4857,23 @@ def _call_litellm_json(model: str, system_prompt: str, user_prompt: str, max_tok
                     "temperature": 0.2,
                     "max_tokens": effective_max_tokens,
                 }
-                if disable_think and not strip_think_kwargs:
-                    # Include reasoning_effort="off" alongside enable_thinking=False so models
-                    # launched with default --chat-template-kwargs '{"reasoning_effort":"low"}'
-                    # (e.g. Dark-Frost-35B) do not raise a Jinja conflicting-thinking 500 error.
-                    payload["chat_template_kwargs"] = {
-                        "enable_thinking": False,
-                        "reasoning_effort": "off",
-                    }
+                if not strip_think_kwargs:
+                    if eff_thinking == "off":
+                        # Include reasoning_effort="off" alongside enable_thinking=False so models
+                        # launched with default --chat-template-kwargs '{"reasoning_effort":"low"}'
+                        # (e.g. Dark-Frost-35B) do not raise a Jinja conflicting-thinking 500 error.
+                        payload["chat_template_kwargs"] = {
+                            "enable_thinking": False,
+                            "reasoning_effort": "off",
+                        }
+                    elif eff_thinking == "low":
+                        # Concise, high-accuracy reasoning without runaway token burn.
+                        payload["chat_template_kwargs"] = {
+                            "enable_thinking": True,
+                            "reasoning_effort": "low",
+                        }
+                    # eff_thinking == "model_default" -> omit chat_template_kwargs so the
+                    # server / Model Studio configured reasoning setting applies natively.
                 headers = {"Content-Type": "application/json"}
                 if key:
                     headers["Authorization"] = f"Bearer {key}"
@@ -4850,7 +4885,7 @@ def _call_litellm_json(model: str, system_prompt: str, user_prompt: str, max_tok
                     headers=headers,
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
+                with urllib.request.urlopen(req, timeout=effective_timeout, context=ssl_ctx) as resp:
                     data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 if fmt == "anthropic":
                     blocks = data.get("content") or []
@@ -6463,6 +6498,7 @@ def _plan_holistic_report(
     dossier: dict[str, Any],
     dossier_prompt: str,
     custom_title: str,
+    thinking_mode: str = "low",
 ) -> dict[str, Any]:
     """Stage 1 (1 fast LLM call): Synthesize evidence into a cohesive report title, dynamic subsections
     tailored to the actual task evidence, cross-section fact sheet, and Attack Path diagram spec."""
@@ -6513,7 +6549,7 @@ def _plan_holistic_report(
         + f"\n=== TASK DOSSIER ===\n{dossier_prompt[:52000]}\n\nส่ง JSON โครงร่างหลักเดี๋ยวนี้:"
     )
     try:
-        raw = _call_litellm_json(model=model, system_prompt=sys_p, user_prompt=usr_p, max_tokens=2600, timeout=120)
+        raw = _call_litellm_json(model=model, system_prompt=sys_p, user_prompt=usr_p, max_tokens=2600, timeout=120, thinking_mode=thinking_mode)
         return _extract_any_json_obj(raw)
     except Exception:
         return {}
@@ -6858,6 +6894,7 @@ def _run_report_job(
     custom_title: str,
     redact_mode: str = "partial",
     assessment_mode: str = "auto",
+    thinking_mode: str = "low",
 ) -> dict[str, Any]:
     class _JobCancelled(Exception):
         pass
@@ -6944,6 +6981,7 @@ def _run_report_job(
             stage="Stage 1/2: กำลังวิเคราะห์ภาพรวม ออกแบบหัวข้อย่อย และสร้างแผนผังเส้นทางการโจมตี (Holistic Planning)...",
         )
 
+        eff_thinking_mode = _normalize_thinking_mode(thinking_mode)
         plan = _plan_holistic_report(
             model=model,
             bp=bp,
@@ -6951,6 +6989,7 @@ def _run_report_job(
             dossier=dossier,
             dossier_prompt=dossier_prompt,
             custom_title=custom_title,
+            thinking_mode=eff_thinking_mode,
         )
         _check_cancelled()
 
@@ -7030,7 +7069,7 @@ def _run_report_job(
                             + 'ตอบเป็น JSON `{"blocks": [ ... ]}` ทันที:'
                         )
                         try:
-                            raw_h = _call_litellm_json(model=model, system_prompt=sys_prompt, user_prompt=half_p, max_tokens=8192)
+                            raw_h = _call_litellm_json(model=model, system_prompt=sys_prompt, user_prompt=half_p, max_tokens=8192, thinking_mode=eff_thinking_mode)
                             _check_cancelled()
                             h_blocks = _normalize_blocks(_extract_json_blocks(raw_h), sec_title)
                             if not is_first_half and h_blocks and h_blocks[0].get("type") == "heading":
@@ -7058,7 +7097,7 @@ def _run_report_job(
                     )
                     budget = 8192 if (len(req_subs) >= 3 or req_cards >= 2) else 4096
                     try:
-                        raw_resp = _call_litellm_json(model=model, system_prompt=sys_prompt, user_prompt=usr_prompt, max_tokens=budget)
+                        raw_resp = _call_litellm_json(model=model, system_prompt=sys_prompt, user_prompt=usr_prompt, max_tokens=budget, thinking_mode=eff_thinking_mode)
                         _check_cancelled()
                         sec_blocks = _normalize_blocks(_extract_json_blocks(raw_resp), sec_title)
                         if sec_blocks:
@@ -7091,7 +7130,7 @@ def _run_report_job(
                         + 'ส่ง JSON `{"blocks": [...]}` ฉบับสมบูรณ์ของหัวข้อนี้ใหม่ทั้งหมด:'
                     )
                     try:
-                        raw_rep = _call_litellm_json(model=model, system_prompt=sys_prompt, user_prompt=repair_p, max_tokens=budget)
+                        raw_rep = _call_litellm_json(model=model, system_prompt=sys_prompt, user_prompt=repair_p, max_tokens=budget, thinking_mode=eff_thinking_mode)
                         rep_blocks = _normalize_blocks(_extract_json_blocks(raw_rep), sec_title)
                         if rep_blocks:
                             sec_blocks = rep_blocks
@@ -7134,7 +7173,7 @@ def _run_report_job(
                 )
                 by_sec_id: dict[str, list[dict[str, Any]]] = {}
                 try:
-                    raw_b = _call_litellm_json(model=model, system_prompt=sys_prompt, user_prompt=batch_prompt, max_tokens=6144)
+                    raw_b = _call_litellm_json(model=model, system_prompt=sys_prompt, user_prompt=batch_prompt, max_tokens=6144, thinking_mode=eff_thinking_mode)
                     _check_cancelled()
                     parsed_b = _extract_any_json_obj(raw_b)
                     if isinstance(parsed_b.get("sections"), list):
@@ -7192,7 +7231,7 @@ def _run_report_job(
                             + 'ส่ง JSON `{"blocks": [...]}` ของหัวข้อนี้ทันที:'
                         )
                         try:
-                            raw_one = _call_litellm_json(model=model, system_prompt=sys_prompt, user_prompt=single_p, max_tokens=4096)
+                            raw_one = _call_litellm_json(model=model, system_prompt=sys_prompt, user_prompt=single_p, max_tokens=4096, thinking_mode=eff_thinking_mode)
                             rep_s = _normalize_blocks(_extract_json_blocks(raw_one), s_title)
                             if rep_s:
                                 s_blocks = rep_s
@@ -7518,6 +7557,7 @@ def generate_report(body: dict[str, Any]) -> dict[str, Any]:
     assessment_mode = str(body.get("assessment_mode") or "auto").strip().lower()
     if assessment_mode not in ("auto", "attacker_infra", "webapp", "own_asset"):
         assessment_mode = "auto"
+    thinking_mode = _normalize_thinking_mode(body.get("thinking_mode"))
     wait = bool(body.get("wait", False))
     force = bool(body.get("force", False))
 
@@ -7537,6 +7577,7 @@ def generate_report(body: dict[str, Any]) -> dict[str, Any]:
             "template_id": template_id,
             "model": model,
             "assessment_mode": assessment_mode,
+            "thinking_mode": thinking_mode,
             "status": "queued",
             "stage": "เริ่มต้นเตรียมสร้างรายงานเบื้องหลังบน Backend...",
             "completed_sections": 0,
@@ -7557,11 +7598,12 @@ def generate_report(body: dict[str, Any]) -> dict[str, Any]:
             custom_title,
             redact_mode=redact_mode,
             assessment_mode=assessment_mode,
+            thinking_mode=thinking_mode,
         )
 
     t = threading.Thread(
         target=_run_report_job,
-        args=(job_id, task_id, template_id, model, workspace_path, extra_notes, custom_title, redact_mode, assessment_mode),
+        args=(job_id, task_id, template_id, model, workspace_path, extra_notes, custom_title, redact_mode, assessment_mode, thinking_mode),
         daemon=True,
     )
     t.start()
