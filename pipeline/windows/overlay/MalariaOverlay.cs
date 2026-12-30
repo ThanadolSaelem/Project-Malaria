@@ -157,6 +157,7 @@ namespace MalariaOverlayWin
         public static readonly SolidColorBrush SubtleFill = Freeze(new SolidColorBrush(Color.FromArgb(22, 255, 255, 255)));
         public static readonly SolidColorBrush UserBubbleFill = Freeze(new SolidColorBrush(Color.FromArgb(36, 255, 255, 255)));
         public static readonly SolidColorBrush SubtleHover = Freeze(new SolidColorBrush(Color.FromArgb(38, 255, 255, 255)));
+        public static readonly SolidColorBrush HoverHighlight = Freeze(new SolidColorBrush(Color.FromArgb(98, 255, 255, 255)));
         public static readonly SolidColorBrush Hairline = Freeze(new SolidColorBrush(Color.FromArgb(44, 255, 255, 255)));
         public static readonly SolidColorBrush DividerBrush = Freeze(new SolidColorBrush(Color.FromArgb(52, 255, 255, 255)));
 
@@ -522,6 +523,7 @@ namespace MalariaOverlayWin
             FrameworkElementFactory bd = new FrameworkElementFactory(typeof(Border));
             bd.Name = "bd";
             bd.SetValue(Border.CornerRadiusProperty, radius);
+            bd.SetValue(UIElement.RenderTransformOriginProperty, new Point(0.5, 0.5));
             bd.SetBinding(Border.BackgroundProperty, new System.Windows.Data.Binding("Background") { RelativeSource = System.Windows.Data.RelativeSource.TemplatedParent });
             bd.SetBinding(Border.BorderBrushProperty, new System.Windows.Data.Binding("BorderBrush") { RelativeSource = System.Windows.Data.RelativeSource.TemplatedParent });
             bd.SetBinding(Border.BorderThicknessProperty, new System.Windows.Data.Binding("BorderThickness") { RelativeSource = System.Windows.Data.RelativeSource.TemplatedParent });
@@ -534,11 +536,14 @@ namespace MalariaOverlayWin
             tpl.VisualTree = bd;
 
             Trigger hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-            hover.Setters.Add(new Setter(UIElement.OpacityProperty, 0.88));
+            hover.Setters.Add(new Setter(UIElement.RenderTransformProperty, new ScaleTransform(1.05, 1.05), "bd"));
+            hover.Setters.Add(new Setter(Border.BorderBrushProperty, Palette.HoverHighlight, "bd"));
+            hover.Setters.Add(new Setter(Border.BorderThicknessProperty, new Thickness(1.0), "bd"));
             tpl.Triggers.Add(hover);
 
             Trigger pressed = new Trigger { Property = Button.IsPressedProperty, Value = true };
-            pressed.Setters.Add(new Setter(UIElement.OpacityProperty, 0.72));
+            pressed.Setters.Add(new Setter(UIElement.RenderTransformProperty, new ScaleTransform(0.95, 0.95), "bd"));
+            pressed.Setters.Add(new Setter(UIElement.OpacityProperty, 0.84, "bd"));
             tpl.Triggers.Add(pressed);
 
             return tpl;
@@ -718,12 +723,12 @@ namespace MalariaOverlayWin
             };
             row.Children.Add(chatBtn);
 
-            // Pause / Resume button (with crisp geometric Pause bars icon, Orange tint!)
-            pauseBtn = CreatePillButton(14, Palette.OrangeBg, Palette.Orange, new Thickness(12, 6, 12, 6), "พัก AI ชั่วคราว (Pause / Takeover)");
+            // Solid Pause / Resume pill (matching solid Stop pill — Orange for Pause, Emerald for Resume!)
+            pauseBtn = CreatePillButton(14, Palette.Orange, Palette.White, new Thickness(12, 6, 12, 6), "พัก AI ชั่วคราว (Pause / Takeover)");
             pauseBtn.Margin = new Thickness(6, 0, 0, 0);
             StackPanel pauseSp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            pauseIcon = CreateIconPath(ICON_PAUSE, Palette.Orange, 11.5);
-            pauseLbl = new TextBlock { Text = "Pause", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = Palette.Orange, Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+            pauseIcon = CreateIconPath(ICON_PAUSE, Palette.White, 11);
+            pauseLbl = new TextBlock { Text = "Pause", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = Palette.White, Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
             pauseSp.Children.Add(pauseIcon);
             pauseSp.Children.Add(pauseLbl);
             pauseBtn.Content = pauseSp;
@@ -1232,20 +1237,20 @@ namespace MalariaOverlayWin
                 {
                     if (_state.Paused)
                     {
-                        _pauseBtn.Background = Palette.EmeraldBg;
+                        _pauseBtn.Background = Palette.Emerald;
                         _pauseBtnIcon.Data = Geometry.Parse(ICON_PLAY);
-                        _pauseBtnIcon.Fill = Palette.Emerald;
+                        _pauseBtnIcon.Fill = Palette.White;
                         _pauseBtnLabel.Text = "ทำต่อ";
-                        _pauseBtnLabel.Foreground = Palette.Emerald;
+                        _pauseBtnLabel.Foreground = Palette.White;
                         _pauseBtn.ToolTip = "คืนการควบคุมให้ AI";
                     }
                     else
                     {
-                        _pauseBtn.Background = Palette.OrangeBg;
+                        _pauseBtn.Background = Palette.Orange;
                         _pauseBtnIcon.Data = Geometry.Parse(ICON_PAUSE);
-                        _pauseBtnIcon.Fill = Palette.Orange;
+                        _pauseBtnIcon.Fill = Palette.White;
                         _pauseBtnLabel.Text = "Pause";
-                        _pauseBtnLabel.Foreground = Palette.Orange;
+                        _pauseBtnLabel.Foreground = Palette.White;
                         _pauseBtn.ToolTip = "พัก AI ชั่วคราว (Pause / Takeover)";
                     }
                 }

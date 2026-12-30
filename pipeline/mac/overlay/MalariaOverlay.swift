@@ -508,7 +508,7 @@ struct FloatingOverlayRootView: View {
             .clipShape(Capsule())
             .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(InteractivePillStyle(glowColor: isActivePhase ? phaseColor : .clear, hoverFill: Color.primary.opacity(0.08)))
     }
 
     // Zoom / Microsoft Teams-style Top Floating Pill Bar
@@ -587,27 +587,32 @@ struct FloatingOverlayRootView: View {
                     tint: store.chatExpanded ? emerald : Color.primary.opacity(0.88),
                     activeBg: store.chatExpanded ? emerald.opacity(0.18) : Color.primary.opacity(0.07),
                     borderColor: store.chatExpanded ? emerald.opacity(0.38) : Color.primary.opacity(0.10),
+                    glowColor: store.chatExpanded ? emerald : .clear,
                     tooltip: "เปิด/ปิด Overlay Chat"
                 ) {
                     store.toggleChat()
                     if store.chatExpanded { onFocusChatInput() }
                 }
 
-                // Pause / Resume button (using pause.fill icon!)
+                // Solid Pause / Resume pill (matching solid Stop pill style — Orange for Pause, Emerald for Resume!)
                 if store.state.running || store.state.paused {
+                    let isPaused = store.state.paused
+                    let solidColor = isPaused ? emerald : orange
                     PillIconButton(
-                        icon: store.state.paused ? "play.fill" : "pause.fill",
-                        label: store.state.paused ? "ทำต่อ" : "Pause",
-                        tint: store.state.paused ? emerald : orange,
-                        activeBg: (store.state.paused ? emerald : orange).opacity(0.16),
-                        borderColor: (store.state.paused ? emerald : orange).opacity(0.34),
-                        tooltip: store.state.paused ? "คืนการควบคุมให้ AI" : "พัก AI ชั่วคราว (Pause / Takeover)"
+                        icon: isPaused ? "play.fill" : "pause.fill",
+                        label: isPaused ? "ทำต่อ" : "Pause",
+                        tint: .white,
+                        activeBg: solidColor,
+                        borderColor: Color.white.opacity(0.16),
+                        glowColor: solidColor,
+                        isSolid: true,
+                        tooltip: isPaused ? "คืนการควบคุมให้ AI" : "พัก AI ชั่วคราว (Pause / Takeover)"
                     ) {
-                        store.sendControl(action: store.state.paused ? "resume" : "pause")
+                        store.sendControl(action: isPaused ? "resume" : "pause")
                     }
                 }
 
-                // Red Stop pill (when AI is running)
+                // Solid Red Stop pill (when AI is running)
                 if store.state.running {
                     Button(action: { store.sendControl(action: "stop") }) {
                         HStack(spacing: 5) {
@@ -622,9 +627,13 @@ struct FloatingOverlayRootView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
                         .background(crimson)
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8)
+                        )
                         .clipShape(Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(InteractivePillStyle(glowColor: crimson, hoverFill: Color.white.opacity(0.14)))
                     .fixedSize(horizontal: true, vertical: false)
                     .help("หยุดการทำงานของ AI ทันที")
                 }
@@ -690,7 +699,7 @@ struct FloatingOverlayRootView: View {
                 .background(emerald)
                 .clipShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(InteractivePillStyle(glowColor: emerald, hoverFill: Color.white.opacity(0.14)))
             .fixedSize(horizontal: true, vertical: false)
             .help("เสร็จแล้ว — ส่งหน้าจอล่าสุดให้ AI ทำงานต่อทันที")
         }
@@ -724,24 +733,24 @@ struct FloatingOverlayRootView: View {
             Button("ปฏิเสธ") {
                 store.sendControl(action: "decide", pendingID: item.id, decision: "denied")
             }
-            .buttonStyle(.plain)
             .font(.system(size: 11, weight: .medium))
-            .padding(.horizontal, 9)
+            .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(Color.red.opacity(0.18))
-            .foregroundStyle(Color.red)
+            .background(crimson.opacity(0.18))
+            .foregroundStyle(crimson)
             .clipShape(Capsule())
+            .buttonStyle(InteractivePillStyle(glowColor: crimson, hoverFill: crimson.opacity(0.12)))
 
             Button("อนุมัติ") {
                 store.sendControl(action: "decide", pendingID: item.id, decision: "allowed")
             }
-            .buttonStyle(.plain)
             .font(.system(size: 11, weight: .semibold))
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 11)
             .padding(.vertical, 5)
-            .background(Color(red: 0.06, green: 0.73, blue: 0.51))
+            .background(emerald)
             .foregroundStyle(.white)
             .clipShape(Capsule())
+            .buttonStyle(InteractivePillStyle(glowColor: emerald, hoverFill: Color.white.opacity(0.14)))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -778,12 +787,12 @@ struct FloatingOverlayRootView: View {
                             .font(.system(size: 10.5, weight: .medium))
                     }
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
                     .background(Color.primary.opacity(0.07))
                     .clipShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(InteractivePillStyle(hoverFill: Color.primary.opacity(0.10)))
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
@@ -895,7 +904,7 @@ struct FloatingOverlayRootView: View {
                     )
                     .clipShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(InteractivePillStyle(glowColor: emerald, hoverFill: Color.white.opacity(0.14)))
                 .disabled(store.draftMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.sending)
             }
             .padding(10)
@@ -992,24 +1001,24 @@ struct FloatingOverlayRootView: View {
                 Button("ปฏิเสธ") {
                     store.sendControl(action: "decide", pendingID: ap.id, decision: "denied")
                 }
-                .buttonStyle(.plain)
                 .font(.system(size: 11, weight: .medium))
                 .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(Color.red.opacity(0.16))
-                .foregroundStyle(.red)
+                .padding(.vertical, 5)
+                .background(crimson.opacity(0.16))
+                .foregroundStyle(crimson)
                 .clipShape(Capsule())
+                .buttonStyle(InteractivePillStyle(glowColor: crimson, hoverFill: crimson.opacity(0.12)))
 
                 Button("อนุมัติให้รัน") {
                     store.sendControl(action: "decide", pendingID: ap.id, decision: "allowed")
                 }
-                .buttonStyle(.plain)
                 .font(.system(size: 11, weight: .semibold))
                 .padding(.horizontal, 12)
-                .padding(.vertical, 4)
-                .background(Color(red: 0.06, green: 0.73, blue: 0.51))
+                .padding(.vertical, 5)
+                .background(emerald)
                 .foregroundStyle(.white)
                 .clipShape(Capsule())
+                .buttonStyle(InteractivePillStyle(glowColor: emerald, hoverFill: Color.white.opacity(0.14)))
             }
         }
         .padding(9)
@@ -1048,19 +1057,19 @@ struct FloatingOverlayRootView: View {
                     .background(emerald)
                     .clipShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(InteractivePillStyle(glowColor: emerald, hoverFill: Color.white.opacity(0.14)))
 
                 if store.state.running {
                     Button("หยุดงาน") {
                         store.sendControl(action: "stop")
                     }
-                    .buttonStyle(.plain)
                     .font(.system(size: 11, weight: .medium))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .background(crimson.opacity(0.16))
                     .foregroundStyle(crimson)
                     .clipShape(Capsule())
+                    .buttonStyle(InteractivePillStyle(glowColor: crimson, hoverFill: crimson.opacity(0.12)))
                 }
             }
         }
@@ -1102,12 +1111,79 @@ struct FloatingOverlayRootView: View {
     }
 }
 
+struct InteractivePillStyle: ButtonStyle {
+    var glowColor: Color = .clear
+    var hoverFill: Color = Color.primary.opacity(0.10)
+    var cornerRadius: CGFloat = 999
+
+    func makeBody(configuration: Configuration) -> some View {
+        InteractivePillBody(
+            configuration: configuration,
+            glowColor: glowColor,
+            hoverFill: hoverFill,
+            cornerRadius: cornerRadius
+        )
+    }
+}
+
+private struct InteractivePillBody: View {
+    let configuration: ButtonStyleConfiguration
+    let glowColor: Color
+    let hoverFill: Color
+    let cornerRadius: CGFloat
+    @State private var hovered = false
+
+    var body: some View {
+        configuration.label
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(hovered ? hoverFill : Color.clear)
+                    .allowsHitTesting(false)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(
+                        hovered
+                            ? (glowColor == .clear ? Color.primary.opacity(0.28) : Color.white.opacity(0.38))
+                            : Color.clear,
+                        lineWidth: 1.0
+                    )
+                    .allowsHitTesting(false)
+            )
+            .brightness(hovered ? (configuration.isPressed ? -0.05 : 0.06) : 0.0)
+            .scaleEffect(configuration.isPressed ? 0.94 : (hovered ? 1.05 : 1.0))
+            .shadow(
+                color: hovered && glowColor != .clear ? glowColor.opacity(0.45) : Color.clear,
+                radius: hovered ? 7 : 0,
+                y: hovered ? 1.5 : 0
+            )
+            .animation(.easeOut(duration: 0.14), value: hovered)
+            .animation(.easeOut(duration: 0.10), value: configuration.isPressed)
+            .onHover { inside in
+                hovered = inside
+                if inside {
+                    NSCursor.pointingHand.set()
+                } else {
+                    NSCursor.arrow.set()
+                }
+            }
+            .onDisappear {
+                if hovered {
+                    hovered = false
+                    NSCursor.arrow.set()
+                }
+            }
+    }
+}
+
 struct PillIconButton: View {
     let icon: String
     let label: String?
     let tint: Color
     let activeBg: Color
     let borderColor: Color
+    var glowColor: Color = .clear
+    var isSolid: Bool = false
     let tooltip: String
     let action: () -> Void
 
@@ -1115,16 +1191,16 @@ struct PillIconButton: View {
         Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: icon)
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: isSolid ? 11 : 12, weight: isSolid ? .bold : .semibold))
                 if let label {
                     Text(label)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 12, weight: isSolid ? .semibold : .medium))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                 }
             }
             .foregroundStyle(tint)
-            .padding(.horizontal, label != nil ? 11 : 9)
+            .padding(.horizontal, label != nil ? (isSolid ? 12 : 11) : 9)
             .padding(.vertical, 6)
             .background(activeBg)
             .overlay(
@@ -1133,7 +1209,12 @@ struct PillIconButton: View {
             )
             .clipShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(
+            InteractivePillStyle(
+                glowColor: glowColor,
+                hoverFill: isSolid ? Color.white.opacity(0.14) : Color.primary.opacity(0.10)
+            )
+        )
         .fixedSize(horizontal: true, vertical: false)
         .help(tooltip)
     }
