@@ -4806,6 +4806,7 @@ def _call_litellm_json(model: str, system_prompt: str, user_prompt: str, max_tok
         effective_max_tokens = max(max_tokens, 8192) if is_reasoning else max_tokens
         ssl_ctx = ssl._create_unverified_context() if (skip_ssl and url.lower().startswith("https://")) else None
 
+        strip_think_kwargs = False
         for attempt in range(max_attempts):
             if fmt == "anthropic":
                 payload: dict[str, Any] = {
@@ -4830,8 +4831,14 @@ def _call_litellm_json(model: str, system_prompt: str, user_prompt: str, max_tok
                     "temperature": 0.2,
                     "max_tokens": effective_max_tokens,
                 }
-                if disable_think:
-                    payload["chat_template_kwargs"] = {"enable_thinking": False}
+                if disable_think and not strip_think_kwargs:
+                    # Include reasoning_effort="off" alongside enable_thinking=False so models
+                    # launched with default --chat-template-kwargs '{"reasoning_effort":"low"}'
+                    # (e.g. Dark-Frost-35B) do not raise a Jinja conflicting-thinking 500 error.
+                    payload["chat_template_kwargs"] = {
+                        "enable_thinking": False,
+                        "reasoning_effort": "off",
+                    }
                 headers = {"Content-Type": "application/json"}
                 if key:
                     headers["Authorization"] = f"Bearer {key}"
@@ -4865,6 +4872,25 @@ def _call_litellm_json(model: str, system_prompt: str, user_prompt: str, max_tok
                         last_err = f"empty content (finish_reason={c0.get('finish_reason')}, reasoning_chars={len(reasoning_txt)})"
                     else:
                         last_err = f"empty choices: {str(data)[:180]}"
+            except urllib.error.HTTPError as e:
+                err_body = ""
+                try:
+                    err_body = e.read().decode("utf-8", errors="replace")[:320]
+                except Exception:
+                    pass
+                last_err = f"{e}: {err_body}" if err_body else str(e)
+                low_body = err_body.lower()
+                if (
+                    not strip_think_kwargs
+                    and (
+                        "enable_thinking" in low_body
+                        or "reasoning_effort" in low_body
+                        or "chat_template_kwargs" in low_body
+                        or "conflicting thinking" in low_body
+                    )
+                ):
+                    strip_think_kwargs = True
+                    continue
             except Exception as e:
                 last_err = str(e)
             if attempt + 1 < max_attempts:
