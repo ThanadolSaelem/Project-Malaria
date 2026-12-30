@@ -58,6 +58,26 @@ class TestReportStudioWorkspaceIsolation(unittest.TestCase):
         finally:
             rs.WORKSPACE_HOST_DIR = orig_dir
 
+    def test_detect_assessment_mode_honors_mission_brief_framing(self):
+        brief_md = (
+            "[CASE ASSESSMENT BRIEF]\n"
+            "- Mission Nature: incident_compromise_triage\n"
+            "- Core Question / Objective: ตรวจว่า 103.29.189.74 ถูกบุกรุกหรือไม่\n"
+            "- Report Framing: incident_triage\n"
+        )
+        res = rs._detect_assessment_mode(
+            briefing_md=brief_md,
+            task_title="Assessment: 103.29.189.74",
+            task_target="103.29.189.74",
+            goals=[],
+            assets=[],
+            findings=[{"vulnclass": "security-misconfiguration", "name": "Missing Defensive HTTP Security Headers", "summary": "missing headers"}],
+            facts=[],
+            workspace_files=[],
+        )
+        self.assertEqual(res["assessment_mode"], "incident_triage")
+        self.assertEqual(res["assessment_mode_source"], "mission_brief")
+
 
 if __name__ == "__main__":
     unittest.main()

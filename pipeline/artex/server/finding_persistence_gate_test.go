@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/quickscan"
 )
 
 func TestRecordFactBoundToAutoAndPentestWithTaskIDSchema(t *testing.T) {
@@ -104,9 +105,16 @@ func TestWantsDeepMissionExecutionAndDelegatorDirective(t *testing.T) {
 		}
 	}
 
-	dir := formatDeepScanDelegatorDirective(63, "103.29.189.74", "resumed", "running", "")
-	if !strings.Contains(dir, "Do NOT run duplicate curl/nmap/Bash") || !strings.Contains(dir, "/function/tasks/detail?id=63") {
-		t.Fatalf("delegator directive missing required anti-duplication rule or task link: %s", dir)
+	brief := &quickscan.MissionBrief{
+		MissionNature:     "incident_compromise_triage",
+		CoreQuestion:      "ตรวจว่า 103.29.189.74 ถูกบุกรุกหรือไม่",
+		ExpectedOutputs:   []string{"คำตัดสินสถานะการบุกรุก"},
+		RecommendedEngine: "deep_autonomous",
+		ReportFraming:     "incident_triage",
+	}
+	dir := formatDeepScanDelegatorDirective(63, "103.29.189.74", "resumed", "running", "", brief)
+	if !strings.Contains(dir, "Do NOT run duplicate curl/nmap/Bash") || !strings.Contains(dir, "/function/tasks/detail?id=63") || !strings.Contains(dir, "[CASE ASSESSMENT BRIEF]") {
+		t.Fatalf("delegator directive missing required anti-duplication rule, task link, or brief: %s", dir)
 	}
 }
 

@@ -743,7 +743,7 @@ func (s *Server) runTargetAssessment(ctx context.Context, params targetAssessmen
 		}
 		goal := strings.TrimSpace(params.Goal)
 		if goal == "" {
-			goal = fmt.Sprintf("Assess attack surface, exposed services, configuration weaknesses, and exploitable vulnerabilities on %s (%s). Register discovered assets and confirmed findings with evidence.", strings.Join(targets, ", "), strings.Join(scopeLines, ", "))
+			goal = fmt.Sprintf("Investigate %s (%s) according to the operator's objective, verify all claims and observations with concrete evidence, and register discovered assets, facts, and confirmed findings.", strings.Join(targets, ", "), strings.Join(scopeLines, ", "))
 		}
 		t, terr := s.m.CreateTaskWithOptions(desc, goal, db.TaskCreateOptions{
 			Name:           desc,
@@ -907,13 +907,42 @@ func (s *Server) runTargetAssessment(ctx context.Context, params targetAssessmen
 }
 
 type autoPipelineResult struct {
-	TaskID           int64             `json:"task_id"`
-	ConversationID   int64             `json:"conversation_id,omitempty"`
-	Target           string            `json:"target,omitempty"`
-	WorkspacePath    string            `json:"workspace_path,omitempty"`
-	Created          bool              `json:"created"`
-	AlreadyOnboarded bool              `json:"already_onboarded,omitempty"`
-	Routes           map[string]string `json:"routes,omitempty"`
+	TaskID           int64                   `json:"task_id"`
+	ConversationID   int64                   `json:"conversation_id,omitempty"`
+	Target           string                  `json:"target,omitempty"`
+	WorkspacePath    string                  `json:"workspace_path,omitempty"`
+	MissionBrief     *quickscan.MissionBrief `json:"mission_brief,omitempty"`
+	Created          bool                    `json:"created"`
+	AlreadyOnboarded bool                    `json:"already_onboarded,omitempty"`
+	Routes           map[string]string       `json:"routes,omitempty"`
+}
+
+func hasImageAttachment(atts []chatAttachment) bool {
+	for _, a := range atts {
+		if agent.IsImagePath(a.Path) || agent.IsImagePath(a.Abs) || agent.IsImagePath(a.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) recordTaskMissionBriefFact(taskID int64, brief quickscan.MissionBrief) {
+	if s == nil || s.m == nil || taskID <= 0 {
+		return
+	}
+	t, ok := s.m.Task(strconv.FormatInt(taskID, 10))
+	if !ok || t == nil || t.Store == nil {
+		return
+	}
+	briefJSON, _ := json.Marshal(brief)
+	summary := fmt.Sprintf("[Case Assessment Brief] nature=%s · engine=%s · framing=%s · %s",
+		brief.MissionNature, brief.RecommendedEngine, brief.ReportFraming, firstLine(brief.CoreQuestion, 140))
+	_, _ = t.Store.AddNode(db.KindFact, map[string]any{
+		"summary":    summary,
+		"detail":     brief.FormatForTaskGoal("") + "\n\nJSON:\n" + string(briefJSON),
+		"source":     "operator_input",
+		"confidence": "observed",
+	}, 10, "confirmed", "mission-brief", nil)
 }
 
 func firstWorkspacePathFromAttachments(atts []chatAttachment) string {
@@ -963,10 +992,16 @@ func (s *Server) ensureAutoPipelineWithEngine(ctx context.Context, prompt, works
 
 	if len(targets) > 0 {
 		runWorkers := agentKey == "auto"
+		effBriefEngine := strings.ToLower(strings.TrimSpace(engineOverride))
+		if effBriefEngine == "" {
+			effBriefEngine = "deep"
+		}
+		brief := s.assessMissionBriefWithLLM(ctx, prompt, effBriefEngine, targets, wsPath, atts, llmProfileID)
+		structuredGoal := brief.FormatForTaskGoal(goal)
 		res, err := s.runTargetAssessment(ctx, targetAssessmentParams{
 			Targets:            targets,
-			Goal:               fmt.Sprintf("Assess target(s) %s per operator request: %s", strings.Join(targets, ", "), goal),
-			LaunchScopeSentry:  true,
+			Goal:               structuredGoal,
+			LaunchScopeSentry:  brief.MissionNature == "vulnerability_assessment" || brief.MissionNature == "penetration_test" || brief.MissionNature == "attack_surface_recon",
 			LaunchArtexTask:    true,
 			PauseArtexTask:     !runWorkers,
 			SeedFirstIntent:    runWorkers,
@@ -981,6 +1016,9 @@ func (s *Server) ensureAutoPipelineWithEngine(ctx context.Context, prompt, works
 		if err != nil {
 			return nil, err
 		}
+		if res.TaskID > 0 && !res.AlreadyOnboarded {
+			s.recordTaskMissionBriefFact(res.TaskID, brief)
+		}
 		finalWS := wsPath
 		if res.TaskID > 0 {
 			if iso := s.resolveTaskIsolatedWorkspace(res.TaskID, targets[0]); iso != "" && (finalWS == "" || strings.Contains(filepath.ToSlash(finalWS), "/shared/chats/conv-")) {
@@ -992,6 +1030,7 @@ func (s *Server) ensureAutoPipelineWithEngine(ctx context.Context, prompt, works
 			ConversationID:   res.ConversationID,
 			Target:           strings.Join(targets, ", "),
 			WorkspacePath:    finalWS,
+			MissionBrief:     &brief,
 			Created:          !res.AlreadyOnboarded,
 			AlreadyOnboarded: res.AlreadyOnboarded,
 			Routes:           res.Routes,
@@ -1049,9 +1088,14 @@ func (s *Server) ensureAutoPipelineWithEngine(ctx context.Context, prompt, works
 	if len(title) > 96 {
 		title = title[:96]
 	}
-	fullGoal := goal
+	effBriefEngine := strings.ToLower(strings.TrimSpace(engineOverride))
+	if effBriefEngine == "" {
+		effBriefEngine = "deep"
+	}
+	fileBrief := s.assessMissionBriefWithLLM(ctx, prompt, effBriefEngine, nil, wsPath, atts, llmProfileID)
+	fullGoal := fileBrief.FormatForTaskGoal(goal)
 	if wsPath != "" {
-		fullGoal = fmt.Sprintf("%s (Shared Workspace: %s)", goal, wsPath)
+		fullGoal = fmt.Sprintf("%s\n(Isolated Workspace: %s)", fullGoal, wsPath)
 	}
 	var fileTaskLLMs []int64
 	if llmProfileID > 0 {
@@ -1124,11 +1168,15 @@ func (s *Server) ensureAutoPipelineWithEngine(ctx context.Context, prompt, works
 	if convID > 0 {
 		routes["chat"] = fmt.Sprintf("/chat?c=%d", convID)
 	}
+	if tid > 0 {
+		s.recordTaskMissionBriefFact(tid, fileBrief)
+	}
 	return &autoPipelineResult{
 		TaskID:         tid,
 		ConversationID: convID,
 		Target:         targetLabel,
 		WorkspacePath:  wsPath,
+		MissionBrief:   &fileBrief,
 		Created:        true,
 		Routes:         routes,
 	}, nil
@@ -1205,6 +1253,24 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 		effEngine = "deep"
 	}
 
+	// VISION-FIRST CASE INTAKE:
+	// When the operator attaches image(s) (e.g. an incident alert email screenshot containing
+	// critical non-standard ports like :8080, file inventories, or exact context) without an
+	// explicit slash command, DO NOT blindly auto-launch a text-only Quick Scan or Deep Scan!
+	// Let the Vision-capable chat model read EVERY detail inside the image(s) first, formulate
+	// an unbiased Case Assessment Brief, and then launch the properly-scoped Mission Task!
+	if !explicitSlashCmd && hasImageAttachment(atts) {
+		return fmt.Sprintf(
+			"[System Vision-First Case Assessment Intake — READ ATTACHED IMAGE(S) BEFORE LAUNCHING ANY SCAN]\n"+
+				"The operator attached image evidence/context in this turn (UI mode=%s). Automatic text-only scanning was intentionally held back so you can inspect the image(s) completely first and avoid launching a blind/VA-biased scan on incomplete details.\n"+
+				"MANDATORY WORKFLOW:\n"+
+				"1. Carefully read EVERY concrete detail inside the attached image(s) + text: exact URLs, non-standard ports (e.g. :8080, :8443), IP addresses, hostnames, filenames, timestamps, alert claims, and what the sender/operator is actually asking.\n"+
+				"2. Formulate a concise, unbiased Case Assessment Brief covering: (a) Mission Nature & Core Question (e.g. incident compromise triage vs OSINT vs forensics vs VA/pentest — NEVER assume Web VA by default!), (b) Expected Outputs/Deliverables, (c) Tailored Investigation Steps, and (d) Out-of-Scope Noise to ignore.\n"+
+				"3. If active investigation/task execution is needed, delegate immediately to a formal Mission Task via `start_target_assessment(targets=[...ALL exact targets & ports from image+text...], goal=\"[CASE ASSESSMENT BRIEF] ...\")` (or `assign_quick_scan_pipeline` ONLY if deterministic DAST/SAST gates directly match the brief) — passing the FULL Case Assessment Brief in `goal` so Planner/Workers investigate the real question instead of running generic VA.\n\n",
+			effEngine,
+		)
+	}
+
 	if effEngine == "quick" {
 		// Pure status/summary questions (e.g. "สถานะการตรวจสอบเป็นยังไงบ้าง") with no new
 		// targets or code uploads must NEVER auto-launch a Quick Scan (especially not SAST!).
@@ -1250,13 +1316,39 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 			}
 		}
 
-		// Run the single Quick Scan LLM dispatcher ONLY when we have a grounded target,
-		// a source-containing workspace for THIS turn/task, or an explicit slash/scan directive.
+		// Run unbiased Context-First Case Assessment BEFORE locking into Quick Scan VA gates!
 		if len(effectiveTargets) > 0 || sastWsPath != "" || wantsExplicitSAST || strings.Contains(lowMsg, "quick scan") || explicitSlashCmd {
+			brief := s.assessMissionBriefWithLLM(ctx, userMsg, "quick", effectiveTargets, sastWsPath, atts, convProfileID)
+
+			// Context-Aware Smart Escalation: if the case is NOT a generic Web VA / SAST
+			// (e.g., Incident Compromise Triage, OSINT/C2 Attribution, Malware/Artifact Forensics)
+			// and the operator did NOT explicitly demand DAST G1..G6 / SAST / /quickscan,
+			// route to an Autonomous Mission Task driven by the Case Assessment Brief instead
+			// of wasting time on generic OWASP VA gates!
+			if !explicitSlashCmd && !wantsFollowupDAST && !wantsExplicitSAST && !strings.Contains(lowMsg, "quick scan") && !brief.FitsQuickScan() {
+				res, rerr := s.ensureAutoPipelineWithEngine(ctx, userMsg, wsPath, c.ID, c.AgentKey, atts, false, "deep", convProfileID)
+				if rerr == nil && res != nil && res.TaskID > 0 {
+					if res.AlreadyOnboarded && c.AgentKey == "auto" {
+						resumed, taskStatus := s.steerAndEnsureDeepTaskRunning(res.TaskID, brief.FormatForTaskGoal(userMsg))
+						actionLabel := "steered"
+						if resumed {
+							actionLabel = "resumed"
+						}
+						return formatDeepScanDelegatorDirective(res.TaskID, res.Target, actionLabel, taskStatus, "", &brief)
+					}
+					detailRaw, _ := json.Marshal(res)
+					return formatDeepScanDelegatorDirective(res.TaskID, res.Target, "created (context-routed from Quick Scan)", "running", string(detailRaw), &brief)
+				}
+			}
+
 			assigned := s.parseQuickScanDirectiveWithLLM(ctx, userMsg, sastWsPath, effectiveTargets, scNow.ComplianceTemplate, scNow.ScanMode, convProfileID)
 			// Honor explicit should_start_scan=false from dispatcher unless operator used a slash command.
 			if !explicitSlashCmd && assigned.ShouldStartScan != nil && !*assigned.ShouldStartScan {
 				return ""
+			}
+			// Apply Case Brief's tailored gate subset when operator didn't specify explicit gates.
+			if len(assigned.QuickGates) == 0 && len(brief.QuickGates) > 0 {
+				assigned.QuickGates = brief.QuickGates
 			}
 			// Guard: NEVER run SAST on a legacy global folder or a non-code (image/PDF only) path!
 			if assigned.ScanKind == "sast" {
@@ -1268,6 +1360,7 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 				// Ensure the task exists cleanly (paused for Deep Scan) before assigning Quick Scan.
 				var tid int64
 				var taskObj *Task
+				briefGoal := brief.FormatForTaskGoal(userMsg)
 				if assigned.ScanKind == "dast" && assigned.TargetURL != "" {
 					if linkedTaskID > 0 && len(fallbackTargets) == 0 {
 						if existingT, ok := s.m.Task(strconv.FormatInt(linkedTaskID, 10)); ok && existingT != nil {
@@ -1279,7 +1372,7 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 						targets := append([]string{assigned.TargetURL}, assigned.ExtraURLs...)
 						res, rerr := s.runTargetAssessment(ctx, targetAssessmentParams{
 							Targets:            targets,
-							Goal:               fmt.Sprintf("Quick Scan (%s) on %s: %s", assigned.Operation, assigned.TargetURL, firstLine(userMsg, 220)),
+							Goal:               briefGoal,
 							LaunchScopeSentry:  false,
 							LaunchArtexTask:    true,
 							PauseArtexTask:     true, // keep Deep Scan workers paused; Quick Scan runs below with full LLM-assigned params
@@ -1295,6 +1388,7 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 						if rerr == nil && res != nil && res.TaskID > 0 {
 							tid = res.TaskID
 							taskObj, _ = s.m.Task(strconv.FormatInt(tid, 10))
+							s.recordTaskMissionBriefFact(tid, brief)
 						}
 					}
 				} else {
@@ -1330,7 +1424,7 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 						TargetURL:           assigned.TargetURL,
 						ExtraURLs:           assigned.ExtraURLs,
 						SourcePath:          profSource,
-						UserInstruction:     userMsg,
+						UserInstruction:     briefGoal,
 						BundleID:            scNow.BundleID,
 						TemplateID:          assigned.TemplateID,
 						QuickModelProfileID: quickPID,
@@ -1341,13 +1435,14 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 						RateLimitRPS:        assigned.RateLimitRPS,
 					})
 					if qErr == nil {
-						assignSummary := fmt.Sprintf("[QuickScan LLM Assignment] Task #%d · %s (%s) · template=%s · model=%s",
-							tid, strings.ToUpper(assigned.ScanKind), assigned.Operation, assigned.TemplateID, assigned.ModelUsed)
+						assignSummary := fmt.Sprintf("[QuickScan LLM Assignment] Task #%d · %s (%s) · nature=%s · model=%s",
+							tid, strings.ToUpper(assigned.ScanKind), assigned.Operation, brief.MissionNature, assigned.ModelUsed)
 						detailObj := map[string]any{
-							"task_id":    tid,
-							"assignment": assigned,
-							"launch":     qRes,
-							"routes":     map[string]string{"tasks": fmt.Sprintf("/function/tasks/detail?id=%d", tid), "findings": "/function/findings"},
+							"task_id":       tid,
+							"mission_brief": brief,
+							"assignment":    assigned,
+							"launch":        qRes,
+							"routes":        map[string]string{"tasks": fmt.Sprintf("/function/tasks/detail?id=%d", tid), "findings": "/function/findings"},
 						}
 						detailRaw, _ := json.Marshal(detailObj)
 						_, _ = s.m.pg.AppendConvActivity(c.ID, db.Activity{
@@ -1357,11 +1452,11 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 							Detail:  string(detailRaw),
 						})
 						return fmt.Sprintf(
-							"[System Quick Scan LLM Dispatcher] The Quick Scan model (%s) translated the operator's request into a structured Quick Scan pipeline assignment and ALREADY started it on Task #%d:\n%s\n"+
+							"[System Quick Scan LLM Dispatcher] Context Assessment Brief (%s) & Quick Scan assignment ALREADY started on Task #%d:\n%s\n"+
 								"CRITICAL INSTRUCTIONS:\n"+
 								"1. Do NOT run duplicate curl/nmap/Bash recon or TodoWrite pentest loops in this chat — Quick Scan is already executing on Task #%d.\n"+
-								"2. Reply concisely in Thai summarizing the exact assigned parameters (target/source, operation, template, gates, excludes/auth if any, and Quick Scan model), share the Governance link /function/tasks/detail?id=%d, and remind the operator they can ask in chat to adjust gates/excludes/SAST anytime (using assign_quick_scan_pipeline).\n\n",
-							assigned.ModelUsed, tid, string(detailRaw), tid, tid,
+								"2. Reply concisely in Thai presenting: (a) what the system assessed this case needs (Mission Nature, Core Question, Expected Outputs), (b) the exact Quick Scan parameters (target/source, operation, gates, model), and (c) the clickable link /function/tasks/detail?id=%d.\n\n",
+							brief.MissionNature, tid, string(detailRaw), tid, tid,
 						)
 					}
 					log.Printf("[pipeline] LLM-assigned Quick Scan failed on task #%d: %v", tid, qErr)
@@ -1393,7 +1488,7 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 				if resumed {
 					actionLabel = "resumed"
 				}
-				return formatDeepScanDelegatorDirective(res.TaskID, res.Target, actionLabel, taskStatus, "")
+				return formatDeepScanDelegatorDirective(res.TaskID, res.Target, actionLabel, taskStatus, "", res.MissionBrief)
 			}
 		}
 		return ""
@@ -1419,7 +1514,7 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 		)
 	}
 	if c.AgentKey == "auto" {
-		return formatDeepScanDelegatorDirective(res.TaskID, res.Target, "created", "running", string(detailRaw))
+		return formatDeepScanDelegatorDirective(res.TaskID, res.Target, "created", "running", string(detailRaw), res.MissionBrief)
 	}
 	return fmt.Sprintf(
 		"[System Auto-Onboard Pipeline] Mission Task #%d is ALREADY created and linked for %s:\n%s\n"+
@@ -1488,18 +1583,21 @@ func (s *Server) steerAndEnsureDeepTaskRunning(taskID int64, userMsg string) (re
 	return false, curStatus
 }
 
-func formatDeepScanDelegatorDirective(taskID int64, target, actionLabel, taskStatus, detailJSON string) string {
+func formatDeepScanDelegatorDirective(taskID int64, target, actionLabel, taskStatus, detailJSON string, brief *quickscan.MissionBrief) string {
 	header := fmt.Sprintf("[System Auto-Onboard Pipeline — DEEP SCAN MISSION %s (%s)] Autonomous Mission Task #%d (Planner + Workers + Exploration Graph) is %s for %s",
 		strings.ToUpper(actionLabel), taskStatus, taskID, actionLabel, strings.TrimSpace(target))
+	if brief != nil {
+		header += "\n" + brief.FormatForTaskGoal("")
+	}
 	if detailJSON != "" {
-		header += ":\n" + detailJSON
+		header += "\nDetails: " + detailJSON
 	}
 	return fmt.Sprintf(
 		"%s\n"+
 			"CRITICAL DELEGATOR-FIRST RULES (Auto in Deep Scan Mode):\n"+
-			"1. Do NOT run duplicate curl/nmap/Bash recon, exploitation scripts, or TodoWrite pentest loops in this chat — Autonomous Mission Task #%d's Planner & Workers are ALREADY executing this mission in Tasks & Graph (and running Bash inline here duplicates work and competes for the same local GPU slot).\n"+
+			"1. Do NOT run duplicate curl/nmap/Bash recon, exploitation scripts, or TodoWrite pentest loops in this chat — Autonomous Mission Task #%d's Planner & Workers are ALREADY executing this mission in Tasks & Graph according to the Case Assessment Brief above (and running Bash inline here duplicates work and competes for the same local GPU slot).\n"+
 			"2. Do NOT ask the user to create a task or call start_target_assessment again for this target.\n"+
-			"3. Reply concisely in Thai confirming that Autonomous Deep Scan Mission Task #%d is %s (%s), share the clickable live links (/function/tasks/detail?id=%d, /function/assets, /function/findings), and tell the operator they can steer priorities, pause/resume, or request a report from this chat anytime.\n"+
+			"3. Reply concisely in Thai presenting: (a) what the system assessed this case actually requires (ประเภทเคส, คำถามหลัก, ผลลัพธ์ที่คาดหวัง, แนวทางการตรวจ, และสิ่งที่ไม่เกี่ยวข้องที่จะข้าม), (b) confirmation that Autonomous Mission Task #%d is %s (%s), and (c) clickable live links (/function/tasks/detail?id=%d, /function/assets, /function/findings).\n"+
 			"4. When the operator asks for a formal report once findings are ready, call generate_task_report(task_id=\"%d\") — NEVER hand-build .docx files in Bash when Report Studio is available.\n\n",
 		header, taskID, taskID, actionLabel, taskStatus, taskID, taskID,
 	)

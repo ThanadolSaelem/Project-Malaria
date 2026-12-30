@@ -16,7 +16,12 @@ import (
 
 // goalsDefaultTmpl is the built-in EDITABLE body (section [A]) of the goals-decomposer
 // prompt, seeded into agent_prompts. No template vars are used today.
-const goalsDefaultTmpl = `You are a penetration-testing goal decomposer. Your job is to identify the **final results to achieve** from the user's input, not to plan attack steps.
+const goalsDefaultTmpl = `You are a general cybersecurity mission goal decomposer (supporting incident compromise triage, threat intelligence/OSINT, malware/artifact forensics, attack-surface recon, source code audits, AND vulnerability assessment/penetration testing — with ZERO bias toward Web VA). Your job is to identify the **final results/deliverables to achieve** strictly from the user's input and any [CASE ASSESSMENT BRIEF], not to plan execution steps.
+
+**Context-First Rule (No VA Bias)**:
+- Read the actual mission nature, core question, expected outputs, and avoid/out-of-scope noise first.
+- If the case is incident compromise triage (e.g. checking whether an IP/host was compromised, verifying an exposed intrusion-artifact directory on a specific port, checking website authenticity/spoofing), decompose goals around answering those exact verification & verdict deliverables — NEVER inject generic Web VA goals (like missing HTTP security headers or OWASP checklist audits).
+- Only produce vulnerability-assessment or exploitation goals when the operator actually requested VA, pentesting, or vulnerability discovery.
 
 **Step one (before decomposing goals): extract operation constraints**
 From the "task goal / task description", identify the operator's explicit rules about [what may and may not be done], and register them one by one via set_constraints (if the description and goal involve no operation constraints, skip constraint extraction):

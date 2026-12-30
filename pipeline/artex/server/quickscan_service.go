@@ -956,7 +956,8 @@ func completeQuickScanJSON(
 			"max_tokens":  maxTokens,
 			"temperature": 0,
 			"chat_template_kwargs": map[string]any{
-				"enable_thinking": false,
+				"enable_thinking":  false,
+				"reasoning_effort": "off",
 			},
 		}
 		if slot != nil {
@@ -1168,6 +1169,64 @@ func (s *Server) parseQuickScanDirectiveWithLLM(
 	}
 	assigned.ModelUsed = modelName
 	return assigned
+}
+
+// assessMissionBriefWithLLM runs a fast, unbiased Case Assessment evaluation BEFORE
+// launching Quick Scan or Deep Scan so the platform understands WHAT the operator
+// actually needs (core question, expected outputs, tailored investigation approach,
+// out-of-scope VA noise to avoid, and best engine/gates) instead of assuming every
+// IP/URL means generic OWASP Web VA.
+func (s *Server) assessMissionBriefWithLLM(
+	ctx context.Context,
+	userMsg, activeEngine string,
+	detectedTargets []string,
+	workspacePath string,
+	atts []chatAttachment,
+	overrideProfileID int64,
+) quickscan.MissionBrief {
+	fallback := quickscan.DefaultMissionBrief(userMsg, activeEngine, detectedTargets, workspacePath)
+	prov, cfg, slot, modelName, err := s.resolveQuickScanProvider(overrideProfileID)
+	if err != nil || prov == nil {
+		return fallback
+	}
+	var attLabels []string
+	for _, a := range atts {
+		label := strings.TrimSpace(a.Name)
+		if label == "" {
+			label = filepath.Base(strings.TrimSpace(a.Path))
+		}
+		if label != "" {
+			attLabels = append(attLabels, label)
+		}
+	}
+	evalCtx, cancel := context.WithTimeout(ctx, 14*time.Second)
+	defer cancel()
+	if slot != nil && cfg.IsLocalEndpoint() {
+		evalCtx = agent.WithLLMSlot(evalCtx, *slot)
+	}
+	prompt := quickscan.BuildMissionBriefPrompt(userMsg, activeEngine, detectedTargets, workspacePath, attLabels)
+	msg, cerr := completeQuickScanJSON(
+		evalCtx,
+		prov,
+		cfg,
+		slot,
+		quickscan.MissionBriefSystemPrompt,
+		[]llm.Message{llm.UserText(prompt)},
+		520,
+	)
+	if cerr != nil {
+		log.Printf("[mission-brief] LLM evaluation fallback (%s): %v", modelName, cerr)
+		return fallback
+	}
+	brief, perr := quickscan.ParseAndGroundMissionBrief(msg.Text(), userMsg, activeEngine, detectedTargets, workspacePath)
+	if perr != nil {
+		log.Printf("[mission-brief] JSON parse fallback (%s): %v", modelName, perr)
+		return fallback
+	}
+	brief.ModelUsed = modelName
+	log.Printf("[mission-brief] model=%s nature=%s engine=%s framing=%s gates=%v question=%q",
+		modelName, brief.MissionNature, brief.RecommendedEngine, brief.ReportFraming, brief.QuickGates, firstLine(brief.CoreQuestion, 90))
+	return brief
 }
 
 // toolAssignQuickScanPipeline lets the Chat LLM explicitly assign and launch a

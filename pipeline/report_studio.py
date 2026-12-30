@@ -2860,8 +2860,34 @@ def _detect_assessment_mode(
         f"{f.get('vulnclass') or ''} {f.get('name') or ''} {str(f.get('summary') or '')[:300]}"
         for f in (findings or [])[:12]
     )
-    fact_txt = "\n".join(str(fc.get("full_detail") or fc.get("summary") or "")[:300] for fc in (facts or [])[:12])
+    fact_txt = "\n".join(str(fc.get("full_detail") or fc.get("summary") or "")[:600] for fc in (facts or [])[:12])
     combined = "\n".join([task_title, task_target, clean_brief, goal_txt, finding_txt, fact_txt])
+
+    # Honor explicit Case Assessment Brief framing emitted by MissionBrief intake (zero VA bias)
+    m_framing = re.search(r"Report Framing:\s*([a-z_]+)", combined, re.IGNORECASE)
+    if m_framing:
+        rf = m_framing.group(1).strip().lower()
+        if rf in ("incident_triage", "forensics"):
+            return {
+                "assessment_mode": "incident_triage",
+                "assessment_mode_source": "mission_brief",
+                "assessment_mode_reason": f"อ้างอิงจาก Case Assessment Brief ({rf}): โฟกัสการพิสูจน์ข้อเท็จจริงเหตุการณ์/การบุกรุกและผลลัพธ์หลักของเคส (ไม่เบี่ยงเป็น Web VA ทั่วไป)",
+                "target_ownership": "own",
+            }
+        if rf in ("attacker_infra", "osint"):
+            return {
+                "assessment_mode": "attacker_infra",
+                "assessment_mode_source": "mission_brief",
+                "assessment_mode_reason": f"อ้างอิงจาก Case Assessment Brief ({rf}): วิเคราะห์โครงสร้างพื้นฐานภายนอก/ข่าวกรองภัยคุกคามเชิงรับ",
+                "target_ownership": "external",
+            }
+        if rf in ("webapp", "own_asset"):
+            return {
+                "assessment_mode": rf,
+                "assessment_mode_source": "mission_brief",
+                "assessment_mode_reason": f"อ้างอิงจาก Case Assessment Brief ({rf})",
+                "target_ownership": "own",
+            }
 
     attacker_hits = len(_ATTACKER_INFRA_SIGNALS_RE.findall(combined))
     webapp_hits = len(_WEBAPP_SIGNALS_RE.findall(combined))
@@ -5574,13 +5600,25 @@ def _build_section_system_prompt(
             "เพื่อให้ผู้ดูแลระบบยืนยันชุดรหัสผ่านที่รั่วไหลได้โดยไม่เปิดเผยค่าเต็ม และระบุในหัวข้อที่ 1 และหมายเหตุว่า 'ปกปิดค่า credential บางส่วน (Partial Redaction) เพื่อใช้ยืนยันการเปลี่ยนรหัสผ่าน'"
         )
     attacker_infra_extra = ""
-    if str(assessment_mode or "").lower() == "attacker_infra":
+    mode_low = str(assessment_mode or "").lower()
+    if mode_low == "attacker_infra":
         attacker_infra_extra = (
             "\n- โหมดงาน Attacker Infrastructure Assessment (เชิงรับ — เครื่องเป้าหมายเป็นโครงสร้างพื้นฐานภายนอก ไม่ใช่เครื่องขององค์กร):\n"
             "  * ใช้เกณฑ์สถานะหลักฐาน 4 ระดับอย่างเคร่งครัด: confirmed / inconclusive / notobserved / notconfirmed (ห้ามตีขลุมข้อสงสัยเป็น 'ยืนยันแล้ว')\n"
             "  * ห้ามแนะนำให้แพตช์ อัปเกรดไลบรารี หรือปิดพอร์ตบนเซิร์ฟเวอร์เป้าหมายเด็ดขาด! แนะนำเฉพาะมาตรการฝั่งองค์กรผู้ป้องกัน (Block Egress, ตรวจ NetFlow/EDR/PCAP, ssh-keyscan pivot, แจ้ง Abuse ไปยัง ISP/Hosting)\n"
             "  * ห้ามใส่ CVE ที่ไม่ตรงกับ OS/บริการของเป้าหมาย (เช่น ASP.NET/IIS บน Linux) หรือ MITRE ATT&CK ที่เกิดจาก proxy/middlebox ฝั่งผู้วิเคราะห์ (เช่น T1040/T1557) เป็นความเสี่ยงของเป้าหมาย\n"
             "  * ใส่คำเตือนเชิงนโยบายว่ายังไม่ควรระบุต่อสาธารณะว่า IP นี้เป็น C2 หากยังไม่มีหลักฐานจากฝั่งเหยื่อยืนยัน\n"
+        )
+    elif mode_low == "incident_triage":
+        attacker_infra_extra = (
+            "\n- โหมดงาน Incident / Compromise Triage (Zero VA Bias — ยึดคำถามหลักจาก Case Assessment Brief เป็นศูนย์กลาง):\n"
+            "  * ต้องตอบคำถามหลักของเหตุการณ์ให้ชัดเจนตั้งต้น (เช่น เครื่องเป้าหมายถูกบุกรุกจริงหรือไม่, พอร์ตหรือโฟลเดอร์ไฟล์โจมตีที่ได้รับแจ้งยังเปิดอยู่หรือปิดไปแล้ว, หน้าเว็บ/บริการหลักเป็นของจริงหรือถูกปลอมแปลง/ดัดแปลง)\n"
+            "  * ระบุสถานะการประเมินการบุกรุกอย่างชัดเจนตามหลักฐานจริง (Confirmed Compromised / Residual Exposure / Remediated / Inconclusive) พร้อมระบุข้อจำกัดของการตรวจจากภายนอกและ log ฝั่งองค์กรที่ต้องตรวจยืนยันเพิ่มเติม\n"
+            "  * ห้ามนำผล Web VA ทั่วไป (เช่น Missing HTTP Security Headers, Weak TLS Cipher Suites, HTTP TRACE/TRACK) มาเป็นประเด็นหลักของรายงานหรือนำมากลบประเด็นการบุกรุก ให้กล่าวถึงเป็นข้อสังเกตเสริมด้านการยกระดับความมั่นคงปลอดภัย (Hardening) เท่านั้นหากพบในหลักฐาน\n"
+        )
+    else:
+        attacker_infra_extra = (
+            "\n- กติกายึดบริบทเคสจริง (Context-First / Zero VA Bias): หากใน TASK DOSSIER มี [CASE ASSESSMENT BRIEF] ให้ยึดคำถามหลัก (Core Question) และผลลัพธ์ที่คาดหวัง (Expected Outputs) ของเคสนั้นเป็นแกนหลักของรายงานเสมอ ห้ามยัดเยียดเนื้อหา Web VA ทั่วไปในเคสที่ไม่ได้ขอทำ VA\n"
         )
     if str(style_profile or "").lower() == "ncsa_amber":
         return (

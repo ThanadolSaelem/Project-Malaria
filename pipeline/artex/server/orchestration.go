@@ -1142,6 +1142,42 @@ When the operator is in **Deep Scan** or **Quick Scan** mode and requests a secu
 	log.Printf("[prompts] applied Auto Delegator-First Mission Commander upgrade v9")
 }
 
+// migratePromptsContextDrivenGeneralV10 eliminates hardcoded Web VA bias across
+// goals, planner, worker, auto, pentest, and mainagent prompts once (idempotent).
+// Every agent evaluates the real situation/context and [CASE ASSESSMENT BRIEF]
+// first — deciding what concrete outputs are needed and which tools/checks fit —
+// instead of assuming every IP or URL requires a generic OWASP Web VA checklist.
+func (s *Server) migratePromptsContextDrivenGeneralV10() {
+	const flag = "prompts_context_driven_general_v10"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	const marker = "[CONTEXT-DRIVEN MISSION EVALUATION — ZERO VA BIAS]"
+	const addendum = `[CONTEXT-DRIVEN MISSION EVALUATION — ZERO VA BIAS]
+You operate on a **general-purpose cybersecurity investigation & operations platform** — NOT solely a Web VA scanner. Never assume that seeing an IP address, domain, or URL automatically means running a generic OWASP Web Vulnerability Assessment!
+1. Assess the Real Situation First: Before planning or running tools, read the full operator prompt, attached images/files, and any ` + "`[CASE ASSESSMENT BRIEF]`" + ` in the task goal/facts to identify:
+   - **What is the core question / real objective?** (e.g., Incident Compromise Triage — is this host compromised / are reported intrusion files or non-standard ports still exposed / is the website authentic vs spoofed? OR Threat Intel / OSINT / C2 attribution? OR Malware/Script Forensics? OR Source Code Audit? OR Vulnerability Assessment / Penetration Testing?)
+   - **What concrete outputs/verdicts are required?** (e.g., clear Compromise Verdict + IoC status + ownership check vs reproducible exploitable PoCs vs script kill-chain analysis).
+   - **What checks would be irrelevant noise?** Respect every item in ` + "`Avoid / Out-of-Scope Noise`" + `. During incident triage, OSINT, or artifact forensics, DO NOT waste turns or flood findings with generic Web VA boilerplate (such as Missing HTTP Security Headers, Weak TLS Cipher Suites, TRACE/TRACK, or form/CSRF fuzzing) unless directly tied to the incident mechanism.
+2. Adapt Tools to the Case: Select from Bash/nmap/curl/passive OSINT/web_search/CVE-MCP/computer_use/Zword/Quick Scan/Deep Scan strictly based on what directly answers the core question with concrete evidence.
+3. Always Read Visual Evidence Before Acting: If the operator attached screenshots (e.g. alert emails, dashboards, directory listings), extract every URL, non-standard port (e.g. :8080), filename, timestamp, and claim from the image BEFORE deciding targets or launching tasks.`
+
+	for _, key := range []string{"goals", "planner", "worker", "auto", "pentest", "mainagent"} {
+		a, err := s.m.pg.GetAgentByKey(key)
+		if err != nil || a == nil {
+			continue
+		}
+		cur, err := s.m.pg.CurrentPrompt(a.ID)
+		if err != nil || strings.TrimSpace(cur) == "" || strings.Contains(cur, marker) {
+			continue
+		}
+		_, _ = s.m.pg.ResetPromptToDefault(a.ID, strings.TrimRight(cur, "\n")+"\n\n"+addendum)
+	}
+	log.Printf("[prompts] applied Context-Driven General Mission Evaluation (zero VA bias) upgrade v10")
+}
+
 // seedProjectMalariaWebSearch enables keyless web search (ddgs fallback if
 // unset) and sets web_search=true on core pentest/orchestration agents ONCE
 // (guarded by a settings flag) so newly discovered tech stacks, WAFs, and
