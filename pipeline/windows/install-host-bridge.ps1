@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Project-Malaria — Portable Windows 10/11 Host Bridge & Floating Overlay Installer (:8010)
 .DESCRIPTION
