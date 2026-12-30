@@ -18,7 +18,7 @@ import (
 // maxChatUpload caps a single chat-attachment upload request (memory + spill).
 const maxChatUpload = 256 << 20 // 256 MiB (supports full folder uploads)
 
-const sharedWorkspaceRoot = "/workspace"
+var sharedWorkspaceRoot = "/workspace"
 
 // safeChatID guards the {id} path segment against traversal — task ids are numeric,
 // session ids are alnum/_/- ; anything with "/" or ".." is rejected.
@@ -126,7 +126,16 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Folder mode -> store into /workspace/shared/<folder> so /chat and Deep Agent IDE (/ai) share it live!
+	// Resolve and auto-create an isolated per-task/asset (or per-conv/draft) workspace directory.
+	// Uploads NEVER merge into legacy global /workspace/shared/uploaded-folder or /workspace/shared/uploads.
+	isolatedBase, resolvedTaskID, resolvedConvID, isoErr := s.resolveUploadScopeBase(sub, id)
+	if isoErr != nil || isolatedBase == "" {
+		isolatedBase = filepath.Join(s.m.dir, sub, id)
+		_ = os.MkdirAll(filepath.Join(isolatedBase, "uploads"), 0o755)
+		_ = os.MkdirAll(filepath.Join(isolatedBase, "folders"), 0o755)
+	}
+
+	// Folder mode -> store into <isolatedBase>/folders/<folderSlug> so each Task/Asset or Chat is 100% isolated!
 	if isFolderUpload {
 		if folderNameRaw == "" && len(relPaths) > 0 {
 			firstSeg := strings.Split(strings.ReplaceAll(relPaths[0], "\\", "/"), "/")[0]
@@ -136,14 +145,14 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		if folderSlug == "" {
 			folderSlug = "uploaded-folder"
 		}
-		baseShared := filepath.Join(sharedWorkspaceRoot, "shared")
-		if err := os.MkdirAll(baseShared, 0o755); err != nil {
-			baseShared = filepath.Join(s.m.dir, sub, id, "uploads")
-			_ = os.MkdirAll(baseShared, 0o755)
+		foldersParent := filepath.Join(isolatedBase, "folders")
+		if err := os.MkdirAll(foldersParent, 0o755); err != nil {
+			writeErr(w, 500, "failed to create isolated folder container: "+err.Error())
+			return
 		}
-		targetFolder := filepath.Join(baseShared, folderSlug)
+		targetFolder := filepath.Join(foldersParent, folderSlug)
 		if err := os.MkdirAll(targetFolder, 0o755); err != nil {
-			writeErr(w, 500, "failed to create shared folder: "+err.Error())
+			writeErr(w, 500, "failed to create isolated folder: "+err.Error())
 			return
 		}
 
@@ -181,12 +190,24 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 			savedCount++
 		}
 
+		// Only update sharedWorkspaceContext when this upload belongs to the currently active
+		// task or conversation (never overwrite another task's workspace context!).
 		curCtx := s.loadSharedContext()
-		curCtx.WorkspacePath = targetFolder
-		if curCtx.Source == "" {
-			curCtx.Source = "folder_upload"
+		sameScope := (resolvedTaskID > 0 && (curCtx.TaskID == 0 || curCtx.TaskID == resolvedTaskID)) ||
+			(resolvedTaskID == 0 && resolvedConvID > 0 && (curCtx.ConversationID == 0 || curCtx.ConversationID == resolvedConvID) && curCtx.TaskID == 0)
+		if sameScope {
+			if resolvedTaskID > 0 {
+				curCtx.TaskID = resolvedTaskID
+			}
+			if resolvedConvID > 0 && curCtx.ConversationID == 0 {
+				curCtx.ConversationID = resolvedConvID
+			}
+			curCtx.WorkspacePath = targetFolder
+			if curCtx.Source == "" {
+				curCtx.Source = "folder_upload"
+			}
+			_ = s.saveSharedContext(curCtx)
 		}
-		_ = s.saveSharedContext(curCtx)
 
 		displayLabel := folderNameRaw
 		if displayLabel == "" {
@@ -207,7 +228,7 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "failed to create directory: "+err.Error())
 		return
 	}
-	sharedUploadsDir := filepath.Join(sharedWorkspaceRoot, "shared", "uploads")
+	sharedUploadsDir := filepath.Join(isolatedBase, "uploads")
 	canMirrorShared := os.MkdirAll(sharedUploadsDir, 0o755) == nil
 
 	out := make([]chatAttachment, 0, len(files))
@@ -225,7 +246,7 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		attPath := "uploads/" + base
 		absPath := dest
 		if canMirrorShared {
-			mirrorDest := filepath.Join(sharedUploadsDir, base)
+			mirrorDest := uniqueUploadPath(sharedUploadsDir, base)
 			if data, rerr := os.ReadFile(dest); rerr == nil {
 				if os.WriteFile(mirrorDest, data, 0o644) == nil {
 					attPath = mirrorDest
@@ -235,7 +256,7 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, chatAttachment{Name: base, Path: attPath, Size: hdr.Size, Abs: absPath})
 	}
-	writeJSON(w, 200, map[string]any{"attachments": out})
+	writeJSON(w, 200, map[string]any{"attachments": out, "workspace_path": isolatedBase})
 }
 
 type sharedWorkspaceFolderInfo struct {
@@ -312,6 +333,72 @@ func (s *Server) listChatWorkspaces(w http.ResponseWriter, _ *http.Request) {
 			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
 				continue
 			}
+			// Expand per-task/asset folders (/workspace/shared/tasks/task-<id>/<asset>)
+			if e.Name() == "tasks" {
+				tasksRoot := filepath.Join(sharedDir, "tasks")
+				if taskDirs, terr := os.ReadDir(tasksRoot); terr == nil {
+					for _, td := range taskDirs {
+						if !td.IsDir() || strings.HasPrefix(td.Name(), ".") {
+							continue
+						}
+						tPath := filepath.Join(tasksRoot, td.Name())
+						assetDirs, aerr := os.ReadDir(tPath)
+						addedChild := false
+						if aerr == nil {
+							for _, ad := range assetDirs {
+								if !ad.IsDir() || strings.HasPrefix(ad.Name(), ".") {
+									continue
+								}
+								full := filepath.Join(tPath, ad.Name())
+								fc, tb := summarizeFolderQuick(full)
+								folders = append(folders, sharedWorkspaceFolderInfo{
+									Name:       "tasks/" + td.Name() + "/" + ad.Name(),
+									Path:       full,
+									Group:      "task",
+									FileCount:  fc,
+									TotalBytes: tb,
+								})
+								addedChild = true
+							}
+						}
+						if !addedChild {
+							fc, tb := summarizeFolderQuick(tPath)
+							folders = append(folders, sharedWorkspaceFolderInfo{
+								Name:       "tasks/" + td.Name(),
+								Path:       tPath,
+								Group:      "task",
+								FileCount:  fc,
+								TotalBytes: tb,
+							})
+						}
+					}
+				}
+				continue
+			}
+			if e.Name() == "chats" {
+				chatsRoot := filepath.Join(sharedDir, "chats")
+				if convDirs, cerr := os.ReadDir(chatsRoot); cerr == nil {
+					for _, cd := range convDirs {
+						if !cd.IsDir() || strings.HasPrefix(cd.Name(), ".") {
+							continue
+						}
+						full := filepath.Join(chatsRoot, cd.Name())
+						fc, tb := summarizeFolderQuick(full)
+						folders = append(folders, sharedWorkspaceFolderInfo{
+							Name:       "chats/" + cd.Name(),
+							Path:       full,
+							Group:      "chat",
+							FileCount:  fc,
+							TotalBytes: tb,
+						})
+					}
+				}
+				continue
+			}
+			// Hide legacy unscoped global upload dirs from workspace picker so they are never accidentally attached
+			if e.Name() == "uploads" || e.Name() == "uploaded-folder" || e.Name() == "drafts" {
+				continue
+			}
 			full := filepath.Join(sharedDir, e.Name())
 			fc, tb := summarizeFolderQuick(full)
 			folders = append(folders, sharedWorkspaceFolderInfo{
@@ -324,9 +411,22 @@ func (s *Server) listChatWorkspaces(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 
+	groupOrder := func(g string) int {
+		switch g {
+		case "task":
+			return 0
+		case "chat":
+			return 1
+		case "shared":
+			return 2
+		default:
+			return 3
+		}
+	}
 	sort.SliceStable(folders, func(i, j int) bool {
-		if folders[i].Group != folders[j].Group {
-			return folders[i].Group == "shared"
+		gi, gj := groupOrder(folders[i].Group), groupOrder(folders[j].Group)
+		if gi != gj {
+			return gi < gj
 		}
 		return folders[i].Name < folders[j].Name
 	})
@@ -368,12 +468,15 @@ func (s *Server) attachChatWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cur := s.loadSharedContext()
-	cur.WorkspacePath = clean
-	if req.ConversationID > 0 && cur.ConversationID == 0 {
-		cur.ConversationID = req.ConversationID
+	canUpdateShared := req.ConversationID == 0 || cur.ConversationID == 0 || cur.ConversationID == req.ConversationID
+	if canUpdateShared && !isLegacyUnscopedSharedPath(clean) {
+		cur.WorkspacePath = clean
+		if req.ConversationID > 0 && cur.ConversationID == 0 {
+			cur.ConversationID = req.ConversationID
+		}
+		cur.Source = "workspace_attach"
+		_ = s.saveSharedContext(cur)
 	}
-	cur.Source = "workspace_attach"
-	_ = s.saveSharedContext(cur)
 
 	att := chatAttachment{
 		Name: fmt.Sprintf("📁 %s (%d files · shared /workspace)", label, fc),

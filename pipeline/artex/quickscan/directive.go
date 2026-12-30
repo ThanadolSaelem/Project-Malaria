@@ -70,15 +70,93 @@ func ParseAndGroundDirective(rawJSON, userMsg, workspacePath string, fallbackTar
 	return GroundDirectiveAssignment(parsed, userMsg, workspacePath, fallbackTargets, defaultTemplate, defaultOp), nil
 }
 
+func extractExplicitGateIDs(userMsg string) []string {
+	low := strings.ToLower(strings.TrimSpace(userMsg))
+	if low == "" {
+		return nil
+	}
+	var out []string
+	addRange := func(prefix byte, start, end int) {
+		if start > end {
+			start, end = end, start
+		}
+		for n := start; n <= end; n++ {
+			id := fmt.Sprintf("%c%d", prefix, n)
+			if spec, ok := GateSpecByID(id); ok {
+				out = appendUnique(out, spec.ID)
+			}
+		}
+	}
+	// Match ranges like G4-G6, G1–G3, S1-S5, G4 to G6
+	for i := 0; i < len(low); i++ {
+		c := low[i]
+		if (c == 'g' || c == 's') && i+1 < len(low) && low[i+1] >= '1' && low[i+1] <= '6' {
+			// Ensure boundary before g/s
+			if i > 0 && ((low[i-1] >= 'a' && low[i-1] <= 'z') || (low[i-1] >= '0' && low[i-1] <= '9')) {
+				continue
+			}
+			firstNum := int(low[i+1] - '0')
+			prefix := byte('G')
+			if c == 's' {
+				prefix = 'S'
+			}
+			// Check if followed by -G6 / -6 / ~G6 / ถึง G6
+			rest := strings.TrimSpace(low[i+2:])
+			if strings.HasPrefix(rest, "-") || strings.HasPrefix(rest, "~") || strings.HasPrefix(rest, "–") || strings.HasPrefix(rest, "—") {
+				rest2 := strings.TrimSpace(strings.TrimLeft(rest, "-~–—"))
+				if len(rest2) >= 2 && rest2[0] == c && rest2[1] >= '1' && rest2[1] <= '6' {
+					addRange(prefix, firstNum, int(rest2[1]-'0'))
+					continue
+				}
+				if len(rest2) >= 1 && rest2[0] >= '1' && rest2[0] <= '6' {
+					addRange(prefix, firstNum, int(rest2[0]-'0'))
+					continue
+				}
+			}
+			id := fmt.Sprintf("%c%d", prefix, firstNum)
+			if spec, ok := GateSpecByID(id); ok {
+				out = appendUnique(out, spec.ID)
+			}
+		}
+	}
+	return out
+}
+
+func hasExplicitDASTIntent(userMsg string) bool {
+	low := strings.ToLower(strings.TrimSpace(userMsg))
+	if strings.Contains(low, "dast") || strings.Contains(low, "web scan") || strings.Contains(low, "เว็บ") {
+		return true
+	}
+	for _, g := range extractExplicitGateIDs(low) {
+		if strings.HasPrefix(g, "G") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasExplicitSASTIntent(userMsg string) bool {
+	low := strings.ToLower(strings.TrimSpace(userMsg))
+	if strings.Contains(low, "sast") || strings.Contains(low, "ตรวจโค้ด") || strings.Contains(low, "สแกนโค้ด") || strings.Contains(low, "source code") {
+		return true
+	}
+	for _, g := range extractExplicitGateIDs(low) {
+		if strings.HasPrefix(g, "S") {
+			return true
+		}
+	}
+	return false
+}
+
 // DefaultDirectiveAssignment builds a deterministic fallback assignment when the LLM is unavailable.
 func DefaultDirectiveAssignment(userMsg, workspacePath string, fallbackTargets []string, defaultTemplate, defaultOp string) DirectiveAssignment {
-	low := strings.ToLower(userMsg)
-	isSAST := (strings.Contains(low, "sast") || strings.Contains(low, "ตรวจโค้ด") || strings.Contains(low, "สแกนโค้ด") || strings.Contains(low, "source code")) &&
-		(strings.TrimSpace(workspacePath) != "" || len(fallbackTargets) == 0)
+	isSAST := hasExplicitSASTIntent(userMsg) && (strings.TrimSpace(workspacePath) != "" || len(fallbackTargets) == 0)
+	isDAST := hasExplicitDASTIntent(userMsg)
 	a := DirectiveAssignment{
 		ScanKind:   "dast",
 		Operation:  defaultOp,
 		TemplateID: defaultTemplate,
+		QuickGates: extractExplicitGateIDs(userMsg),
 		Notes:      "Deterministic Quick Scan assignment",
 	}
 	if a.Operation == "" {
@@ -87,7 +165,7 @@ func DefaultDirectiveAssignment(userMsg, workspacePath string, fallbackTargets [
 	if a.TemplateID == "" {
 		a.TemplateID = "adaptive_hunter"
 	}
-	if isSAST {
+	if isSAST && !isDAST {
 		a.ScanKind = "sast"
 		a.Operation = "sast"
 		a.SourcePath = strings.TrimSpace(workspacePath)
@@ -96,7 +174,7 @@ func DefaultDirectiveAssignment(userMsg, workspacePath string, fallbackTargets [
 		if len(fallbackTargets) > 1 {
 			a.ExtraURLs = append([]string(nil), fallbackTargets[1:]...)
 		}
-	} else if strings.TrimSpace(workspacePath) != "" {
+	} else if !isDAST && strings.TrimSpace(workspacePath) != "" {
 		a.ScanKind = "sast"
 		a.Operation = "sast"
 		a.SourcePath = strings.TrimSpace(workspacePath)
@@ -150,15 +228,29 @@ func GroundDirectiveAssignment(in DirectiveAssignment, userMsg, workspacePath st
 		}
 	}
 
-	// Ground SourcePath for SAST
-	sp := strings.TrimSpace(in.SourcePath)
-	if sp != "" {
-		if (ws != "" && sp == ws) || strings.Contains(lowMsg, strings.ToLower(sp)) {
-			out.SourcePath = sp
+	explicitDAST := hasExplicitDASTIntent(userMsg)
+	explicitSAST := hasExplicitSASTIntent(userMsg)
+
+	// If operator explicitly requested DAST (e.g. "ขยายไป DAST G4-G6") without asking for SAST,
+	// never let a stale or non-code workspace force SAST.
+	if explicitDAST && !explicitSAST {
+		out.ScanKind = "dast"
+		if out.Operation == "sast" {
+			out.Operation = ""
 		}
 	}
-	if out.SourcePath == "" && ws != "" && (out.ScanKind == "sast" || out.Operation == "sast" || out.TargetURL == "") {
-		out.SourcePath = ws
+
+	// Ground SourcePath for SAST
+	sp := strings.TrimSpace(in.SourcePath)
+	if out.ScanKind != "dast" || explicitSAST {
+		if sp != "" {
+			if (ws != "" && sp == ws) || strings.Contains(lowMsg, strings.ToLower(sp)) {
+				out.SourcePath = sp
+			}
+		}
+		if out.SourcePath == "" && ws != "" && (out.ScanKind == "sast" || out.Operation == "sast" || (out.TargetURL == "" && !explicitDAST)) {
+			out.SourcePath = ws
+		}
 	}
 
 	// Normalize ScanKind & Operation
@@ -166,7 +258,7 @@ func GroundDirectiveAssignment(in DirectiveAssignment, userMsg, workspacePath st
 		"full": true, "explore_only": true, "test_only": true, "retest": true, "retry_failed": true, "sast": true,
 	}
 	if out.ScanKind != "sast" && out.ScanKind != "dast" {
-		if out.Operation == "sast" || (out.TargetURL == "" && out.SourcePath != "") {
+		if !explicitDAST && (out.Operation == "sast" || (out.TargetURL == "" && out.SourcePath != "")) {
 			out.ScanKind = "sast"
 		} else {
 			out.ScanKind = "dast"
@@ -175,7 +267,7 @@ func GroundDirectiveAssignment(in DirectiveAssignment, userMsg, workspacePath st
 	if !validOps[out.Operation] {
 		if out.ScanKind == "sast" {
 			out.Operation = "sast"
-		} else if validOps[strings.ToLower(defaultOp)] {
+		} else if validOps[strings.ToLower(defaultOp)] && strings.ToLower(defaultOp) != "sast" {
 			out.Operation = strings.ToLower(defaultOp)
 		} else {
 			out.Operation = "full"
@@ -183,6 +275,9 @@ func GroundDirectiveAssignment(in DirectiveAssignment, userMsg, workspacePath st
 	}
 	if out.Operation == "sast" {
 		out.ScanKind = "sast"
+	}
+	if out.ScanKind == "dast" {
+		out.SourcePath = ""
 	}
 
 	// Normalize TemplateID
@@ -197,11 +292,14 @@ func GroundDirectiveAssignment(in DirectiveAssignment, userMsg, workspacePath st
 		}
 	}
 
-	// Validate QuickGates
+	// Validate QuickGates (and fill deterministically from explicit G1..G6 / S1..S5 mentions if omitted)
 	for _, gid := range in.QuickGates {
 		if spec, ok := GateSpecByID(gid); ok {
 			out.QuickGates = appendUnique(out.QuickGates, spec.ID)
 		}
+	}
+	if len(out.QuickGates) == 0 {
+		out.QuickGates = extractExplicitGateIDs(userMsg)
 	}
 
 	// Ground ExcludePaths (must actually be referenced in userMsg)

@@ -1260,6 +1260,68 @@ def _call_artex_mcp(tool_name: str, arguments: dict[str, Any], timeout: int = 12
         return None
 
 
+_TASK_WS_RE = re.compile(r"(?:^|/)shared/tasks/task-(\d+)(?:/|$)", re.IGNORECASE)
+_CONV_WS_RE = re.compile(r"(?:^|/)shared/chats/conv-(\d+)(?:/|$)", re.IGNORECASE)
+
+
+def _is_legacy_unscoped_workspace_path(ws_path: str) -> bool:
+    """Return True for legacy global shared upload folders that mix files across unrelated tasks."""
+    raw = (ws_path or "").strip()
+    if not raw:
+        return False
+    norm = raw.replace("\\", "/").rstrip("/").lower()
+    if norm in ("/workspace/shared", "shared"):
+        return True
+    for legacy in ("/shared/uploads", "/shared/uploaded-folder"):
+        if norm.endswith(legacy) or (legacy + "/") in norm:
+            return True
+    return False
+
+
+def _is_workspace_safe_for_task(ws_path: str, task_id: int, explicit: bool = False) -> bool:
+    """Enforce strict task-level workspace isolation in Report Studio."""
+    raw = (ws_path or "").strip()
+    if not raw:
+        return False
+    if _is_legacy_unscoped_workspace_path(raw):
+        return False
+    norm = raw.replace("\\", "/")
+    m_task = _TASK_WS_RE.search(norm)
+    if m_task:
+        try:
+            owner_tid = int(m_task.group(1))
+        except Exception:
+            return False
+        return int(task_id or 0) > 0 and owner_tid == int(task_id)
+    m_conv = _CONV_WS_RE.search(norm)
+    if m_conv and int(task_id or 0) > 0 and not explicit:
+        # Pre-task chat folder should not bleed across unrelated tasks unless explicitly requested.
+        return False
+    if "/shared/drafts/" in norm.lower() and int(task_id or 0) > 0 and not explicit:
+        return False
+    return True
+
+
+def _discover_task_isolated_workspace(task_id: int) -> str:
+    """Return /workspace/shared/tasks/task-<id>/<asset-slug> if present on disk."""
+    tid = int(task_id or 0)
+    if tid <= 0:
+        return ""
+    task_root = WORKSPACE_HOST_DIR / "shared" / "tasks" / f"task-{tid}"
+    if not task_root.is_dir():
+        return ""
+    try:
+        subdirs = sorted(
+            [p for p in task_root.iterdir() if p.is_dir() and not p.name.startswith(".")],
+            key=lambda p: (1 if p.name == "general" else 0, p.name.lower()),
+        )
+        if subdirs:
+            return f"/workspace/shared/tasks/task-{tid}/{subdirs[0].name}"
+        return f"/workspace/shared/tasks/task-{tid}"
+    except Exception:
+        return ""
+
+
 def _resolve_host_workspace_path(ws_path: str) -> Optional[Path]:
     raw = (ws_path or "").strip()
     if not raw:
@@ -3483,21 +3545,15 @@ def harvest_task_dossier(
         )
         evidence_images = [p.name for p in imgs[:12]]
 
-    # Guard against cross-task contamination from leftover files in /workspace/shared/uploads/
-    if resolved_ws and not (workspace_path or "").strip() and "/shared/uploads" in resolved_ws.replace("\\", "/").lower():
-        ws_base_chk = os.path.basename(resolved_ws.rstrip("/\\")).lower()
-        task_corpus_chk = "\n".join(
-            [
-                str(briefing.get("task_title") or ""),
-                str(briefing.get("task_description") or ""),
-                str(briefing.get("task_goal") or ""),
-                str(extra_notes or ""),
-            ]
-            + [str(f.get("name") or "") + " " + str(f.get("summary") or "") + " " + str(f.get("evidence") or "") for f in detailed_findings]
-            + [str(fc.get("summary") or fc) for fc in (facts if isinstance(facts, list) else [])]
-        ).lower()
-        if ws_base_chk and ws_base_chk not in task_corpus_chk:
-            resolved_ws = ""
+    # Strict cross-task workspace isolation guard:
+    # 1. NEVER harvest legacy global /workspace/shared/uploads or /workspace/shared/uploaded-folder.
+    # 2. NEVER harvest another task's /workspace/shared/tasks/task-<other_id>/ folder.
+    # 3. Prefer this task's own isolated /workspace/shared/tasks/task-<resolved_tid>/<asset>/ folder.
+    explicit_ws = bool((workspace_path or "").strip())
+    if resolved_ws and not _is_workspace_safe_for_task(resolved_ws, resolved_tid, explicit=explicit_ws):
+        resolved_ws = ""
+    if not resolved_ws and resolved_tid > 0:
+        resolved_ws = _discover_task_isolated_workspace(resolved_tid)
 
     ws_snapshot = _harvest_workspace_files(resolved_ws) if resolved_ws else {"path": "", "files": []}
 

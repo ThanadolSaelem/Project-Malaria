@@ -651,12 +651,28 @@ func (s *Server) runTargetAssessment(ctx context.Context, params targetAssessmen
 		if linkedConv == 0 && tid > 0 && params.EnsureConversation {
 			linkedConv, _, _ = s.ensureLinkedConversation(tid, primaryTarget, existingLink.ScopeSentryProjectID, existingLink.ScopeSentryTaskID, cid, params.ConversationAgent)
 		}
+		isolatedWS := strings.TrimSpace(params.WorkspacePath)
+		if isolatedWS == "" || isLegacyUnscopedSharedPath(isolatedWS) || (tid > 0 && !workspacePathBelongsToScope(isolatedWS, tid, linkedConv)) {
+			if tid > 0 {
+				primaryWS, _ := ensureTaskAssetsWorkspaces(tid, targets)
+				if primaryWS != "" {
+					if linkedConv > 0 {
+						migrateConvUploadsToTaskWorkspace(linkedConv, primaryWS)
+					}
+					isolatedWS = primaryWS
+				} else {
+					isolatedWS = ""
+				}
+			} else {
+				isolatedWS = ""
+			}
+		}
 		if tid > 0 && (params.EnsureConversation || linkedConv > 0) {
 			_ = s.saveSharedContext(sharedWorkspaceContext{
 				TaskID:         tid,
 				ConversationID: linkedConv,
 				Target:         primaryTarget,
-				WorkspacePath:  params.WorkspacePath,
+				WorkspacePath:  isolatedWS,
 				Source:         "start_target_assessment",
 			})
 		}
@@ -830,12 +846,30 @@ func (s *Server) runTargetAssessment(ctx context.Context, params targetAssessmen
 		}
 	}
 
+	// Auto-create isolated per-task + per-asset workspace folders (/workspace/shared/tasks/task-<id>/<asset-slug>/)
+	// and migrate any pre-task uploads from this conversation into the new task folder.
+	effectiveWS := strings.TrimSpace(params.WorkspacePath)
+	if isLegacyUnscopedSharedPath(effectiveWS) || (artexTaskID > 0 && !workspacePathBelongsToScope(effectiveWS, artexTaskID, convID)) {
+		effectiveWS = ""
+	}
+	if artexTaskID > 0 {
+		primaryWS, _ := ensureTaskAssetsWorkspaces(artexTaskID, targets)
+		if primaryWS != "" {
+			if convID > 0 {
+				migrateConvUploadsToTaskWorkspace(convID, primaryWS)
+			}
+			if effectiveWS == "" || strings.Contains(filepath.ToSlash(effectiveWS), "/shared/chats/conv-") {
+				effectiveWS = primaryWS
+			}
+		}
+	}
+
 	if artexTaskID > 0 && (convID > 0 || params.EnsureConversation) {
 		_ = s.saveSharedContext(sharedWorkspaceContext{
 			TaskID:         artexTaskID,
 			ConversationID: convID,
 			Target:         primaryTarget,
-			WorkspacePath:  params.WorkspacePath,
+			WorkspacePath:  effectiveWS,
 			Source:         "start_target_assessment",
 		})
 	}
@@ -885,11 +919,11 @@ type autoPipelineResult struct {
 func firstWorkspacePathFromAttachments(atts []chatAttachment) string {
 	for _, a := range atts {
 		p := strings.TrimSpace(a.Path)
-		if strings.HasPrefix(p, sharedWorkspaceRoot) {
+		if strings.HasPrefix(p, sharedWorkspaceRoot) && !isLegacyUnscopedSharedPath(p) {
 			return p
 		}
 		abs := strings.TrimSpace(a.Abs)
-		if strings.HasPrefix(abs, sharedWorkspaceRoot) {
+		if strings.HasPrefix(abs, sharedWorkspaceRoot) && !isLegacyUnscopedSharedPath(abs) {
 			return abs
 		}
 	}
@@ -908,13 +942,14 @@ func (s *Server) ensureAutoPipelineWithEngine(ctx context.Context, prompt, works
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return nil, fmt.Errorf("server unavailable")
 	}
+	// NEVER fall back to global shared_context.WorkspacePath here — only use an explicit
+	// argument or an attachment from THIS turn so unrelated tasks can never cross-contaminate.
 	wsPath := strings.TrimSpace(workspacePath)
-	if wsPath == "" {
-		wsPath = firstWorkspacePathFromAttachments(atts)
+	if isLegacyUnscopedSharedPath(wsPath) {
+		wsPath = ""
 	}
 	if wsPath == "" {
-		cur := s.loadSharedContext()
-		wsPath = strings.TrimSpace(cur.WorkspacePath)
+		wsPath = firstWorkspacePathFromAttachments(atts)
 	}
 
 	targets := s.extractUnlinkedChatTargets(convID, prompt)
@@ -946,11 +981,17 @@ func (s *Server) ensureAutoPipelineWithEngine(ctx context.Context, prompt, works
 		if err != nil {
 			return nil, err
 		}
+		finalWS := wsPath
+		if res.TaskID > 0 {
+			if iso := s.resolveTaskIsolatedWorkspace(res.TaskID, targets[0]); iso != "" && (finalWS == "" || strings.Contains(filepath.ToSlash(finalWS), "/shared/chats/conv-")) {
+				finalWS = iso
+			}
+		}
 		return &autoPipelineResult{
 			TaskID:           res.TaskID,
 			ConversationID:   res.ConversationID,
 			Target:           strings.Join(targets, ", "),
-			WorkspacePath:    wsPath,
+			WorkspacePath:    finalWS,
 			Created:          !res.AlreadyOnboarded,
 			AlreadyOnboarded: res.AlreadyOnboarded,
 			Routes:           res.Routes,
@@ -963,18 +1004,22 @@ func (s *Server) ensureAutoPipelineWithEngine(ctx context.Context, prompt, works
 			for _, l := range links {
 				if l.TaskID != nil && *l.TaskID > 0 {
 					if _, ok := s.m.Task(strconv.FormatInt(*l.TaskID, 10)); ok {
+						taskWS := wsPath
+						if taskWS == "" || !workspacePathBelongsToScope(taskWS, *l.TaskID, convID) {
+							taskWS = s.resolveTaskIsolatedWorkspace(*l.TaskID, l.Target)
+						}
 						_ = s.saveSharedContext(sharedWorkspaceContext{
 							TaskID:         *l.TaskID,
 							ConversationID: convID,
 							Target:         l.Target,
-							WorkspacePath:  wsPath,
+							WorkspacePath:  taskWS,
 							Source:         "auto_pipeline",
 						})
 						return &autoPipelineResult{
 							TaskID:           *l.TaskID,
 							ConversationID:   convID,
 							Target:           l.Target,
-							WorkspacePath:    wsPath,
+							WorkspacePath:    taskWS,
 							Created:          false,
 							AlreadyOnboarded: true,
 						}, nil
@@ -1025,9 +1070,19 @@ func (s *Server) ensureAutoPipelineWithEngine(ctx context.Context, prompt, works
 	s.engine.Pause(t.ID, agent.AbortPausedByUser)
 	_ = s.m.ApplyTaskPause(t.ID)
 
-	targetLabel := wsPath
-	if targetLabel == "" {
-		targetLabel = label
+	targetLabel := label
+	if tid > 0 {
+		if isoDir, ierr := ensureTaskAssetWorkspace(tid, targetLabel); ierr == nil && isoDir != "" {
+			if convID > 0 {
+				migrateConvUploadsToTaskWorkspace(convID, isoDir)
+			}
+			if wsPath == "" || strings.Contains(filepath.ToSlash(wsPath), "/shared/chats/conv-") {
+				wsPath = isoDir
+			}
+		}
+	}
+	if wsPath != "" && targetLabel == "" {
+		targetLabel = wsPath
 	}
 	if convID > 0 {
 		_ = s.m.pg.UpsertConversationLink(db.ConversationLink{
@@ -1108,9 +1163,12 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 	if c.LLMProfileID != nil && *c.LLMProfileID > 0 {
 		convProfileID = *c.LLMProfileID
 	}
+	// STRICT ISOLATION: NEVER inherit global scNow.WorkspacePath across unrelated chats/tasks!
+	// Only accept a workspace path explicitly attached in THIS turn.
 	wsPath := firstWorkspacePathFromAttachments(atts)
-	if wsPath == "" {
-		wsPath = strings.TrimSpace(scNow.WorkspacePath)
+	sastWsPath := ""
+	if wsPath != "" && hasAnalyzableSourceFiles(wsPath) {
+		sastWsPath = wsPath
 	}
 	fallbackTargets := s.extractUnlinkedChatTargets(c.ID, userMsg)
 
@@ -1119,6 +1177,7 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 	// 2. Chat Only mode strictly blocks task creation / active scanning.
 	// 3. Quick Scan & Deep Scan modes act directly when a target/workspace/attachment is present.
 	effEngine := strings.ToLower(strings.TrimSpace(scNow.ScanEngine))
+	explicitSlashCmd := strings.HasPrefix(strings.TrimSpace(userMsg), "/")
 	if hard, decided := quickscan.CheckHardIntentControls(userMsg, scNow.ScanEngine); decided {
 		if !hard.ShouldCreateTask {
 			return chatOnlyIntentGuard(hard, scNow.ScanEngine)
@@ -1134,34 +1193,96 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 	}
 
 	if effEngine == "quick" {
-		// Run the single Quick Scan LLM dispatcher to extract grounded targets/gates/excludes/auth
-		// (parameter extraction only — never vetoes the operator's explicit Quick Scan mode).
-		if len(fallbackTargets) > 0 || wsPath != "" || strings.Contains(strings.ToLower(userMsg), "sast") || strings.Contains(strings.ToLower(userMsg), "quick scan") || strings.HasPrefix(strings.TrimSpace(userMsg), "/") {
-			assigned := s.parseQuickScanDirectiveWithLLM(ctx, userMsg, wsPath, fallbackTargets, scNow.ComplianceTemplate, scNow.ScanMode, convProfileID)
-			if assigned.TargetURL != "" || assigned.SourcePath != "" {
+		// Pure status/summary questions (e.g. "สถานะการตรวจสอบเป็นยังไงบ้าง") with no new
+		// targets or code uploads must NEVER auto-launch a Quick Scan (especially not SAST!).
+		if !explicitSlashCmd && len(fallbackTargets) == 0 && sastWsPath == "" && isStatusOrQuestionOnlyMsg(userMsg) {
+			return ""
+		}
+
+		// If the operator explicitly asks to expand/re-run DAST or specific gates (e.g. "ขยายไป DAST G4-G6")
+		// on a conversation that is ALREADY linked to a task, resolve that linked task's target
+		// so DAST runs cleanly on the existing asset instead of falling back to SAST!
+		lowMsg := strings.ToLower(strings.TrimSpace(userMsg))
+		wantsFollowupDAST := strings.Contains(lowMsg, "dast") ||
+			strings.Contains(lowMsg, "ขยายไป") ||
+			strings.Contains(lowMsg, "retest") ||
+			strings.Contains(lowMsg, "test_only") ||
+			strings.Contains(lowMsg, "explore_only") ||
+			strings.Contains(lowMsg, "g1") || strings.Contains(lowMsg, "g2") ||
+			strings.Contains(lowMsg, "g3") || strings.Contains(lowMsg, "g4") ||
+			strings.Contains(lowMsg, "g5") || strings.Contains(lowMsg, "g6")
+		wantsExplicitSAST := strings.Contains(lowMsg, "sast") ||
+			strings.Contains(lowMsg, "ตรวจโค้ด") ||
+			strings.Contains(lowMsg, "สแกนโค้ด") ||
+			strings.Contains(lowMsg, "source code")
+
+		effectiveTargets := append([]string(nil), fallbackTargets...)
+		var linkedTaskID int64
+		if len(effectiveTargets) == 0 && (wantsFollowupDAST || wantsExplicitSAST || explicitSlashCmd) {
+			if links, lerr := s.m.pg.ListConversationLinks(c.ID); lerr == nil {
+				for _, l := range links {
+					if l.TaskID != nil && *l.TaskID > 0 {
+						linkedTaskID = *l.TaskID
+						if wantsFollowupDAST && strings.TrimSpace(l.Target) != "" {
+							effectiveTargets = append(effectiveTargets, strings.TrimSpace(l.Target))
+						}
+						if wantsExplicitSAST && sastWsPath == "" {
+							if taskDir := s.resolveExistingTaskWorkspace(*l.TaskID); taskDir != "" && hasAnalyzableSourceFiles(taskDir) {
+								sastWsPath = taskDir
+							}
+						}
+						break
+					}
+				}
+			}
+		}
+
+		// Run the single Quick Scan LLM dispatcher ONLY when we have a grounded target,
+		// a source-containing workspace for THIS turn/task, or an explicit slash/scan directive.
+		if len(effectiveTargets) > 0 || sastWsPath != "" || wantsExplicitSAST || strings.Contains(lowMsg, "quick scan") || explicitSlashCmd {
+			assigned := s.parseQuickScanDirectiveWithLLM(ctx, userMsg, sastWsPath, effectiveTargets, scNow.ComplianceTemplate, scNow.ScanMode, convProfileID)
+			// Honor explicit should_start_scan=false from dispatcher unless operator used a slash command.
+			if !explicitSlashCmd && assigned.ShouldStartScan != nil && !*assigned.ShouldStartScan {
+				return ""
+			}
+			// Guard: NEVER run SAST on a legacy global folder or a non-code (image/PDF only) path!
+			if assigned.ScanKind == "sast" {
+				if assigned.SourcePath == "" || isLegacyUnscopedSharedPath(assigned.SourcePath) || !hasAnalyzableSourceFiles(assigned.SourcePath) {
+					return ""
+				}
+			}
+			if (assigned.ScanKind == "dast" && assigned.TargetURL != "") || (assigned.ScanKind == "sast" && assigned.SourcePath != "") {
 				// Ensure the task exists cleanly (paused for Deep Scan) before assigning Quick Scan.
 				var tid int64
 				var taskObj *Task
 				if assigned.ScanKind == "dast" && assigned.TargetURL != "" {
-					targets := append([]string{assigned.TargetURL}, assigned.ExtraURLs...)
-					res, rerr := s.runTargetAssessment(ctx, targetAssessmentParams{
-						Targets:            targets,
-						Goal:               fmt.Sprintf("Quick Scan (%s) on %s: %s", assigned.Operation, assigned.TargetURL, firstLine(userMsg, 220)),
-						LaunchScopeSentry:  false,
-						LaunchArtexTask:    true,
-						PauseArtexTask:     true, // keep Deep Scan workers paused; Quick Scan runs below with full LLM-assigned params
-						SeedFirstIntent:    false,
-						AttachExisting:     false,
-						EnsureConversation: true,
-						ConversationID:     c.ID,
-						ConversationAgent:  c.AgentKey,
-						WorkspacePath:      wsPath,
-						LLMProfileID:       convProfileID,
-						ScanEngineOverride: "quick",
-					})
-					if rerr == nil && res != nil && res.TaskID > 0 {
-						tid = res.TaskID
-						taskObj, _ = s.m.Task(strconv.FormatInt(tid, 10))
+					if linkedTaskID > 0 && len(fallbackTargets) == 0 {
+						if existingT, ok := s.m.Task(strconv.FormatInt(linkedTaskID, 10)); ok && existingT != nil {
+							tid = linkedTaskID
+							taskObj = existingT
+						}
+					}
+					if tid <= 0 {
+						targets := append([]string{assigned.TargetURL}, assigned.ExtraURLs...)
+						res, rerr := s.runTargetAssessment(ctx, targetAssessmentParams{
+							Targets:            targets,
+							Goal:               fmt.Sprintf("Quick Scan (%s) on %s: %s", assigned.Operation, assigned.TargetURL, firstLine(userMsg, 220)),
+							LaunchScopeSentry:  false,
+							LaunchArtexTask:    true,
+							PauseArtexTask:     true, // keep Deep Scan workers paused; Quick Scan runs below with full LLM-assigned params
+							SeedFirstIntent:    false,
+							AttachExisting:     false,
+							EnsureConversation: true,
+							ConversationID:     c.ID,
+							ConversationAgent:  c.AgentKey,
+							WorkspacePath:      wsPath,
+							LLMProfileID:       convProfileID,
+							ScanEngineOverride: "quick",
+						})
+						if rerr == nil && res != nil && res.TaskID > 0 {
+							tid = res.TaskID
+							taskObj, _ = s.m.Task(strconv.FormatInt(tid, 10))
+						}
 					}
 				} else {
 					res, rerr := s.ensureAutoPipelineWithEngine(ctx, userMsg, assigned.SourcePath, c.ID, c.AgentKey, atts, true, "quick", convProfileID)
@@ -1176,13 +1297,17 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 					if convProfileID > 0 {
 						quickPID = convProfileID
 					}
+					profSource := ""
+					if assigned.ScanKind == "sast" {
+						profSource = assigned.SourcePath
+					}
 					prof := db.TaskScanProfile{
 						TaskID:              tid,
 						ScanMode:            assigned.Operation,
 						ScanEngine:          "quick",
 						QuickModelProfileID: quickPID,
 						QuickGates:          assigned.QuickGates,
-						SourcePath:          assigned.SourcePath,
+						SourcePath:          profSource,
 						BundleID:            scNow.BundleID,
 					}
 					_ = s.m.pg.UpsertTaskScanProfile(prof)
@@ -1191,7 +1316,7 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 						ScanEngine:          "quick",
 						TargetURL:           assigned.TargetURL,
 						ExtraURLs:           assigned.ExtraURLs,
-						SourcePath:          assigned.SourcePath,
+						SourcePath:          profSource,
 						UserInstruction:     userMsg,
 						BundleID:            scNow.BundleID,
 						TemplateID:          assigned.TemplateID,
@@ -1348,8 +1473,15 @@ func (s *Server) toolGenerateTaskReport() actool.CoreTool {
 				tid = active.TaskID
 			}
 			wsPath := strings.TrimSpace(a.WorkspacePath)
-			if wsPath == "" {
-				wsPath = active.WorkspacePath
+			if isLegacyUnscopedSharedPath(wsPath) {
+				wsPath = ""
+			}
+			if wsPath == "" && tid > 0 {
+				if active.TaskID == tid && workspacePathBelongsToScope(active.WorkspacePath, tid, 0) {
+					wsPath = active.WorkspacePath
+				} else {
+					wsPath = s.resolveExistingTaskWorkspace(tid)
+				}
 			}
 
 			payload, _ := json.Marshal(map[string]any{

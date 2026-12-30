@@ -285,17 +285,35 @@ func (s *Server) startQuickScan(
 	if sourcePath == "" && prof != nil {
 		sourcePath = strings.TrimSpace(prof.SourcePath)
 	}
+	// Auto-provision isolated per-task + per-asset folder so every Quick Scan task has a clean workspace.
+	if taskID > 0 {
+		assetLabel := targetURL
+		if assetLabel == "" {
+			assetLabel = filepath.Base(sourcePath)
+		}
+		_, _ = ensureTaskAssetWorkspace(taskID, assetLabel)
+	}
+	if isSAST && isLegacyUnscopedSharedPath(sourcePath) {
+		return nil, fmt.Errorf("refused SAST on legacy global shared folder %q — upload source code inside this task's isolated folder instead", sourcePath)
+	}
 	if isSAST && sourcePath == "" {
-		// Fall back to task's workspace directory if source files were uploaded/cloned there.
-		candDir := filepath.Join(sharedWorkspaceRoot, fmt.Sprintf("task-%d", taskID))
-		if fi, err := os.Stat(candDir); err == nil && fi.IsDir() {
-			sourcePath = candDir
-		} else if targetURL != "" && (strings.HasSuffix(strings.ToLower(targetURL), ".git") || strings.Contains(strings.ToLower(targetURL), "github.com/") || strings.Contains(strings.ToLower(targetURL), "gitlab.com/")) {
-			sourcePath = targetURL
+		// Fall back strictly to THIS task's isolated workspace directory if source files were uploaded/cloned there.
+		if isoDir := s.resolveExistingTaskWorkspace(taskID); isoDir != "" && hasAnalyzableSourceFiles(isoDir) {
+			sourcePath = isoDir
+		} else {
+			candDir := filepath.Join(sharedWorkspaceRoot, fmt.Sprintf("task-%d", taskID))
+			if fi, err := os.Stat(candDir); err == nil && fi.IsDir() && hasAnalyzableSourceFiles(candDir) {
+				sourcePath = candDir
+			} else if targetURL != "" && (strings.HasSuffix(strings.ToLower(targetURL), ".git") || strings.Contains(strings.ToLower(targetURL), "github.com/") || strings.Contains(strings.ToLower(targetURL), "gitlab.com/")) {
+				sourcePath = targetURL
+			}
 		}
 	}
 	if isSAST && sourcePath == "" {
-		return nil, fmt.Errorf("task #%d requires source_path (local directory or git URL) for SAST Quick Scan", taskID)
+		return nil, fmt.Errorf("task #%d requires source_path (local directory with source files or git URL) for SAST Quick Scan", taskID)
+	}
+	if isSAST && !strings.Contains(sourcePath, "://") && !hasAnalyzableSourceFiles(sourcePath) {
+		return nil, fmt.Errorf("task #%d source_path %q contains no analyzable source code files (images/documents only)", taskID, sourcePath)
 	}
 	if !isSAST && targetURL == "" {
 		return nil, fmt.Errorf("task #%d has no target URL to scan", taskID)
@@ -1215,6 +1233,9 @@ func (s *Server) toolAssignQuickScanPipeline() actool.CoreTool {
 					return actool.Errorf(fmt.Sprintf("create task failed: %v", terr)), nil
 				}
 				tid, _ = strconv.ParseInt(tNew.ID, 10, 64)
+				if tid > 0 {
+					_, _ = ensureTaskAssetWorkspace(tid, label)
+				}
 				s.seed(tNew, desc+" "+goal)
 				s.engine.Pause(tNew.ID, agent.AbortPausedByUser)
 				_ = s.m.ApplyTaskPause(tNew.ID)

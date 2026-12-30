@@ -2005,6 +2005,19 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("[task] created task #%s «%s» goal: %s", t.ID, req.Description, req.Goal)
+	// Auto-create isolated per-task + per-asset workspace folder(s) under /workspace/shared/tasks/task-<id>/<asset-slug>/
+	if taskNum, perr := strconv.ParseInt(t.ID, 10, 64); perr == nil && taskNum > 0 {
+		extractedTargets := s.extractUnlinkedChatTargets(0, req.Description+" "+req.Goal)
+		if len(extractedTargets) > 0 {
+			_, _ = ensureTaskAssetsWorkspaces(taskNum, extractedTargets)
+		} else {
+			label := strings.TrimSpace(req.Name)
+			if label == "" {
+				label = strings.TrimSpace(req.Description)
+			}
+			_, _ = ensureTaskAssetWorkspace(taskNum, label)
+		}
+	}
 	// Task credentials (#3): rows land after the task row commits; a bad entry
 	// fails the whole request so the UI never shows a half-configured task.
 	if len(req.Credentials) > 0 {

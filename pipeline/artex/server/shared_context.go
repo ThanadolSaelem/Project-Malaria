@@ -88,8 +88,18 @@ func (s *Server) saveSharedContext(state sharedWorkspaceContext) error {
 	prev := s.loadSharedContext()
 	state.Target = strings.TrimSpace(state.Target)
 	state.WorkspacePath = strings.TrimSpace(state.WorkspacePath)
-	if state.WorkspacePath == "" && prev.WorkspacePath != "" && (state.TaskID == 0 || state.TaskID == prev.TaskID || prev.TaskID == 0) {
-		state.WorkspacePath = prev.WorkspacePath
+	if isLegacyUnscopedSharedPath(state.WorkspacePath) {
+		state.WorkspacePath = ""
+	}
+	if state.WorkspacePath == "" && prev.WorkspacePath != "" && !isLegacyUnscopedSharedPath(prev.WorkspacePath) {
+		sameTask := state.TaskID > 0 && state.TaskID == prev.TaskID
+		samePreTaskConv := state.TaskID == 0 && prev.TaskID == 0 && state.ConversationID > 0 && state.ConversationID == prev.ConversationID
+		if (sameTask || samePreTaskConv) && workspacePathBelongsToScope(prev.WorkspacePath, state.TaskID, state.ConversationID) {
+			state.WorkspacePath = prev.WorkspacePath
+		}
+	}
+	if state.WorkspacePath == "" && state.TaskID > 0 {
+		state.WorkspacePath = s.resolveExistingTaskWorkspace(state.TaskID)
 	}
 	if state.BundleID == 0 && prev.BundleID > 0 && state.Source != "bundle_clear" {
 		state.BundleID = prev.BundleID
@@ -812,10 +822,33 @@ func (s *Server) buildSharedBriefing(taskID, convID int64, maxTurns int) sharedB
 		maxTurns = 6
 	}
 
+	// Strictly scope WorkspacePath to the requested task/conversation — NEVER leak
+	// another task's active.WorkspacePath or legacy global /shared/uploads|uploaded-folder!
+	scopedWS := ""
+	if taskID > 0 {
+		if s.m != nil && s.m.pg != nil {
+			if prof, perr := s.m.pg.GetTaskScanProfile(taskID); perr == nil && prof != nil {
+				if sp := strings.TrimSpace(prof.SourcePath); sp != "" && workspacePathBelongsToScope(sp, taskID, convID) {
+					scopedWS = sp
+				}
+			}
+		}
+		if scopedWS == "" && active.TaskID == taskID && workspacePathBelongsToScope(active.WorkspacePath, taskID, convID) {
+			scopedWS = strings.TrimSpace(active.WorkspacePath)
+		}
+		if scopedWS == "" {
+			scopedWS = s.resolveExistingTaskWorkspace(taskID)
+		}
+	} else if convID > 0 {
+		if active.ConversationID == convID && active.TaskID == 0 && workspacePathBelongsToScope(active.WorkspacePath, 0, convID) {
+			scopedWS = strings.TrimSpace(active.WorkspacePath)
+		}
+	}
+
 	resp := sharedBriefingResponse{
 		TaskID:         taskID,
 		ConversationID: convID,
-		WorkspacePath:  active.WorkspacePath,
+		WorkspacePath:  scopedWS,
 	}
 
 	if taskID <= 0 && convID <= 0 && resp.WorkspacePath == "" {
@@ -826,7 +859,7 @@ func (s *Server) buildSharedBriefing(taskID, convID int64, maxTurns int) sharedB
 		if t, ok := s.m.Task(strconv.FormatInt(taskID, 10)); ok && t != nil {
 			sum := s.summarizeSharedTask(t)
 			resp.Target = sum.Target
-			if resp.Target == "" {
+			if resp.Target == "" && active.TaskID == taskID {
 				resp.Target = active.Target
 			}
 			resp.CompanyName = sum.CompanyName
