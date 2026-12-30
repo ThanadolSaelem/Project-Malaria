@@ -1,0 +1,79 @@
+package server
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/Autumn-27/artex/agent"
+)
+
+func TestRecordFactBoundToAutoAndPentestWithTaskIDSchema(t *testing.T) {
+	seeds := agent.BuiltinToolSeeds()
+	var rf *agent.ToolSeed
+	for i := range seeds {
+		if seeds[i].Key == "record_fact" {
+			rf = &seeds[i]
+			break
+		}
+	}
+	if rf == nil {
+		t.Fatal("record_fact not found in BuiltinToolSeeds")
+	}
+	for _, want := range []string{"worker", "mainagent", "auto", "pentest"} {
+		if !contains(rf.Agents, want) {
+			t.Errorf("record_fact default agents = %v, missing %q", rf.Agents, want)
+		}
+	}
+	props, _ := rf.Schema["properties"].(map[string]any)
+	if _, ok := props["task_id"]; !ok {
+		t.Errorf("record_fact schema missing optional task_id property for /chat persistence")
+	}
+}
+
+func TestEvaluatePreReportPersistenceGate(t *testing.T) {
+	// Case 1: Chat ran 43 Bash/tool calls (like Task #63) with 0 report_finding and 0 record_fact -> MUST trigger gate!
+	blocked := evaluatePreReportPersistenceGate(63, chatPersistenceCounts{
+		TechToolCalls:        43,
+		ReportFindingCalls:   0,
+		RecordFactCalls:      0,
+		ExistingTaskFindings: 3,
+		ExistingTaskFacts:    4,
+	})
+	if blocked == nil {
+		t.Fatal("expected pre-report persistence gate to trigger when tech calls >= 3 and 0 findings/facts recorded in chat")
+	}
+	if blocked["needs_persistence"] != true || blocked["ok"] != false {
+		t.Fatalf("unexpected gate payload: %v", blocked)
+	}
+	instr, _ := blocked["instruction"].(string)
+	if !strings.Contains(instr, "report_finding") || !strings.Contains(instr, "record_fact") || !strings.Contains(instr, "confirm_all_persisted=true") {
+		t.Fatalf("gate instruction missing required guidance: %s", instr)
+	}
+
+	// Case 2: Once agent persisted at least one finding -> gate passes!
+	if got := evaluatePreReportPersistenceGate(63, chatPersistenceCounts{
+		TechToolCalls:      12,
+		ReportFindingCalls: 1,
+		RecordFactCalls:    0,
+	}); got != nil {
+		t.Fatalf("expected gate to allow report once report_finding was called, got %v", got)
+	}
+
+	// Case 3: Once agent persisted at least one fact -> gate passes!
+	if got := evaluatePreReportPersistenceGate(63, chatPersistenceCounts{
+		TechToolCalls:      5,
+		ReportFindingCalls: 0,
+		RecordFactCalls:    1,
+	}); got != nil {
+		t.Fatalf("expected gate to allow report once record_fact was called, got %v", got)
+	}
+
+	// Case 4: Pure report generation request with <3 tech calls in chat -> gate passes!
+	if got := evaluatePreReportPersistenceGate(63, chatPersistenceCounts{
+		TechToolCalls:      2,
+		ReportFindingCalls: 0,
+		RecordFactCalls:    0,
+	}); got != nil {
+		t.Fatalf("expected gate to allow report with <3 tech calls, got %v", got)
+	}
+}

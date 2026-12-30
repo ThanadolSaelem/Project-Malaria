@@ -1433,32 +1433,35 @@ func (s *Server) toolListReportTemplates() actool.CoreTool {
 func (s *Server) toolGenerateTaskReport() actool.CoreTool {
 	return wrTool(
 		"generate_task_report",
-		"Launch a deep, template-driven Word (.docx) and Markdown (.md) technical report generation job for an ARTEX Mission Task via Report Studio's multi-pass Section-by-Section Completeness Gate. Runs asynchronously on the backend by default (wait=false) so it returns immediately with job_id and report_tab_url (/function/tasks/detail?id=<tid>&tab=report) without hitting tool/turn timeouts, and automatically deduplicates if a job for this task is already running.",
+		"Launch a deep, template-driven Word (.docx) and Markdown (.md) technical report generation job for an ARTEX Mission Task via Report Studio's multi-pass Section-by-Section Completeness Gate. Runs asynchronously on the backend by default (wait=false) so it returns immediately with job_id and report_tab_url (/function/tasks/detail?id=<tid>&tab=report) without hitting tool/turn timeouts, and automatically deduplicates if a job for this task is already running. IMPORTANT: Before calling this tool, ensure all newly confirmed vulnerabilities and technical discoveries from this chat are persisted via report_finding and record_fact.",
 		objSchema(map[string]any{
-			"task_id":        strParam("optional ARTEX task id (defaults to the current conversation's linked task or active shared task)"),
-			"template_id":    strParam("optional template id from list_report_templates (defaults to the user's default template)"),
-			"model":          strParam("optional model alias to write sections (default: orchestrator)"),
-			"workspace_path": strParam("optional shared /workspace/... folder path to include per-file inventory in the report"),
-			"extra_notes":    strParam("optional focus notes or key highlights to emphasize in the report"),
-			"title":          strParam("optional custom report title"),
-			"wait":           map[string]any{"type": "boolean", "description": "optional: wait synchronously until generation completes (default false; keep false to avoid context deadline exceeded)"},
+			"task_id":               strParam("optional ARTEX task id (defaults to the current conversation's linked task or active shared task)"),
+			"template_id":           strParam("optional template id from list_report_templates (defaults to the user's default template)"),
+			"model":                 strParam("optional model alias to write sections (default: orchestrator)"),
+			"workspace_path":        strParam("optional shared /workspace/... folder path to include per-file inventory in the report"),
+			"extra_notes":           strParam("optional focus notes or key highlights to emphasize in the report"),
+			"title":                 strParam("optional custom report title"),
+			"wait":                  map[string]any{"type": "boolean", "description": "optional: wait synchronously until generation completes (default false; keep false to avoid context deadline exceeded)"},
+			"confirm_all_persisted": map[string]any{"type": "boolean", "description": "optional: set true only after confirming zero new findings/facts remain unrecorded via report_finding/record_fact"},
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				TaskID        json.RawMessage `json:"task_id"`
-				TemplateID    string          `json:"template_id"`
-				Model         string          `json:"model"`
-				WorkspacePath string          `json:"workspace_path"`
-				ExtraNotes    string          `json:"extra_notes"`
-				Title         string          `json:"title"`
-				Wait          bool            `json:"wait"`
+				TaskID              json.RawMessage `json:"task_id"`
+				TemplateID          string          `json:"template_id"`
+				Model               string          `json:"model"`
+				WorkspacePath       string          `json:"workspace_path"`
+				ExtraNotes          string          `json:"extra_notes"`
+				Title               string          `json:"title"`
+				Wait                bool            `json:"wait"`
+				ConfirmAllPersisted bool            `json:"confirm_all_persisted"`
 			}
 			_ = json.Unmarshal(in, &a)
 
+			convID := intercept.ConvIDFromContext(ctx)
 			tid := parseProfileID(a.TaskID)
 			if tid <= 0 {
-				if cid := intercept.ConvIDFromContext(ctx); cid > 0 && s.m != nil && s.m.pg != nil {
-					if links, err := s.m.pg.ListConversationLinks(cid); err == nil {
+				if convID > 0 && s.m != nil && s.m.pg != nil {
+					if links, err := s.m.pg.ListConversationLinks(convID); err == nil {
 						for _, l := range links {
 							if l.TaskID != nil && *l.TaskID > 0 {
 								tid = *l.TaskID
@@ -1471,6 +1474,16 @@ func (s *Server) toolGenerateTaskReport() actool.CoreTool {
 			active := s.loadSharedContext()
 			if tid <= 0 {
 				tid = active.TaskID
+			}
+
+			// Pre-Report Persistence Gate: if this chat ran multiple technical probes
+			// (Bash/computer_use/ExecuteExtraTool/WebFetch) without recording ANY
+			// report_finding or record_fact in this chat, pause once and instruct the
+			// agent to persist new discoveries first (or confirm_all_persisted=true).
+			if !a.ConfirmAllPersisted && convID > 0 && tid > 0 {
+				if gateMsg := s.checkChatPreReportPersistence(convID, tid); gateMsg != nil {
+					return jsonResult(gateMsg)
+				}
 			}
 			wsPath := strings.TrimSpace(a.WorkspacePath)
 			if isLegacyUnscopedSharedPath(wsPath) {
@@ -1571,6 +1584,103 @@ func (s *Server) toolGenerateTaskReport() actool.CoreTool {
 			}
 			return actool.Text(string(raw)), nil
 		},
+	)
+}
+
+type chatPersistenceCounts struct {
+	TechToolCalls        int
+	ReportFindingCalls   int
+	RecordFactCalls      int
+	ExistingTaskFindings int
+	ExistingTaskFacts    int
+}
+
+// evaluatePreReportPersistenceGate enforces the Pre-Report Persistence Check:
+// if a /chat session ran >=3 technical probes (Bash/computer_use/ExecuteExtraTool/WebFetch)
+// without persisting ANY finding (`report_finding`) or fact (`record_fact`), return a
+// structured warning payload requiring the agent to persist discoveries first (or explicitly
+// confirm `confirm_all_persisted: true` when genuinely zero new findings/facts exist).
+func evaluatePreReportPersistenceGate(taskID int64, counts chatPersistenceCounts) map[string]any {
+	if taskID <= 0 || counts.TechToolCalls < 3 || counts.ReportFindingCalls > 0 || counts.RecordFactCalls > 0 {
+		return nil
+	}
+	return map[string]any{
+		"ok":                       false,
+		"needs_persistence":        true,
+		"task_id":                  taskID,
+		"tech_tool_calls_in_chat":  counts.TechToolCalls,
+		"report_finding_in_chat":   counts.ReportFindingCalls,
+		"record_fact_in_chat":      counts.RecordFactCalls,
+		"existing_task_findings":   counts.ExistingTaskFindings,
+		"existing_task_facts":      counts.ExistingTaskFacts,
+		"instruction": fmt.Sprintf(
+			"PRE-REPORT PERSISTENCE GATE: You executed %d technical investigation tool call(s) in this chat linked to Task #%d "+
+				"(DB currently has %d finding(s) and %d fact(s)), yet you called report_finding 0 times and record_fact 0 times in this conversation! "+
+				"Note: Task status 'Paused' ONLY pauses background Deep Scan workers — Task #%d's database is 100%% writable. "+
+				"BEFORE generating any report, call list_findings(task_id=%d), then persist every newly confirmed vulnerability via report_finding(task_id=%d, ...) "+
+				"and consolidate key technical observations (ports, banners, TLS/NTLM info, auth/negative checks) via record_fact(task_id=%d, ...). "+
+				"Once persisted — OR if you verified genuinely zero new findings/facts exist beyond what is already recorded — call generate_task_report(task_id=\"%d\", confirm_all_persisted=true).",
+			counts.TechToolCalls, taskID, counts.ExistingTaskFindings, counts.ExistingTaskFacts,
+			taskID, taskID, taskID, taskID, taskID,
+		),
+	}
+}
+
+func (s *Server) checkChatPreReportPersistence(convID, taskID int64) map[string]any {
+	if s == nil || s.m == nil || s.m.pg == nil || convID <= 0 || taskID <= 0 {
+		return nil
+	}
+	var c chatPersistenceCounts
+	_ = s.m.pg.QueryRow(`
+		SELECT
+			COALESCE(SUM(CASE WHEN tool IN ('Bash', 'computer_use', 'ExecuteExtraTool', 'WebFetch') THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN tool = 'report_finding' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN tool = 'record_fact' THEN 1 ELSE 0 END), 0)
+		FROM conversation_activities
+		WHERE conversation_id = $1 AND kind = 'tool_use'`, convID).Scan(&c.TechToolCalls, &c.ReportFindingCalls, &c.RecordFactCalls)
+	_ = s.m.pg.QueryRow(`SELECT COUNT(*) FROM findings WHERE task_id = $1`, taskID).Scan(&c.ExistingTaskFindings)
+	_ = s.m.pg.QueryRow(`
+		SELECT COUNT(*) FROM exploration_nodes n
+		JOIN tasks t ON t.exploration_id = n.exploration_id
+		WHERE t.id = $1 AND n.kind = 'fact'`, taskID).Scan(&c.ExistingTaskFacts)
+	return evaluatePreReportPersistenceGate(taskID, c)
+}
+
+// buildLinkedTaskPersistenceDirective injects a concise reminder on /chat turns linked
+// to an existing Mission Task so the agent always persists confirmed findings & facts
+// into the Task DB (even when background Deep Scan workers are Paused) before building reports.
+func (s *Server) buildLinkedTaskPersistenceDirective(convID int64, userMsg string) string {
+	if s == nil || s.m == nil || s.m.pg == nil || convID <= 0 {
+		return ""
+	}
+	var tid int64
+	var target string
+	err := s.m.pg.QueryRow(`
+		SELECT l.task_id, COALESCE(l.target, '')
+		FROM conversation_links l
+		JOIN tasks t ON t.id = l.task_id
+		WHERE l.conversation_id = $1 AND l.task_id IS NOT NULL AND t.deleted_at IS NULL
+		ORDER BY l.created_at DESC, l.id DESC
+		LIMIT 1`, convID).Scan(&tid, &target)
+	if err != nil || tid <= 0 {
+		return ""
+	}
+	var findingCount, factCount int
+	_ = s.m.pg.QueryRow(`SELECT COUNT(*) FROM findings WHERE task_id = $1`, tid).Scan(&findingCount)
+	_ = s.m.pg.QueryRow(`
+		SELECT COUNT(*) FROM exploration_nodes n
+		JOIN tasks t ON t.exploration_id = n.exploration_id
+		WHERE t.id = $1 AND n.kind = 'fact'`, tid).Scan(&factCount)
+
+	low := strings.ToLower(strings.TrimSpace(userMsg))
+	isReportReq := strings.Contains(low, "รายงาน") || strings.Contains(low, "report") || strings.Contains(low, "docx") || strings.Contains(low, "สรุปผล")
+	extra := ""
+	if isReportReq {
+		extra = " Because this turn requests a report, you MUST first check list_findings and persist EVERY newly confirmed vulnerability via report_finding and key technical observations via record_fact BEFORE calling generate_task_report or writing any .docx/.md file."
+	}
+	return fmt.Sprintf(
+		"[Linked Task #%d (%s) Persistence Rule: DB currently has %d finding(s), %d fact(s). Even if Task #%d is Paused (background Deep Scan workers paused), its database is 100%% writable — ALWAYS persist every newly confirmed vulnerability via report_finding(task_id=%d, ...) and key technical discoveries via record_fact(task_id=%d, ...) so the Findings tab & Report Studio stay 100%% synchronized.%s]",
+		tid, strings.TrimSpace(target), findingCount, factCount, tid, tid, tid, extra,
 	)
 }
 

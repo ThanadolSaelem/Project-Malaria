@@ -1038,6 +1038,83 @@ You have ` + "`computer_use`" + `, a live interactive browser & desktop executio
 	log.Printf("[prompts] applied generalized Computer Use capability & evidence-bridge upgrade v7")
 }
 
+// migrateToolsAndPromptsFindingPersistenceV8 upgrades existing databases once:
+// 1) Binds `record_fact` onto `auto` and `pentest` chat agents and exposes `task_id`
+//    in its stored schema so /chat agents can persist observations directly to their
+//    linked Task (even when background workers are Paused).
+// 2) Appends the Mandatory Finding & Fact Persistence Gate onto chat and execution
+//    agents so newly confirmed findings/facts are ALWAYS written to the Task database
+//    via `report_finding` and `record_fact` BEFORE generating any report.
+func (s *Server) migrateToolsAndPromptsFindingPersistenceV8() {
+	const flag = "prompts_mandatory_finding_persistence_v8"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	// 1. Ensure `record_fact` is bound to auto & pentest and includes `task_id` in its schema.
+	if rf, err := s.m.pg.GetTool("record_fact"); err == nil && rf != nil {
+		agents := append([]string(nil), rf.Agents...)
+		changedAgents := false
+		for _, want := range []string{"auto", "pentest"} {
+			if !contains(agents, want) {
+				agents = append(agents, want)
+				changedAgents = true
+			}
+		}
+		var schemaObj map[string]any
+		_ = json.Unmarshal(rf.Schema, &schemaObj)
+		if schemaObj == nil {
+			schemaObj = map[string]any{"type": "object"}
+		}
+		props, _ := schemaObj["properties"].(map[string]any)
+		if props == nil {
+			props = map[string]any{}
+			schemaObj["properties"] = props
+		}
+		changedSchema := false
+		if _, hasTID := props["task_id"]; !hasTID {
+			props["task_id"] = map[string]any{
+				"type":        "integer",
+				"description": "optional when called from /chat outside a task worker: existing task id to record this fact on (defaults to this conversation's linked task)",
+			}
+			changedSchema = true
+		}
+		if changedAgents || changedSchema {
+			newSchema, _ := json.Marshal(schemaObj)
+			newAgents, _ := json.Marshal(agents)
+			if uerr := s.m.pg.UpdateTool("record_fact", rf.Description, newSchema, newAgents, rf.Enabled); uerr != nil {
+				log.Printf("[tools] migrate record_fact bindings/schema failed: %v", uerr)
+			} else {
+				log.Printf("[tools] bound record_fact to auto/pentest and added task_id property")
+			}
+		}
+	}
+
+	// 2. Append Mandatory Finding & Fact Persistence Gate to agent prompts.
+	const marker = "[MANDATORY FINDING & FACT PERSISTENCE GATE — BEFORE ANY REPORT]"
+	const addendum = `[MANDATORY FINDING & FACT PERSISTENCE GATE — BEFORE ANY REPORT]
+Plain chat replies and locally generated .docx/.md files do NOT automatically populate the platform Findings table, Exploration Graph, or Report Studio.
+1. Task "Paused" Status Does NOT Block Persistence: when a linked Mission Task shows status Paused, ONLY background Deep Scan workers are paused — the Task database is 100% writable. You MUST still call ` + "`report_finding`" + ` and ` + "`record_fact`" + ` on that linked Task.
+2. Persist As You Confirm (Never Leave Findings Only in Chat):
+   - Every newly confirmed vulnerability, exposure, or misconfiguration with real tool/PoC evidence (e.g., exposed RDP/NTLM info, missing security headers, weak TLS ciphers, insecure HTTP methods, open admin/debug endpoints, credential leaks) MUST be registered immediately via ` + "`report_finding(...)`" + ` (check ` + "`list_findings`" + ` first to avoid duplicates).
+   - Every significant technical observation from Bash/Nmap/HTTP/Browser investigation (open ports, service banners, TLS/NTLM metadata, auth behavior, confirmed negative checks) MUST be consolidated and persisted via ` + "`record_fact(summary=..., detail=..., evidence=..., confidence=\"observed\", source=\"tool_output\"|\"target_response\")`" + `.
+3. Hard Pre-Report Gate: BEFORE calling ` + "`generate_task_report`" + ` OR building any manual report file via ` + "`build_report.py`" + ` / ` + "`Write`" + ` / ` + "`Bash`" + `, verify that EVERY confirmed vulnerability and technical discovery from your investigation is already saved via ` + "`report_finding`" + ` and ` + "`record_fact`" + ` so the Findings tab, Exploration Graph, and Report Studio stay 100% synchronized.`
+
+	for _, key := range []string{"auto", "pentest", "worker", "mainagent"} {
+		a, err := s.m.pg.GetAgentByKey(key)
+		if err != nil || a == nil {
+			continue
+		}
+		cur, err := s.m.pg.CurrentPrompt(a.ID)
+		if err != nil || strings.TrimSpace(cur) == "" || strings.Contains(cur, marker) {
+			continue
+		}
+		_, _ = s.m.pg.ResetPromptToDefault(a.ID, strings.TrimRight(cur, "\n")+"\n\n"+addendum)
+	}
+	log.Printf("[prompts] applied Mandatory Finding & Fact Persistence Gate upgrade v8")
+}
+
 // seedProjectMalariaWebSearch enables keyless web search (ddgs fallback if
 // unset) and sets web_search=true on core pentest/orchestration agents ONCE
 // (guarded by a settings flag) so newly discovered tech stacks, WAFs, and

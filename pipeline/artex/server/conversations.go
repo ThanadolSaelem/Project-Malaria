@@ -616,6 +616,9 @@ func (s *Server) runConversationTurnWithUser(ctx context.Context, cancel context
 		if ctxNote := s.buildEnterprisePolicyDirectiveForChat(c.ID); ctxNote != "" {
 			msg = ctxNote + "\n\n" + msg
 		}
+		if persistNote := s.buildLinkedTaskPersistenceDirective(c.ID, rawUserMsg); persistNote != "" {
+			msg = persistNote + "\n\n" + msg
+		}
 	}
 	if rawUserMsg != "" || len(atts) > 0 {
 		if cuNote := s.buildComputerUseTurnDirective(); cuNote != "" {

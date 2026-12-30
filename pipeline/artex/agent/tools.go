@@ -1925,10 +1925,13 @@ func normalizeFactSource(s string) (string, error) {
 	return "", fmt.Errorf("source %q is not valid: use one of %s (omit it for inference)", s, strings.Join(factSources, ", "))
 }
 
-// recordOneFact writes one fact node and links it to the intent (intent→yields→fact).
-// defaultIntent is the default intent for batch mode (used when this item gives no
-// intent_id).
-func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error) {
+// recordOneFactWithStore writes one fact node to store (either the task's own
+// ExplorationStore or a dynamically resolved ExplorationStore for /chat turns)
+// and links it to the intent (intent→yields→fact) when intent > 0.
+func (t *ToolSet) recordOneFactWithStore(store *db.ExplorationStore, workerName string, it factItem, defaultIntent int64) (int64, error) {
+	if store == nil {
+		return 0, fmt.Errorf("record_fact requires a task context (exploration graph)")
+	}
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, fmt.Errorf("summary must not be empty")
 	}
@@ -1952,7 +1955,7 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	}
 	var intentNode *db.Node
 	if intent > 0 {
-		node, err := t.ts.GetNode(intent)
+		node, err := store.GetNode(intent)
 		if err != nil || node == nil || node.Kind != db.KindIntent {
 			return 0, fmt.Errorf("intent_id must be an intent of this task (related-task intents are read-only)")
 		}
@@ -1966,19 +1969,23 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 		assetIDs = intentAssetIDs(intentNode)
 	}
 	// a fact is its OWN node kind (distinct from a vuln finding).
-	id, err := t.ts.AddNode(db.KindFact, payload, 5, "confirmed", t.worker, assetIDs)
+	id, err := store.AddNode(db.KindFact, payload, 5, "confirmed", workerName, assetIDs)
 	if err != nil {
 		return 0, err
 	}
 	if intent > 0 {
-		_ = t.ts.Link(intent, db.RelYields, id) // chain: intent -> fact
+		_ = store.Link(intent, db.RelYields, id) // chain: intent -> fact
 	}
 	t.writes.Facts++
 	return id, nil
 }
 
+func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error) {
+	return t.recordOneFactWithStore(t.ts, t.worker, it, defaultIntent)
+}
+
 func (t *ToolSet) recordFact() actool.CoreTool {
-	return t.writeExpTool("record_fact", "Write an exploration [fact/conclusion] into the exploration graph, linked to the intent that produced it (intent_id). Used to record exploration results — both [positive conclusions] like fingerprinting/enumeration, and [negative conclusions] like 'port closed'/'parameter not injectable'/'no login entry found'.\n"+
+	return writeTool("record_fact", "Write an exploration [fact/conclusion] into the exploration graph, linked to the intent that produced it (intent_id). Works both inside a task worker AND directly from /chat (auto/pentest): outside a task context, automatically resolves the linked task from this conversation (or explicit task_id) — even when the background task is Paused! Used to record exploration results — both [positive conclusions] like open ports, banners, TLS/NTLM metadata, fingerprinting/enumeration, and [negative conclusions] like 'port closed'/'parameter not injectable'/'no login entry found'.\n"+
 		"⚠️Multiple observations from one exploration must be [consolidated into ONE fact], not split into many; whenever they can be merged into one fact, use one: summary = a one-sentence summary of this conclusion, detail = the related details (may contain multiple concrete items). Example: a fingerprinting intent → one fact {summary:'identified the tech stack and response characteristics of site X', detail:'nginx 1.25 / Vue3 / 200 / title=.. / body_len=..'}, rather than one fact each for status code, fingerprint, and title. One intent usually produces exactly one fact; splitting too finely bloats the graph endlessly.\n"+
 		"★The facts array writes several [mutually distinct] conclusions at once (each may omit intent_id, defaulting to the top-level intent_id). Returns an ids array, same length and order as facts.\n"+
 		"⚠️Write only conclusions you [actually saw] in tool output — don't extrapolate. evidence and confidence keep inaccurate conclusions from polluting the graph:\n"+
@@ -1988,6 +1995,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		"  · **Negative conclusions** (not injectable / port closed / no entry found, etc.) state only \"observation + tentative reading\" — state what you actually saw; whether to abandon the direction is for the planner to decide globally; always provide evidence, mark inferred when the means weren't exhausted or the evidence is weak (including probed only once, looks-like), and mark observed only when truly exhausted and directly seen.",
 		obj(map[string]any{
 			"facts":      map[string]any{"type": "array", "description": "[use when there are several distinct conclusions] array of facts; element fields same as the top-level fields below (summary/detail/evidence/confidence/source/intent_id/asset_ids); omitting intent_id falls back to the top-level intent_id. The returned ids match this array in length and order.", "items": map[string]any{"type": "object"}},
+			"task_id":    idp("optional when called from /chat outside a task worker: existing task id to record this fact on (defaults to this conversation's linked task)"),
 			"summary":    str("a [one-sentence summary] of this exploration's conclusion (a condensation of detail)"),
 			"intent_id":  idp("the id of the intent that produced this fact (the intent you claimed; the default for each item in batch mode)"),
 			"detail":     str("details related to this fact: write all of this exploration's observations here"),
@@ -1996,12 +2004,43 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 			"source":     map[string]any{"type": "string", "enum": factSources, "description": "where the content came from: target_response | tool_output | third_party_intel | operator_input | inference (default when omitted)"},
 			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "related asset ids (pass the tested target asset ids whenever known so asset coverage tracks tested targets accurately)"},
 		}),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				Facts    []factItem `json:"facts"`
-				factItem            // single mode + batch default intent_id
+				TaskID   json.RawMessage `json:"task_id"`
+				Facts    []factItem      `json:"facts"`
+				factItem                 // single mode + batch default intent_id
 			}
 			_ = json.Unmarshal(in, &a)
+
+			store := t.ts
+			workerName := strings.TrimSpace(t.worker)
+			if store == nil {
+				if t.pg == nil {
+					return actool.Errorf("record_fact requires a task context or database store"), nil
+				}
+				var expID int64
+				if reqTID := pid(a.TaskID); reqTID > 0 {
+					if err := t.pg.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1 AND deleted_at IS NULL`, reqTID).Scan(&expID); err != nil {
+						return actool.Errorf(fmt.Sprintf("task_id %d not found", reqTID)), nil
+					}
+				} else if convID := intercept.ConvIDFromContext(ctx); convID > 0 {
+					_ = t.pg.QueryRow(`
+						SELECT t.exploration_id
+						FROM conversation_links l
+						JOIN tasks t ON t.id = l.task_id
+						WHERE l.conversation_id = $1 AND l.task_id IS NOT NULL AND t.deleted_at IS NULL
+						ORDER BY l.created_at DESC, l.id DESC
+						LIMIT 1`, convID).Scan(&expID)
+				}
+				if expID <= 0 {
+					return actool.Errorf("record_fact requires a task context: pass task_id or run inside a conversation linked to a task"), nil
+				}
+				store = t.pg.Exploration(expID)
+				if workerName == "" {
+					workerName = "chat-agent"
+				}
+			}
+
 			batch := len(a.Facts) > 0
 			items := a.Facts
 			if !batch {
@@ -2012,7 +2051,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 			ids := make([]int64, len(items))
 			errs := map[string]string{}
 			for i, it := range items {
-				id, err := t.recordOneFact(it, defaultIntent)
+				id, err := t.recordOneFactWithStore(store, workerName, it, defaultIntent)
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue
