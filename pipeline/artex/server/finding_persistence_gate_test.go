@@ -77,3 +77,36 @@ func TestEvaluatePreReportPersistenceGate(t *testing.T) {
 		t.Fatalf("expected gate to allow report with <3 tech calls, got %v", got)
 	}
 }
+
+func TestWantsDeepMissionExecutionAndDelegatorDirective(t *testing.T) {
+	shouldWake := []string{
+		"ตรวจเชิงลึกพอร์ต 3389 กับ IIS เพิ่มให้หน่อย",
+		"สแกนต่อเลย",
+		"ขยายไปทดสอบช่องโหว่เพิ่มเติม",
+		"/deepscan 103.29.189.74",
+		"investigate open ports and exploit paths",
+	}
+	for _, msg := range shouldWake {
+		if !wantsDeepMissionExecution(msg) {
+			t.Errorf("wantsDeepMissionExecution(%q) = false, want true", msg)
+		}
+	}
+
+	shouldNotWake := []string{
+		"สถานะการตรวจสอบเป็นยังไงบ้าง",
+		"สรุปผลหน่อย",
+		"สร้างรายงาน docx ให้หน่อย",
+		"generate report for this task",
+	}
+	for _, msg := range shouldNotWake {
+		if wantsDeepMissionExecution(msg) {
+			t.Errorf("wantsDeepMissionExecution(%q) = true, want false", msg)
+		}
+	}
+
+	dir := formatDeepScanDelegatorDirective(63, "103.29.189.74", "resumed", "running", "")
+	if !strings.Contains(dir, "Do NOT run duplicate curl/nmap/Bash") || !strings.Contains(dir, "/function/tasks/detail?id=63") {
+		t.Fatalf("delegator directive missing required anti-duplication rule or task link: %s", dir)
+	}
+}
+

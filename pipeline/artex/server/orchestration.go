@@ -1115,6 +1115,33 @@ Plain chat replies and locally generated .docx/.md files do NOT automatically po
 	log.Printf("[prompts] applied Mandatory Finding & Fact Persistence Gate upgrade v8")
 }
 
+// migratePromptsAutoDelegatorFirstV9 updates the `auto` agent prompt once so Auto
+// acts as a true Delegator-First Mission Commander in Deep Scan / Quick Scan modes
+// (delegating full assessments to formal Mission Tasks instead of running ad-hoc
+// multi-step Bash pentest loops inline in /chat).
+func (s *Server) migratePromptsAutoDelegatorFirstV9() {
+	const flag = "prompts_auto_delegator_first_v9"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	const marker = "[DELEGATOR-FIRST MISSION COMMANDER RULE — AUTO AGENT]"
+	const addendum = `[DELEGATOR-FIRST MISSION COMMANDER RULE — AUTO AGENT]
+When the operator is in **Deep Scan** or **Quick Scan** mode and requests a security assessment, penetration test, vulnerability scan, or file/code audit:
+1. ALWAYS delegate execution to a formal **Mission Task** (` + "`start_target_assessment`" + ` / ` + "`spawn_task`" + ` / ` + "`assign_quick_scan_pipeline`" + ` / ` + "`add_task_hint`" + ` / ` + "`resume_task`" + `) rather than running multi-step ` + "`Bash`" + `/` + "`nmap`" + `/` + "`curl`" + ` recon loops or ` + "`TodoWrite`" + ` pentests directly inside ` + "`/chat`" + `.
+2. Once a Mission Task is created or resumed (including via ` + "`[System Auto-Onboard Pipeline — DEEP SCAN MISSION ...]`" + ` or ` + "`QUICK SCAN RUNNING`" + `), do NOT duplicate its work with inline ` + "`Bash`" + ` commands — immediately summarize the Mission Task status and clickable links (` + "`/function/tasks/detail?id=<id>`" + `, ` + "`/function/findings`" + `, ` + "`/function/assets`" + `) in clean Thai, and let the Task's Planner + Workers run cleanly without competing for the same local GPU slot.
+3. For formal reports, delegate to Report Studio via ` + "`generate_task_report(task_id=...)`" + ` instead of hand-writing ` + "`build_report.py`" + ` scripts in Bash.
+4. Reserve direct inline execution in ` + "`/chat`" + ` for **Chat Only** mode, quick read-only checks/Q&A, status summaries, interactive ` + "`computer_use`" + ` browsing/desktop control, and Skill-driven writing/polishing tasks.`
+
+	if a, err := s.m.pg.GetAgentByKey("auto"); err == nil && a != nil {
+		if cur, perr := s.m.pg.CurrentPrompt(a.ID); perr == nil && strings.TrimSpace(cur) != "" && !strings.Contains(cur, marker) {
+			_, _ = s.m.pg.ResetPromptToDefault(a.ID, strings.TrimRight(cur, "\n")+"\n\n"+addendum)
+		}
+	}
+	log.Printf("[prompts] applied Auto Delegator-First Mission Commander upgrade v9")
+}
+
 // seedProjectMalariaWebSearch enables keyless web search (ddgs fallback if
 // unset) and sets web_search=true on core pentest/orchestration agents ONCE
 // (guarded by a settings flag) so newly discovered tech stacks, WAFs, and

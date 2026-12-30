@@ -1065,10 +1065,23 @@ func (s *Server) ensureAutoPipelineWithEngine(ctx context.Context, prompt, works
 		return nil, fmt.Errorf("create ARTEX audit task failed: %w", terr)
 	}
 	tid, _ := strconv.ParseInt(t.ID, 10, 64)
-	s.seed(t, title+" "+fullGoal)
-	// Keep background workers paused so Graph Chat / Deep Agent IDE runs directly without double GPU contention.
-	s.engine.Pause(t.ID, agent.AbortPausedByUser)
-	_ = s.m.ApplyTaskPause(t.ID)
+	effEngine := strings.ToLower(strings.TrimSpace(engineOverride))
+	if effEngine == "" {
+		effEngine = strings.ToLower(strings.TrimSpace(s.loadSharedContext().ScanEngine))
+	}
+	if effEngine == "" {
+		effEngine = "deep"
+	}
+	if agentKey == "auto" && effEngine == "deep" {
+		// In Deep Scan mode with Auto, launch the autonomous Mission Task (Planner + Workers)
+		// for real so the task executes properly instead of staying Paused while chat runs Bash.
+		s.launchTask(t, title+" "+fullGoal, true)
+	} else {
+		s.seed(t, title+" "+fullGoal)
+		// Keep background workers paused for solo pentest agent or Quick Scan gate pipeline.
+		s.engine.Pause(t.ID, agent.AbortPausedByUser)
+		_ = s.m.ApplyTaskPause(t.ID)
+	}
 
 	targetLabel := label
 	if tid > 0 {
@@ -1365,7 +1378,24 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 		log.Printf("[pipeline] auto-onboard chat conv=%d failed: %v", c.ID, err)
 		return ""
 	}
-	if res == nil || res.AlreadyOnboarded || res.TaskID <= 0 {
+	if res == nil || res.TaskID <= 0 {
+		return ""
+	}
+	// If this conversation already had a linked task (e.g. originally created Paused by Quick Scan)
+	// and the operator is now in Deep Scan mode asking Auto to investigate/test/continue deeper,
+	// inject their instruction as a task hint and resume the autonomous Mission Task instead of
+	// letting /chat run ad-hoc Bash loops inline!
+	if res.AlreadyOnboarded {
+		if effEngine == "deep" && c.AgentKey == "auto" && wantsDeepMissionExecution(userMsg) {
+			resumed, taskStatus := s.steerAndEnsureDeepTaskRunning(res.TaskID, userMsg)
+			if resumed || taskStatus == "running" || taskStatus == "queued" {
+				actionLabel := "steered"
+				if resumed {
+					actionLabel = "resumed"
+				}
+				return formatDeepScanDelegatorDirective(res.TaskID, res.Target, actionLabel, taskStatus, "")
+			}
+		}
 		return ""
 	}
 	summary := fmt.Sprintf("[Auto-Pipeline] Created ARTEX Mission Task #%d (%s)", res.TaskID, res.Target)
@@ -1388,6 +1418,9 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 			res.TaskID, res.Target, string(detailRaw), res.TaskID, res.TaskID, res.TaskID,
 		)
 	}
+	if c.AgentKey == "auto" {
+		return formatDeepScanDelegatorDirective(res.TaskID, res.Target, "created", "running", string(detailRaw))
+	}
 	return fmt.Sprintf(
 		"[System Auto-Onboard Pipeline] Mission Task #%d is ALREADY created and linked for %s:\n%s\n"+
 			"End-to-End Pipeline Instructions:\n"+
@@ -1395,6 +1428,80 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 			"2. Inspect the target or attached files/shared workspace thoroughly using Read/Bash/Skill/MCP tools; record confirmed technical observations via record_fact and vulnerabilities via report_finding on Task #%d.\n"+
 			"3. When producing a formal/detailed report (or when the user requested a full end-to-end report), call generate_task_report(task_id=\"%d\") so Report Studio launches a persistent background job filling every template section & table via the Completeness Gate and immediately returns job_id + report_tab_url without blocking.\n\n",
 		res.TaskID, res.Target, string(detailRaw), res.TaskID, res.TaskID,
+	)
+}
+
+// wantsDeepMissionExecution detects when an operator in Deep Scan mode is asking for
+// active investigation/testing/continuation on an already-linked task (as opposed to
+// asking a status question, pure report generation, or general chat).
+func wantsDeepMissionExecution(userMsg string) bool {
+	if isStatusOrQuestionOnlyMsg(userMsg) {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(userMsg))
+	if low == "" {
+		return false
+	}
+	if strings.HasPrefix(low, "/deepscan") || strings.HasPrefix(low, "/scan") || strings.HasPrefix(low, "/pentest") {
+		return true
+	}
+	// Pure report generation requests should run Report Studio directly, not wake deep recon workers.
+	isReportOnly := (strings.Contains(low, "รายงาน") || strings.Contains(low, "report") || strings.Contains(low, "docx")) &&
+		!strings.Contains(low, "สแกน") && !strings.Contains(low, "ตรวจเพิ่ม") && !strings.Contains(low, "เจาะ") && !strings.Contains(low, "scan") && !strings.Contains(low, "test")
+	if isReportOnly {
+		return false
+	}
+	execTokens := []string{
+		"สแกน", "ตรวจเพิ่ม", "ตรวจลึก", "ตรวจเชิงลึก", "ตรวจสอบ", "ทดสอบ", "เจาะ", "ขยาย",
+		"ทำต่อ", "รันต่อ", "ลุยต่อ", "เริ่มงาน", "เปิด task", "รัน task",
+		"deep scan", "deepscan", "pentest", "scan", "audit", "exploit", "fuzz", "investigate", "test ",
+	}
+	for _, tok := range execTokens {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) steerAndEnsureDeepTaskRunning(taskID int64, userMsg string) (resumed bool, status string) {
+	if s == nil || s.m == nil || taskID <= 0 {
+		return false, ""
+	}
+	t, ok := s.m.Task(strconv.FormatInt(taskID, 10))
+	if !ok || t == nil {
+		return false, ""
+	}
+	if t.Store != nil && strings.TrimSpace(userMsg) != "" {
+		_, _ = t.Store.AddNode(db.KindHint, map[string]any{"text": strings.TrimSpace(userMsg)}, 0, "active", "operator", nil)
+	}
+	curStatus := s.resolvedTaskStatus(t)
+	if curStatus == "paused" {
+		if queued, err := s.admitPausedTask(t); err == nil {
+			resumed = true
+			if queued {
+				return true, "queued"
+			}
+			return true, "running"
+		}
+	}
+	return false, curStatus
+}
+
+func formatDeepScanDelegatorDirective(taskID int64, target, actionLabel, taskStatus, detailJSON string) string {
+	header := fmt.Sprintf("[System Auto-Onboard Pipeline — DEEP SCAN MISSION %s (%s)] Autonomous Mission Task #%d (Planner + Workers + Exploration Graph) is %s for %s",
+		strings.ToUpper(actionLabel), taskStatus, taskID, actionLabel, strings.TrimSpace(target))
+	if detailJSON != "" {
+		header += ":\n" + detailJSON
+	}
+	return fmt.Sprintf(
+		"%s\n"+
+			"CRITICAL DELEGATOR-FIRST RULES (Auto in Deep Scan Mode):\n"+
+			"1. Do NOT run duplicate curl/nmap/Bash recon, exploitation scripts, or TodoWrite pentest loops in this chat — Autonomous Mission Task #%d's Planner & Workers are ALREADY executing this mission in Tasks & Graph (and running Bash inline here duplicates work and competes for the same local GPU slot).\n"+
+			"2. Do NOT ask the user to create a task or call start_target_assessment again for this target.\n"+
+			"3. Reply concisely in Thai confirming that Autonomous Deep Scan Mission Task #%d is %s (%s), share the clickable live links (/function/tasks/detail?id=%d, /function/assets, /function/findings), and tell the operator they can steer priorities, pause/resume, or request a report from this chat anytime.\n"+
+			"4. When the operator asks for a formal report once findings are ready, call generate_task_report(task_id=\"%d\") — NEVER hand-build .docx files in Bash when Report Studio is available.\n\n",
+		header, taskID, taskID, actionLabel, taskStatus, taskID, taskID,
 	)
 }
 
