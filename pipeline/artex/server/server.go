@@ -267,6 +267,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		s.migrateToolsAndPromptsFindingPersistenceV8()
 		s.migratePromptsAutoDelegatorFirstV9()
 		s.migratePromptsContextDrivenGeneralV10()
+		s.migrateUnifiedChatTaskCommandersV11()
 		go s.evidenceStore().RunGC(s.ctx)
 		go func() {
 			t := time.NewTicker(30 * time.Second)

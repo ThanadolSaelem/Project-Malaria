@@ -917,6 +917,20 @@ type autoPipelineResult struct {
 	Routes           map[string]string       `json:"routes,omitempty"`
 }
 
+// isTaskCapableChatAgent returns true for every operational security chat agent
+// (auto, pentest/Penetration Testing, retester/Vulnerability Retest, and any
+// custom security assistant agent) so ALL of them can act as Unified Chat Commanders
+// dispatching & steering real Mission Task Workers. Only lightweight `chatbot`,
+// automated `reporter`, and internal task-execution roles are excluded.
+func isTaskCapableChatAgent(agentKey string) bool {
+	switch strings.ToLower(strings.TrimSpace(agentKey)) {
+	case "", "chatbot", "reporter", "goals", "planner", "worker", "mainagent":
+		return false
+	default:
+		return true
+	}
+}
+
 func hasImageAttachment(atts []chatAttachment) bool {
 	for _, a := range atts {
 		if agent.IsImagePath(a.Path) || agent.IsImagePath(a.Abs) || agent.IsImagePath(a.Name) {
@@ -991,11 +1005,11 @@ func (s *Server) ensureAutoPipelineWithEngine(ctx context.Context, prompt, works
 	}
 
 	if len(targets) > 0 {
-		runWorkers := agentKey == "auto"
 		effBriefEngine := strings.ToLower(strings.TrimSpace(engineOverride))
 		if effBriefEngine == "" {
 			effBriefEngine = "deep"
 		}
+		runWorkers := isTaskCapableChatAgent(agentKey) && effBriefEngine != "quick"
 		brief := s.assessMissionBriefWithLLM(ctx, prompt, effBriefEngine, targets, wsPath, atts, llmProfileID)
 		structuredGoal := brief.FormatForTaskGoal(goal)
 		res, err := s.runTargetAssessment(ctx, targetAssessmentParams{
@@ -1116,13 +1130,14 @@ func (s *Server) ensureAutoPipelineWithEngine(ctx context.Context, prompt, works
 	if effEngine == "" {
 		effEngine = "deep"
 	}
-	if agentKey == "auto" && effEngine == "deep" {
-		// In Deep Scan mode with Auto, launch the autonomous Mission Task (Planner + Workers)
-		// for real so the task executes properly instead of staying Paused while chat runs Bash.
+	if isTaskCapableChatAgent(agentKey) && effEngine == "deep" {
+		// In Deep Scan mode, ANY operational security chat agent (Auto, Penetration Testing,
+		// Vulnerability Retest, or custom security agent) launches real autonomous Mission
+		// Task Workers instead of leaving the task Paused while chat runs Bash inline.
 		s.launchTask(t, title+" "+fullGoal, true)
 	} else {
 		s.seed(t, title+" "+fullGoal)
-		// Keep background workers paused for solo pentest agent or Quick Scan gate pipeline.
+		// Keep background workers paused while Quick Scan runs its deterministic gate pipeline.
 		s.engine.Pause(t.ID, agent.AbortPausedByUser)
 		_ = s.m.ApplyTaskPause(t.ID)
 	}
@@ -1215,7 +1230,7 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 	if s == nil || s.m == nil || s.m.pg == nil || c == nil {
 		return ""
 	}
-	if c.AgentKey != "auto" && c.AgentKey != "pentest" {
+	if !isTaskCapableChatAgent(c.AgentKey) {
 		return ""
 	}
 
@@ -1328,7 +1343,7 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 			if !explicitSlashCmd && !wantsFollowupDAST && !wantsExplicitSAST && !strings.Contains(lowMsg, "quick scan") && !brief.FitsQuickScan() {
 				res, rerr := s.ensureAutoPipelineWithEngine(ctx, userMsg, wsPath, c.ID, c.AgentKey, atts, false, "deep", convProfileID)
 				if rerr == nil && res != nil && res.TaskID > 0 {
-					if res.AlreadyOnboarded && c.AgentKey == "auto" {
+					if res.AlreadyOnboarded && isTaskCapableChatAgent(c.AgentKey) {
 						resumed, taskStatus := s.steerAndEnsureDeepTaskRunning(res.TaskID, brief.FormatForTaskGoal(userMsg))
 						actionLabel := "steered"
 						if resumed {
@@ -1481,7 +1496,7 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 	// inject their instruction as a task hint and resume the autonomous Mission Task instead of
 	// letting /chat run ad-hoc Bash loops inline!
 	if res.AlreadyOnboarded {
-		if effEngine == "deep" && c.AgentKey == "auto" && wantsDeepMissionExecution(userMsg) {
+		if effEngine == "deep" && isTaskCapableChatAgent(c.AgentKey) && wantsDeepMissionExecution(userMsg) {
 			resumed, taskStatus := s.steerAndEnsureDeepTaskRunning(res.TaskID, userMsg)
 			if resumed || taskStatus == "running" || taskStatus == "queued" {
 				actionLabel := "steered"
@@ -1513,7 +1528,7 @@ func (s *Server) maybeAutoOnboardChatTurn(ctx context.Context, c *db.Conversatio
 			res.TaskID, res.Target, string(detailRaw), res.TaskID, res.TaskID, res.TaskID,
 		)
 	}
-	if c.AgentKey == "auto" {
+	if isTaskCapableChatAgent(c.AgentKey) {
 		return formatDeepScanDelegatorDirective(res.TaskID, res.Target, "created", "running", string(detailRaw), res.MissionBrief)
 	}
 	return fmt.Sprintf(
@@ -1567,18 +1582,45 @@ func (s *Server) steerAndEnsureDeepTaskRunning(taskID int64, userMsg string) (re
 	if !ok || t == nil {
 		return false, ""
 	}
-	if t.Store != nil && strings.TrimSpace(userMsg) != "" {
-		_, _ = t.Store.AddNode(db.KindHint, map[string]any{"text": strings.TrimSpace(userMsg)}, 0, "active", "operator", nil)
+	cleanMsg := strings.TrimSpace(userMsg)
+	if t.Store != nil && cleanMsg != "" {
+		_, _ = t.Store.AddNode(db.KindHint, map[string]any{"text": cleanMsg}, 0, "active", "operator", nil)
 	}
 	curStatus := s.resolvedTaskStatus(t)
 	if curStatus == "paused" {
 		if queued, err := s.admitPausedTask(t); err == nil {
-			resumed = true
 			if queued {
 				return true, "queued"
 			}
 			return true, "running"
 		}
+	}
+	// If the linked task had already settled to a terminal state (e.g. "done"/"stopped"/"timeout")
+	// and the operator asks to continue/investigate further in the same chat, ensure there is at
+	// least one open goal node and cleanly revive the task so Planner + Workers execute!
+	if isTerminalStatus(curStatus) {
+		if t.Store != nil {
+			if hasOpen, err := t.Store.HasOpenGoal(); err == nil && !hasOpen && cleanMsg != "" {
+				goalText := cleanMsg
+				if len(goalText) > 500 {
+					goalText = goalText[:500] + "..."
+				}
+				if gid, aerr := t.Store.AddNode(db.KindGoal, map[string]any{"text": goalText}, 10, "open", "operator", nil); aerr == nil && gid > 0 {
+					if origin, _ := t.Store.OriginFactID(); origin > 0 {
+						_ = t.Store.Link(origin, db.RelSpawns, gid)
+					}
+				}
+			}
+		}
+		s.reviveTask(t)
+		after := s.resolvedTaskStatus(t)
+		if after == "" {
+			after = "running"
+		}
+		return true, after
+	}
+	if curStatus == "running" {
+		t.Notify()
 	}
 	return false, curStatus
 }
@@ -1594,10 +1636,10 @@ func formatDeepScanDelegatorDirective(taskID int64, target, actionLabel, taskSta
 	}
 	return fmt.Sprintf(
 		"%s\n"+
-			"CRITICAL DELEGATOR-FIRST RULES (Auto in Deep Scan Mode):\n"+
+			"CRITICAL UNIFIED COMMANDER RULES (Deep Scan Mode — All Operational Chat Agents):\n"+
 			"1. Do NOT run duplicate curl/nmap/Bash recon, exploitation scripts, or TodoWrite pentest loops in this chat — Autonomous Mission Task #%d's Planner & Workers are ALREADY executing this mission in Tasks & Graph according to the Case Assessment Brief above (and running Bash inline here duplicates work and competes for the same local GPU slot).\n"+
 			"2. Do NOT ask the user to create a task or call start_target_assessment again for this target.\n"+
-			"3. Reply concisely in Thai presenting: (a) what the system assessed this case actually requires (ประเภทเคส, คำถามหลัก, ผลลัพธ์ที่คาดหวัง, แนวทางการตรวจ, และสิ่งที่ไม่เกี่ยวข้องที่จะข้าม), (b) confirmation that Autonomous Mission Task #%d is %s (%s), and (c) clickable live links (/function/tasks/detail?id=%d, /function/assets, /function/findings).\n"+
+			"3. Act as the Unified Chat Commander: reply concisely in Thai presenting (a) what the system assessed this case requires (ประเภทเคส, คำถามหลัก, ผลลัพธ์ที่คาดหวัง, แนวทางการตรวจ, และสิ่งที่ไม่เกี่ยวข้องที่จะข้าม), (b) confirmation that Autonomous Mission Task #%d is %s (%s), and (c) clickable live links (/function/tasks/detail?id=%d, /function/assets, /function/findings). You can steer workers via add_task_hint and inspect worker results via get_task_graph / list_task_worker_traces anytime.\n"+
 			"4. When the operator asks for a formal report once findings are ready, call generate_task_report(task_id=\"%d\") — NEVER hand-build .docx files in Bash when Report Studio is available.\n\n",
 		header, taskID, taskID, actionLabel, taskStatus, taskID, taskID,
 	)

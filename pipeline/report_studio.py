@@ -7547,6 +7547,20 @@ def _run_report_job(
 
         _check_cancelled()
         _upd(status="completed", stage="สร้างรายงานฉบับสมบูรณ์พร้อมดาวน์โหลดแล้ว", report=meta)
+
+        # Auto-Learning Playbook & Skill Crystallization Hook:
+        # Ensure tasks completed via /chat, Quick Scan, or Deep Scan also trigger
+        # pgvector semantic playbook indexing + reusable `learned-*` skill distillation
+        # asynchronously upon report completion (idempotent via crystallizer ledger).
+        if resolved_tid > 0:
+            def _bg_crystallize(tid_val: int) -> None:
+                try:
+                    import skill_crystallizer as _sc
+                    _sc.crystallize_task(tid_val, use_llm=True, force=False)
+                except Exception:
+                    pass
+            threading.Thread(target=_bg_crystallize, args=(resolved_tid,), daemon=True).start()
+
         return {"ok": True, "job_id": job_id, "report": meta, "markdown": md_content}
 
     except _JobCancelled:

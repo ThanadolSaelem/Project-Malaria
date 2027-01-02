@@ -118,3 +118,37 @@ func TestWantsDeepMissionExecutionAndDelegatorDirective(t *testing.T) {
 	}
 }
 
+func TestIsTaskCapableChatAgent(t *testing.T) {
+	capable := []string{"auto", "pentest", "retester", "AUTO", "Pentest", "incident_responder", "cloud_auditor"}
+	for _, key := range capable {
+		if !isTaskCapableChatAgent(key) {
+			t.Errorf("isTaskCapableChatAgent(%q) = false, want true", key)
+		}
+	}
+
+	nonCapable := []string{"", "   ", "chatbot", "reporter", "goals", "planner", "worker", "mainagent", "CHATBOT"}
+	for _, key := range nonCapable {
+		if isTaskCapableChatAgent(key) {
+			t.Errorf("isTaskCapableChatAgent(%q) = true, want false", key)
+		}
+	}
+}
+
+func TestEngineBootstrappingGuard(t *testing.T) {
+	e := &Engine{}
+	if e.isBootstrapping("63") {
+		t.Fatalf("expected task 63 not to be bootstrapping initially")
+	}
+	e.setBootstrapping("63", true)
+	if !e.isBootstrapping("63") {
+		t.Fatalf("expected task 63 to be bootstrapping after setBootstrapping(true)")
+	}
+	if e.isBootstrapping("64") {
+		t.Fatalf("expected unrelated task 64 not to be bootstrapping")
+	}
+	e.setBootstrapping("63", false)
+	if e.isBootstrapping("63") {
+		t.Fatalf("expected task 63 not to be bootstrapping after setBootstrapping(false)")
+	}
+}
+

@@ -106,6 +106,7 @@ type Engine struct {
 	// while it is unchanged and work is still in flight.
 	goalFP          sync.Map // taskID -> string (sorted open-goal ids joined)
 	paused          sync.Map // taskID -> bool, user-paused (planner + workers idle but loops alive)
+	bootstrapping   sync.Map // taskID -> bool, round 0 goal decomposition in flight (blocks premature goalless done)
 	deleting        sync.Map // taskID -> bool, delete barrier (no new task-owned writes)
 	dropCnt         sync.Map // taskID -> *int64, running count of dropped (unpersistable) activity records
 	emptyPlanRounds sync.Map // taskID -> int, consecutive planner rounds ending !met with 0 active intents
@@ -313,6 +314,22 @@ func (e *Engine) cancelExec(taskID string, cause error) {
 		cancel(cause)
 	}
 	e.execMu.Unlock()
+}
+
+// setBootstrapping marks a task as currently running round-0 goal decomposition
+// so an already-running or resumed planner loop cannot prematurely settle the
+// task into "done" before set_goals finishes writing its open goal nodes.
+func (e *Engine) setBootstrapping(taskID string, on bool) {
+	if on {
+		e.bootstrapping.Store(taskID, true)
+	} else {
+		e.bootstrapping.Delete(taskID)
+	}
+}
+
+func (e *Engine) isBootstrapping(taskID string) bool {
+	_, ok := e.bootstrapping.Load(taskID)
+	return ok
 }
 
 // Resume un-pauses a task and nudges a fresh planning round. The next exec under
@@ -870,7 +887,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		}
 		// Task-level timeout settlement in progress: drop ordinary wake-ups — neither
 		// worker settlement write-backs nor Resume's Notify trigger regular planning rounds; the final round is driven directly by the coordinator (settleTask), not here.
-		if e.isSettling(t.ID) {
+		if e.isSettling(t.ID) || e.isBootstrapping(t.ID) {
 			return
 		}
 		// goalless (human direct-inject) branch: when the task has no open goals the

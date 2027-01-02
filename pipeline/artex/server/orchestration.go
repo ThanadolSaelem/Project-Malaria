@@ -1178,6 +1178,81 @@ You operate on a **general-purpose cybersecurity investigation & operations plat
 	log.Printf("[prompts] applied Context-Driven General Mission Evaluation (zero VA bias) upgrade v10")
 }
 
+// migrateUnifiedChatTaskCommandersV11 unifies ALL operational security chat agents
+// (`auto`, `pentest` / Penetration Testing, `retester` / Vulnerability Retest) as
+// Mission Commanders able to create, resume, steer, and monitor real Mission Task
+// Workers from /chat — instead of restricting Task/Worker orchestration to `auto`.
+func (s *Server) migrateUnifiedChatTaskCommandersV11() {
+	const flag = "unified_chat_task_commanders_v11"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	// 1. Bind the full Mission Commander <-> Worker orchestration toolset onto auto, pentest, and retester.
+	commanderTools := []string{
+		"start_target_assessment",
+		"spawn_task",
+		"add_task_hint",
+		"pause_task",
+		"list_tasks",
+		"get_task_graph",
+		"list_task_findings",
+		"get_task_node_detail",
+		"list_task_worker_traces",
+		"get_task_worker_trace",
+		"search_task_worker_traces",
+		"generate_task_report",
+		"record_fact",
+		"report_finding",
+	}
+	commanderAgents := []string{"auto", "pentest", "retester"}
+	updatedTools := 0
+	for _, toolKey := range commanderTools {
+		row, err := s.m.pg.GetTool(toolKey)
+		if err != nil || row == nil {
+			continue
+		}
+		agents := append([]string(nil), row.Agents...)
+		changed := false
+		for _, ak := range commanderAgents {
+			if !contains(agents, ak) {
+				agents = append(agents, ak)
+				changed = true
+			}
+		}
+		if changed {
+			newAgents, _ := json.Marshal(agents)
+			if uerr := s.m.pg.UpdateTool(toolKey, row.Description, row.Schema, newAgents, row.Enabled); uerr != nil {
+				log.Printf("[tools] v11 bind %s failed: %v", toolKey, uerr)
+			} else {
+				updatedTools++
+			}
+		}
+	}
+
+	// 2. Equip `pentest` and `retester` with the Unified Chat Commander + Worker Delegation rule.
+	const marker = "[UNIFIED CHAT COMMANDER + WORKER DELEGATION RULE]"
+	const addendum = `[UNIFIED CHAT COMMANDER + WORKER DELEGATION RULE]
+You are a **Unified Chat Commander** for your specialty (Penetration Testing / Vulnerability Retest / Security Operations):
+1. When the operator is in **Deep Scan** or **Quick Scan** mode, your Mission Task runs real **Planner + Workers** (never left Paused unnecessarily). Once a Mission Task is created, resumed, or running (` + "`[System Auto-Onboard Pipeline — DEEP SCAN MISSION ...]`" + ` or ` + "`QUICK SCAN RUNNING`" + `), do NOT duplicate work with ad-hoc inline ` + "`Bash`" + ` loops — steer and supervise Workers cleanly via ` + "`add_task_hint`" + `, ` + "`get_task_graph`" + `, ` + "`list_task_worker_traces`" + `, ` + "`get_task_worker_trace`" + `, and ` + "`list_task_findings`" + `, and report live progress concisely in Thai right inside the chat.
+2. When the operator asks for a formal report, call ` + "`generate_task_report(task_id=...)`" + ` instead of hand-writing ` + "`build_report.py`" + ` in Bash.
+3. Reserve direct inline hands-on execution in ` + "`/chat`" + ` for **Chat Only** mode, quick single verification probes, visual ` + "`computer_use`" + ` checks, or when the operator explicitly asks you to run a specific command directly in chat.`
+
+	for _, key := range []string{"pentest", "retester"} {
+		a, err := s.m.pg.GetAgentByKey(key)
+		if err != nil || a == nil {
+			continue
+		}
+		cur, perr := s.m.pg.CurrentPrompt(a.ID)
+		if perr != nil || strings.TrimSpace(cur) == "" || strings.Contains(cur, marker) {
+			continue
+		}
+		_, _ = s.m.pg.ResetPromptToDefault(a.ID, strings.TrimRight(cur, "\n")+"\n\n"+addendum)
+	}
+	log.Printf("[prompts] applied Unified Chat Commander + Worker Orchestration v11 (updated %d tool bindings across auto/pentest/retester)", updatedTools)
+}
+
 // seedProjectMalariaWebSearch enables keyless web search (ddgs fallback if
 // unset) and sets web_search=true on core pentest/orchestration agents ONCE
 // (guarded by a settings flag) so newly discovered tech stacks, WAFs, and

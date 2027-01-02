@@ -40,6 +40,9 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 }
 
 func (s *Server) startTaskEngine(t *Task) {
+	s.engine.setBootstrapping(t.ID, true)
+	defer s.engine.setBootstrapping(t.ID, false)
+
 	ctx := s.engine.execContextFor(s.ctx, t.ID)
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
@@ -62,7 +65,11 @@ func (s *Server) startTaskEngine(t *Task) {
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
+	// Clear bootstrapping right before starting/nudging the engine so the planner
+	// loop immediately sees the newly committed open goal nodes and dispatches workers.
+	s.engine.setBootstrapping(t.ID, false)
 	s.engine.Run(s.ctx, t)
+	t.Notify()
 }
 
 func (s *Server) occupiesConcurrencySlot(t *Task) bool {
@@ -229,6 +236,10 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 		if !s.engine.beginTaskOperation(t.ID) {
 			return
 		}
+		// Install the bootstrap guard BEFORE clearing the Engine pause barrier so an
+		// already-running engine goroutine cannot observe 0 goals and settle the task
+		// into "done" during round-0 goal decomposition.
+		s.engine.setBootstrapping(t.ID, true)
 		// A first-run task may have kept the Engine pause barrier while waiting
 		// in the concurrency queue. Clear it only after operation admission, or
 		// startTaskEngine's first execContextFor call would return a cancelled
